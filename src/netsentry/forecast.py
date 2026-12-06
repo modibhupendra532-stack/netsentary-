@@ -11,6 +11,7 @@ from itertools import groupby
 from pathlib import Path
 from statistics import mean, pstdev
 
+from . import tuning
 from .database import connect, write_transaction
 from .detect import ADMIN_PORTS, _zone
 from .features import SCHEMA_VERSION
@@ -138,18 +139,20 @@ def _evidence(flows: list[Flow], data: dict) -> dict[str, list[str]]:
     tx = sum(f.size for f in peer)
     rx = sum(f.size for f in flows if f.direction == "inbound" and f.peer == end.peer)
     baseline = data["baseline"].get("byte_count") or {}
-    regular = len(gaps) >= 4 and 5000 <= mean(gaps) <= 180000 and pstdev(gaps) <= .12 * mean(gaps)
+    beacon = tuning.current["c2_beaconing"]
+    regular = (len(gaps) >= 4 and beacon["min_interval_ms"] <= mean(gaps) <= beacon["max_interval_ms"]
+               and pstdev(gaps) <= beacon["max_interval_cv"] * mean(gaps))
     flags = {
-        "port_scan": {"many_destination_ports": len(set(ports)) >= 12,
-                      "rapid_connections": len(ports) >= 12 and max(f.at for f in peer) - min(f.at for f in peer) <= 10000,
+        "port_scan": {"many_destination_ports": len(set(ports)) >= tuning.current["port_scan"]["min_ports"],
+                      "rapid_connections": len(ports) >= tuning.current["port_scan"]["min_ports"] and max(f.at for f in peer) - min(f.at for f in peer) <= 10000,
                       "sequential_ports": len(ports) >= 5 and all(b-a == 1 for a,b in zip(ports[-5:], ports[-4:]))},
         "c2_beaconing": {"repeated_external_connections": external and len({f.sport for f in sessions}) >= 5,
                          "regular_intervals": external and regular,
                          "small_sessions": external and len(sessions) >= 5 and max(f.size for f in sessions) <= 2048},
-        "dns_tunneling": {"high_query_volume": (dns.get("query_count") or 0) >= 16,
+        "dns_tunneling": {"high_query_volume": (dns.get("query_count") or 0) >= tuning.current["dns_tunneling"]["min_queries"],
                           "many_domains": (dns.get("unique_domain_count") or 0) >= 12,
                           "long_queries": (dns.get("mean_query_length_chars") or 0) >= 48},
-        "data_exfiltration": {"large_external_transfer": external and tx >= 8 * 1024**2,
+        "data_exfiltration": {"large_external_transfer": external and tx >= tuning.current["data_exfiltration"]["min_bytes"],
                               "outbound_asymmetry": external and tx > 0 and tx >= 8 * max(1, rx),
                               "above_host_baseline": external and (baseline.get("samples") or 0) >= 12
                               and baseline.get("mean") is not None and baseline.get("std") is not None

@@ -8,6 +8,8 @@ from typing import TypeVar
 
 import yaml
 
+from .tuning import TuningError, merged
+
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "settings.yaml"
 T = TypeVar("T")
@@ -59,6 +61,14 @@ class DetectionSettings:
     enabled: bool
     rules_enabled: bool
     anomaly_model_enabled: bool
+    thresholds: dict = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Reject unknown or invalid detector thresholds when the configuration loads."""
+        try:
+            merged(self.thresholds)
+        except TuningError as exc:
+            raise SettingsError(str(exc)) from None
 
 
 @dataclass(frozen=True)

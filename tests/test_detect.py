@@ -216,6 +216,8 @@ def test_risk_updates_detection_in_place_and_keeps_sources_on_replay(path):
     run_detection(path, anomaly=False)
     aid, fid, _, evidence = alerts(path)[0]
     with connect(path) as db:
+        rule_score = db.execute("SELECT risk_score FROM alerts WHERE id=?", (aid,)).fetchone()[0]
+    with connect(path) as db:
         head = dict(evidence[0], detector="isolation_forest")
         anomaly = DetectionAlert(fid, "isolation_forest", "Sustained traffic anomaly", 55,
                                  "Two anomalous windows.", [head, {"metric":"isolation_score","value":.65}])
@@ -225,12 +227,12 @@ def test_risk_updates_detection_in_place_and_keeps_sources_on_replay(path):
     assert (stats.anchors, stats.updated, stats.inserted) == (1, 2, 0)
     with connect(path) as db:
         row = db.execute("SELECT * FROM alerts WHERE id=?", (aid,)).fetchone()
-        assert row["risk_score"] == pytest.approx(.4*72 + .3*65 + .3*80)
+        assert row["risk_score"] == pytest.approx(.4*rule_score + .3*65 + .3*80)
         assert row["severity"] == "high" and row["primary_forecast_id"] == forecast_id
         assert "distinct_syn_only_ports" in row["explanation"] and "80.00%" in row["explanation"]
         assert "0.6500" in row["explanation"]
         meta = json.loads(row["evidence_json"])[-1]
-        assert meta["components"]["rule"]["id"] == aid and meta["detector_input"]["score"] == 72
+        assert meta["components"]["rule"]["id"] == aid and meta["detector_input"]["score"] == rule_score
     assert run_detection(path, anomaly=False).unchanged == 1
     assert run_risk_scoring(path).unchanged == 2
     with connect(path) as db:
@@ -239,7 +241,7 @@ def test_risk_updates_detection_in_place_and_keeps_sources_on_replay(path):
     with connect(path) as db:
         row = db.execute("SELECT * FROM alerts WHERE id=?", (aid,)).fetchone()
         assert row["primary_forecast_id"] is None
-        assert row["risk_score"] == pytest.approx((72*40 + 65*30)/70, abs=1e-6)
+        assert row["risk_score"] == pytest.approx((rule_score*40 + 65*30)/70, abs=1e-6)
 
 
 def test_risk_forecast_only_withdrawal_host_isolation_and_audit_id(path):

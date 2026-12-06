@@ -11,8 +11,9 @@ from pathlib import Path
 from statistics import mean, pstdev
 
 from .database import connect, write_transaction
+from . import tuning
 from .features import SCHEMA_VERSION
-from .storage import DetectionAlert, reconcile_detection_alerts
+from .storage import DetectionAlert, reconcile_detection_alerts, split_risk_evidence
 
 
 LOG = logging.getLogger(__name__)
@@ -24,6 +25,8 @@ POLICIES = {
     "dns_tunneling": ("Possible DNS tunneling", 78, "Many distinct, long DNS labels shared one parent domain."),
     "data_exfiltration": ("Possible data exfiltration", 80, "External upload volume exceeded the host baseline and return traffic."),
     "lateral_movement": ("Possible lateral movement", 76, "One process exchanged administrative traffic with several internal peers."),
+    "udp_scan": ("Possible UDP port scan", 60, "Small UDP datagrams reached many ports on one peer."),
+    "brute_force": ("Possible brute-force login attempts", 74, "Many new connections hit one login service on one peer."),
     "isolation_forest": ("Sustained traffic anomaly", 55, "Two disjoint windows exceeded the calibrated Isolation Forest threshold."),
 }
 
@@ -43,6 +46,14 @@ class DetectionStats:
     updated: int = 0
     unchanged: int = 0
     withdrawn: int = 0
+
+
+def _history_ms() -> int:
+    return int(tuning.current["general"]["history_seconds"] * 1000)
+
+
+def _cooldown_ms() -> int:
+    return int(tuning.current["general"]["cooldown_seconds"] * 1000)
 
 
 def _zone(address: str) -> str:
@@ -140,10 +151,22 @@ def build_evidence(kind: str, anchor: Event, flows: list[Event], metrics: dict) 
     return evidence
 
 
-def _finding(kind: str, anchor: Event, scope: tuple, flows: list[Event], **metrics: float) -> Finding:
-    title, score, explanation = POLICIES[kind]
+def _finding(kind: str, anchor: Event, scope: tuple, flows: list[Event], *, strength: float = 1.0,
+             **metrics: float) -> Finding:
+    """Score from the configured range: base_score at the threshold, rising as strength (observed/required) grows."""
+    title, _, explanation = POLICIES[kind]
+    score = tuning.score_for(kind, strength)
     evidence = build_evidence(kind, anchor, flows, metrics)
     return Finding((kind, *scope), DetectionAlert(anchor.fid, kind, title, score, explanation, evidence))
+
+
+def _escalate(first: DetectionAlert, stronger: DetectionAlert) -> DetectionAlert:
+    """Keep the first alert's anchor but carry the stronger score and measurements of a growing attack."""
+    head = dict(stronger.evidence[0], feature_vector_id=first.feature_vector_id,
+                correlated_event_id=first.evidence[0]["correlated_event_id"],
+                window_end_ms=first.evidence[0]["window_end_ms"])
+    return DetectionAlert(first.feature_vector_id, first.detector, first.title, stronger.score,
+                          first.explanation, [head, *stronger.evidence[1:]])
 
 
 def _scan(e: Event, window: list[Event]) -> Finding | None:
@@ -158,10 +181,12 @@ def _scan(e: Event, window: list[Event]) -> Finding | None:
     """
     if e.direction not in ("inbound", "outbound") or e.protocol != "TCP" or not e.port:
         return None
+    t = tuning.current["port_scan"]
     endpoint = (e.src, e.dst)
     strict = [f for f in window if f.direction == e.direction and f.iface == e.iface
               and (f.src, f.dst) == endpoint and f.protocol == "TCP" and f.port
-              and f.flags & 2 and not f.flags & 16 and f.packets <= 4 and f.size <= 512]
+              and f.flags & 2 and not f.flags & 16 and f.packets <= t["max_probe_packets"]
+              and f.size <= t["max_probe_bytes"]]
     reverse_first: dict[tuple, int] = {}
     for f in window:
         if f.direction != e.direction and f.iface == e.iface and f.protocol == "TCP":
@@ -169,39 +194,83 @@ def _scan(e: Event, window: list[Event]) -> Finding | None:
             reverse_first[key] = min(reverse_first.get(key, f.first), f.first)
     completed = [f for f in window if f.direction == e.direction and f.iface == e.iface
                  and (f.src, f.dst) == endpoint and f.protocol == "TCP" and f.port
-                 and f.flags & 2 and f.flags & 16 and f.packets <= 8 and f.size <= 4096
+                 and f.flags & 2 and f.flags & 16 and f.packets <= t["max_connect_packets"]
+                 and f.size <= t["max_connect_bytes"]
                  and reverse_first.get((f.dst, f.src, f.port, f.sport), f.first) >= f.first]
     keep = {f.flow for f in strict} | {f.flow for f in completed}
     probes = [f for f in window if f.flow in keep]
     ports = len({f.port for f in probes})
-    if probes and probes[-1].fid == e.fid and ports >= 12:
-        return _finding("port_scan", e, (e.iface, e.src, e.dst), probes, distinct_syn_only_ports=ports,
-                        minimum_ports=12, short_probe_flows=len(probes))
+    if probes and probes[-1].fid == e.fid and ports >= t["min_ports"]:
+        return _finding("port_scan", e, (e.iface, e.src, e.dst), probes, strength=ports / t["min_ports"],
+                        distinct_syn_only_ports=ports, minimum_ports=t["min_ports"], short_probe_flows=len(probes))
+    return None
+
+
+def _udp_scan(e: Event, window: list[Event]) -> Finding | None:
+    """Count small UDP datagrams to distinct ports on one peer. Replies to earlier flows are not probes."""
+    if e.direction not in ("inbound", "outbound") or e.protocol != "UDP" or not e.port:
+        return None
+    t = tuning.current["udp_scan"]
+    endpoint = (e.src, e.dst)
+    reverse_first: dict[tuple, int] = {}
+    for f in window:
+        if f.direction != e.direction and f.iface == e.iface and f.protocol == "UDP":
+            key = (f.src, f.dst, f.sport, f.port)
+            reverse_first[key] = min(reverse_first.get(key, f.first), f.first)
+    probes = [f for f in window if f.direction == e.direction and f.iface == e.iface
+              and (f.src, f.dst) == endpoint and f.protocol == "UDP" and f.port
+              and f.packets <= t["max_probe_packets"] and f.size <= t["max_probe_bytes"]
+              and reverse_first.get((f.dst, f.src, f.port, f.sport), f.first) >= f.first]
+    ports = len({f.port for f in probes})
+    if probes and probes[-1].fid == e.fid and ports >= t["min_ports"]:
+        return _finding("udp_scan", e, (e.iface, e.src, e.dst), probes, strength=ports / t["min_ports"],
+                        distinct_udp_ports=ports, minimum_ports=t["min_ports"], probe_flows=len(probes))
+    return None
+
+
+def _brute(e: Event, window: list[Event]) -> Finding | None:
+    """Count new connections from one source to one login service on one peer."""
+    t = tuning.current["brute_force"]
+    if e.direction not in ("inbound", "outbound") or e.protocol != "TCP" or e.port not in t["service_ports"]:
+        return None
+    attempts = [f for f in window if f.direction == e.direction and f.iface == e.iface
+                and (f.src, f.dst, f.port) == (e.src, e.dst, e.port) and f.protocol == "TCP"
+                and f.flags & 2 and f.sport and f.size <= t["max_attempt_bytes"]]
+    count = len({f.sport for f in attempts})
+    if attempts and attempts[-1].fid == e.fid and count >= t["min_attempts"]:
+        return _finding("brute_force", e, (e.iface, e.src, e.dst, e.port), attempts, strength=count / t["min_attempts"],
+                        connection_attempts=count, minimum_attempts=t["min_attempts"], service_port=e.port)
     return None
 
 
 def _beacon(e: Event, history: deque[Event]) -> Finding | None:
     if e.zone != "external" or e.protocol != "TCP" or e.owner is None or not e.flags & 2:
         return None
+    t = tuning.current["c2_beaconing"]
     sessions = [f for f in history if f.direction == "outbound" and f.protocol == "TCP" and f.flags & 2
                 and (f.iface, f.src, f.dst, f.port, f.owner) == (e.iface, e.src, e.dst, e.port, e.owner)
-                and f.first >= e.end - 900_000]
-    sessions = sorted(sessions, key=lambda f: (f.first, f.flow))[-8:]
-    if len(sessions) < 6 or sessions[-1].fid != e.fid or any(f.size > 2048 or not f.sport for f in sessions):
+                and f.first >= e.end - _history_ms()]
+    sessions = sorted(sessions, key=lambda f: (f.first, f.flow))[-(t["min_sessions"] + 2):]
+    if (len(sessions) < t["min_sessions"] or sessions[-1].fid != e.fid
+            or any(f.size > t["max_session_bytes"] or not f.sport for f in sessions)):
         return None
     if len({f.sport for f in sessions}) != len(sessions):
         return None
     gaps = [b.first - a.first for a, b in zip(sessions, sessions[1:])]
     period = mean(gaps)
-    if 5000 <= period <= 180_000 and pstdev(gaps) <= 0.12 * period:
+    limit = t["max_interval_cv"]
+    if t["min_interval_ms"] <= period <= t["max_interval_ms"] and pstdev(gaps) <= limit * period:
+        cv = pstdev(gaps) / period
         return _finding("c2_beaconing", e, (e.iface, e.src, e.dst, e.port, e.owner), sessions,
+                        strength=limit / max(cv, limit / 8),
                         distinct_connections=len(sessions), mean_interval_ms=round(period, 2),
-                        interval_cv=round(pstdev(gaps) / period, 4), max_interval_cv=0.12, source_pid=e.owner[0])
+                        interval_cv=round(cv, 4), max_interval_cv=limit, source_pid=e.owner[0])
     return None
 
 
 def _dns(e: Event, outbound: list[Event]) -> Finding | None:
-    if not e.names or (e.dns.get("query_count") or 0) < 16:
+    t = tuning.current["dns_tunneling"]
+    if not e.names or (e.dns.get("query_count") or 0) < t["min_queries"]:
         return None
     groups: dict[str, Counter] = {}
     sources: dict[str, list[Event]] = {}
@@ -211,26 +280,30 @@ def _dns(e: Event, outbound: list[Event]) -> Finding | None:
         parents = set()
         for name, count in f.names.items():
             label, _, parent = name.partition(".")
-            if len(label) < 24 or "." not in parent or parent.endswith((".arpa", ".local")):
+            if len(label) < t["min_label_length"] or "." not in parent or parent.endswith((".arpa", ".local")):
                 continue
             entropy = -sum((n / len(label)) * math.log2(n / len(label)) for n in Counter(label).values())
-            if entropy >= 3.2:
+            if entropy >= t["min_label_entropy"]:
                 groups.setdefault(parent, Counter())[label] += count
                 parents.add(parent)
         for parent in parents:
             sources.setdefault(parent, []).append(f)
     for parent, labels in sorted(groups.items(), key=lambda item: -len(item[1])):
         total = sum(labels.values())
-        if sources[parent][-1].fid == e.fid and total >= 16 and len(labels) >= max(12, 0.65 * total):
+        if (sources[parent][-1].fid == e.fid and total >= t["min_queries"]
+                and len(labels) >= max(t["min_distinct_labels"], t["min_distinct_ratio"] * total)):
             return _finding("dns_tunneling", e, (e.iface, e.src, e.dst, parent), sources[parent],
+                            strength=total / t["min_queries"],
                             qualifying_questions=total, distinct_long_labels=len(labels),
-                            minimum_label_length=24, minimum_label_entropy=3.2)
+                            minimum_label_length=t["min_label_length"], minimum_label_entropy=t["min_label_entropy"])
     return None
 
 
 def _exfil(e: Event, outbound: list[Event], window: list[Event]) -> Finding | None:
+    t = tuning.current["data_exfiltration"]
     center, std = e.baseline.get("mean"), e.baseline.get("std")
-    if e.zone != "external" or e.protocol not in ("TCP", "UDP") or (e.baseline.get("samples") or 0) < 12:
+    if (e.zone != "external" or e.protocol not in ("TCP", "UDP")
+            or (e.baseline.get("samples") or 0) < t["min_baseline_samples"]):
         return None
     if not all(type(v) in (int,float) and math.isfinite(v) and v >= 0 for v in (center,std)):
         return None
@@ -238,9 +311,9 @@ def _exfil(e: Event, outbound: list[Event], window: list[Event]) -> Finding | No
     replies = [f for f in window if f.direction == "inbound" and f.src == e.dst and f.dst == e.src
                and f.protocol in ("TCP", "UDP")]
     tx, rx = sum(f.size for f in sent), sum(f.size for f in replies)
-    threshold = max(8 * 1024**2, 4 * center, center + 6 * std)
-    if tx >= threshold and tx >= 8 * max(rx, 1):
-        return _finding("data_exfiltration", e, (e.iface, e.src, e.dst), sent + replies,
+    threshold = max(t["min_bytes"], t["baseline_multiplier"] * center, center + t["baseline_std_multiplier"] * std)
+    if tx >= threshold and tx >= t["min_upload_ratio"] * max(rx, 1):
+        return _finding("data_exfiltration", e, (e.iface, e.src, e.dst), sent + replies, strength=tx / threshold,
                         outbound_peer_bytes=tx, inbound_peer_bytes=rx, threshold_bytes=math.ceil(threshold),
                         host_baseline_mean_bytes=center, baseline_samples=e.baseline["samples"])
     return None
@@ -263,9 +336,10 @@ def _lateral(e: Event, outbound: list[Event], window: list[Event]) -> Finding | 
                 owner = f.owner
     confirmed = [(f, r) for f, r in pairs if f.owner == owner]
     peers = len({f.dst for f, _ in confirmed})
-    if owner and peers >= 4:
+    needed = tuning.current["lateral_movement"]["min_peers"]
+    if owner and peers >= needed:
         return _finding("lateral_movement", e, (e.iface, owner), [v for pair in confirmed for v in pair],
-                        confirmed_admin_peers=peers, minimum_peers=4, source_pid=owner[0], process_start_ms=owner[1])
+                        strength=peers / needed, confirmed_admin_peers=peers, minimum_peers=needed, source_pid=owner[0], process_start_ms=owner[1])
     return None
 
 
@@ -275,7 +349,7 @@ def _rules(e: Event, history: deque[Event]) -> list[Finding]:
     window = [f for f in history if f.end > e.start and f.iface == e.iface]
     local = e.src if e.direction == "outbound" else e.dst
     outbound = [f for f in window if f.direction == "outbound" and f.src == local]
-    findings = [_lateral(e, outbound, window), _scan(e, window)]
+    findings = [_lateral(e, outbound, window), _scan(e, window), _udp_scan(e, window), _brute(e, window)]
     if e.direction == "outbound":
         findings.extend((_beacon(e, history), _dns(e, outbound), _exfil(e, outbound, window)))
     return [finding for finding in findings if finding is not None]
@@ -389,7 +463,7 @@ def run_detection(database_path: Path | str, *, rules: bool = True, anomaly: boo
                     history.clear()
                     last_alert.clear()
                     forest = _Forest() if anomaly else None
-                while history and history[0].end < min(event.start, event.end - 900_000):
+                while history and history[0].end < min(event.start, event.end - _history_ms()):
                     history.popleft()
                 history.append(event)
                 hits = _rules(event, history) if rules else []
@@ -399,9 +473,14 @@ def run_detection(database_path: Path | str, *, rules: bool = True, anomaly: boo
                         hits.append(extra)
                 for hit in hits:
                     last = last_alert.get(hit.scope)
-                    if last is None or event.end - last >= 300_000:
+                    if last is None or event.end - last[0] >= _cooldown_ms():
                         desired[(event.fid, hit.alert.detector)] = hit.alert
-                        last_alert[hit.scope] = event.end
+                        last_alert[hit.scope] = (event.end, event.fid, hit.alert)
+                    elif hit.alert.score > last[2].score:
+                        # The same attack kept growing inside the cooldown. Raise the existing alert.
+                        stronger = _escalate(last[2], hit.alert)
+                        desired[(last[1], hit.alert.detector)] = stronger
+                        last_alert[hit.scope] = (last[0], last[1], stronger)
                 stats.vectors += 1
             stats.active = len(desired)
             with write_transaction(db):
@@ -427,12 +506,12 @@ def run_live_detection(database_path: Path | str, since_ms: int) -> int:
     """
     try:
         with connect(database_path) as db:
-            events = _events(db, since_ms - 900_000)
+            events = _events(db, since_ms - _history_ms())
             history: dict[str, deque[Event]] = {}
             found: list[tuple[Event, DetectionAlert]] = []
             for event in events:
                 recent = history.setdefault(event.host, deque())
-                while recent and recent[0].end < min(event.start, event.end - 900_000):
+                while recent and recent[0].end < min(event.start, event.end - _history_ms()):
                     recent.popleft()
                 recent.append(event)
                 if event.end >= since_ms:
@@ -444,18 +523,29 @@ def run_live_detection(database_path: Path | str, since_ms: int) -> int:
                 db.execute("BEGIN IMMEDIATE")
                 for event, alert in found:
                     # One alert per detector and endpoint pair in five minutes.
-                    repeat = db.execute("""SELECT 1 FROM alerts a
+                    repeat = db.execute("""SELECT a.id,a.feature_vector_id,a.risk_score,a.evidence_json FROM alerts a
                         JOIN feature_vectors f ON f.id=a.feature_vector_id
                         JOIN correlated_events c ON c.id=f.correlated_event_id
                         JOIN network_events n ON n.id=c.network_event_id
                         WHERE json_extract(a.evidence_json,'$[0].detector')=?
                         AND n.host_id=? AND n.interface=? AND n.src_ip=? AND n.dst_ip=?
-                        AND ABS(json_extract(a.evidence_json,'$[0].window_end_ms')-?)<300000""",
-                        (alert.detector, event.host, event.iface, event.src, event.dst, event.end)).fetchone()
+                        AND ABS(json_extract(a.evidence_json,'$[0].window_end_ms')-?)<?""",
+                        (alert.detector, event.host, event.iface, event.src, event.dst, event.end, _cooldown_ms())).fetchone()
                     if repeat is None:
                         # An empty enabled set means existing alerts are never withdrawn.
                         inserted += reconcile_detection_alerts(
                             db, {(event.fid, alert.detector): alert}, set())[0]
+                        continue
+                    measurements, assessment = split_risk_evidence(json.loads(repeat["evidence_json"]))
+                    stored = assessment["detector_input"]["score"] if assessment else repeat["risk_score"]
+                    if alert.score > stored:
+                        # The attack is still growing. Raise the score and measurements of the existing alert.
+                        stronger = _escalate(DetectionAlert(repeat["feature_vector_id"], alert.detector, alert.title,
+                                                            stored, alert.explanation, measurements), alert)
+                        db.execute("UPDATE alerts SET risk_score=?,severity=?,evidence_json=? WHERE id=?",
+                                   (stronger.score, "high" if stronger.score >= 70 else "medium",
+                                    json.dumps(stronger.evidence, allow_nan=False, sort_keys=True,
+                                               separators=(",", ":")), repeat["id"]))
             return inserted
     except (sqlite3.Error, ValueError, ArithmeticError, TypeError, AttributeError) as exc:
         LOG.warning("Live detection pass deferred (%s)", type(exc).__name__)

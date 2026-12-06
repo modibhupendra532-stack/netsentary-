@@ -23,6 +23,7 @@ from netsentry.features import FeatureError, build_feature_vectors
 from netsentry.forecast import ForecastError, run_forecasting
 from netsentry.live import follow_alerts
 from netsentry.risk import RiskError, run_risk_scoring
+from netsentry import tuning
 from netsentry.settings import CaptureSettings, HostSettings, Settings, SettingsError, load_settings
 
 
@@ -185,8 +186,9 @@ def main() -> int:
         parser.error("Supply a positive --request-id only for audit, approve, deny, execute or rollback")
     try:
         settings = load_settings(args.config)
+        tuning.configure(settings.detection.thresholds)
         initialize_database(settings.database.path)
-    except (SettingsError, OSError, sqlite3.Error) as exc:
+    except (SettingsError, tuning.TuningError, OSError, sqlite3.Error) as exc:
         print(f"Startup failed: {exc}", file=sys.stderr)
         return 1
     print(f"{settings.app.name} | environment={settings.app.environment}")
