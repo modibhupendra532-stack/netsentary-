@@ -1,0 +1,200 @@
+"""Persist normalized network flows and host metadata in SQLite."""
+
+import json
+import sqlite3
+from time import time_ns
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import NamedTuple
+
+from .database import write_transaction
+
+
+@dataclass(frozen=True)
+class Observation:
+    """Metadata from one IP packet. Application fields are optional and pre-sanitized."""
+
+    timestamp_ms: int
+    src_ip: str
+    src_port: int | None
+    dst_ip: str
+    dst_port: int | None
+    protocol: str
+    size: int
+    direction: str
+    tcp_flags: int | None = None
+    dns_query: str | None = None
+    http_method: str | None = None
+    http_path: str | None = None
+    tls_sni: str | None = None
+    dns_questions: tuple[str, ...] | None = None
+    dns_response_size: int | None = None
+
+
+_UPSERT = """
+INSERT INTO network_events (
+    host_id, interface, first_seen_ms, last_seen_ms, src_ip, src_port, dst_ip, dst_port,
+    protocol, packet_count, byte_count, direction, tcp_flags, dns_query, http_method,
+    http_path, tls_sni, process_id, syn_count, dns_query_count, dns_response_count, dns_response_bytes
+) VALUES (
+    :host_id, :interface, :timestamp_ms, :timestamp_ms, :src_ip, :src_port, :dst_ip, :dst_port,
+    :protocol, 1, :size, :direction, :tcp_flags, :dns_query, :http_method,
+    :http_path, :tls_sni, NULL, :syn_count, :dns_query_count, :dns_response_count, :dns_response_bytes
+)
+ON CONFLICT DO UPDATE SET
+    first_seen_ms = MIN(first_seen_ms, excluded.first_seen_ms),
+    last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms),
+    packet_count = packet_count + 1,
+    byte_count = byte_count + excluded.byte_count,
+    syn_count = syn_count + excluded.syn_count,
+    dns_query_count = dns_query_count + excluded.dns_query_count,
+    dns_response_count = dns_response_count + excluded.dns_response_count,
+    dns_response_bytes = dns_response_bytes + excluded.dns_response_bytes,
+    tcp_flags = CASE WHEN excluded.tcp_flags IS NULL THEN tcp_flags
+                     ELSE COALESCE(tcp_flags, 0) | excluded.tcp_flags END,
+    dns_query = COALESCE(excluded.dns_query, dns_query),
+    http_method = COALESCE(excluded.http_method, http_method),
+    http_path = CASE WHEN excluded.http_method IS NULL THEN http_path ELSE excluded.http_path END,
+    tls_sni = COALESCE(excluded.tls_sni, tls_sni)
+"""
+
+
+def store_observations(connection: sqlite3.Connection, host_id: str, interface: str,
+                       batch: Sequence[Observation]) -> None:
+    """Merge one batch atomically. SQLite's unique flow index also covers absent ports."""
+    context = {"host_id": host_id, "interface": interface}
+    with write_transaction(connection):
+        for item in batch:
+            names = item.dns_questions
+            if names is None and item.dns_query is not None:
+                names = (item.dns_query,)
+            values = vars(item) | context | {
+                "syn_count": int(bool((item.tcp_flags or 0) & 2)) if item.protocol == "TCP" else 0,
+                "dns_query_count": int(names is not None),
+                "dns_response_count": int(item.dns_response_size is not None),
+                "dns_response_bytes": item.dns_response_size or 0,
+            }
+            if item.protocol == "TCP" and item.tcp_flags is None:
+                values["syn_count"] = None
+            if names:
+                flow_id = connection.execute(_UPSERT + " RETURNING id", values).fetchone()[0]
+                connection.executemany("""
+                    INSERT INTO flow_dns_domains(network_event_id,name,question_count) VALUES (?,?,1)
+                    ON CONFLICT(network_event_id,name) DO UPDATE SET question_count=question_count+1
+                """, ((flow_id, name) for name in names))
+            else:
+                connection.execute(_UPSERT, values)
+
+
+class ProcessEvent(NamedTuple):
+    """A process sample or a socket observation with its kernel-reported owner."""
+
+    observed_at_ms: int
+    pid: int | None
+    process_start_ms: int | None = None
+    parent_pid: int | None = None
+    process_name: str | None = None
+    executable_path: str | None = None
+    username: str | None = None
+    cpu_percent: float | None = None
+    rss_bytes: int | None = None
+    protocol: str | None = None
+    local_ip: str | None = None
+    local_port: int | None = None
+    remote_ip: str | None = None
+    remote_port: int | None = None
+    socket_status: str | None = None
+
+
+class NetworkCounters(NamedTuple):
+    """Cumulative system-wide network I/O reported by psutil at one poll."""
+
+    observed_at_ms: int
+    bytes_sent: int
+    bytes_recv: int
+    packets_sent: int
+    packets_recv: int
+
+
+HostEvent = ProcessEvent | NetworkCounters
+
+
+def store_host_events(connection: sqlite3.Connection, host_id: str, batch: Sequence[HostEvent]) -> None:
+    """Commit process, socket and host-wide observations together on the writer connection."""
+    with write_transaction(connection):
+        for model, table in ((ProcessEvent, "process_events"), (NetworkCounters, "host_network_counters")):
+            columns = ", ".join(("host_id", *model._fields))
+            placeholders = ", ".join("?" for _ in range(len(model._fields) + 1))
+            connection.executemany(
+                f"INSERT INTO {table} ({columns}) VALUES ({placeholders})",
+                ((host_id, *event) for event in batch if isinstance(event, model)),
+            )
+
+
+
+@dataclass(frozen=True)
+class DetectionAlert:
+    """Evidence and severity for a detector-owned alert."""
+
+    feature_vector_id: int
+    detector: str
+    title: str
+    score: float
+    explanation: str
+    evidence: list[dict]
+
+
+RISK_SOURCE = "netsentry.risk.v1"
+
+
+def split_risk_evidence(evidence: list[dict]) -> tuple[list[dict], dict | None]:
+    """Separate detector measurements from the risk assessment appended to a detector alert."""
+    if len(evidence) > 1 and evidence[-1].get("source") == RISK_SOURCE:
+        return evidence[:-1], evidence[-1]
+    return evidence, None
+
+
+def reconcile_detection_alerts(db: sqlite3.Connection, desired: dict[tuple[int, str], DetectionAlert],
+                               enabled: set[str]) -> tuple[int, int, int, int]:
+    """Reconcile owned alerts in the caller's transaction, preserving IDs and audit links."""
+    existing = {}
+    for row in db.execute("""
+        SELECT *, json_extract(evidence_json,'$[0].detector') AS detector FROM alerts
+        WHERE json_extract(evidence_json,'$[0].source')='netsentry.detect.v1'
+    """):
+        if row["detector"] in enabled:
+            existing[row["feature_vector_id"], row["detector"]] = row
+    inserted = updated = unchanged = withdrawn = 0
+    for key, alert in desired.items():
+        payload = json.dumps(alert.evidence, allow_nan=False, sort_keys=True, separators=(",", ":"))
+        severity = "high" if alert.score >= 70 else "medium"
+        values = (alert.title, alert.explanation, alert.score, severity, payload)
+        old = existing.pop(key, None)
+        if old is None:
+            db.execute("""INSERT INTO alerts
+                (feature_vector_id,created_at_ms,title,explanation,risk_score,severity,evidence_json)
+                VALUES (?,?,?,?,?,?,?)""", (alert.feature_vector_id, time_ns() // 1_000_000, *values))
+            inserted += 1
+        else:
+            measurements, assessment = split_risk_evidence(json.loads(old["evidence_json"]))
+            # Compare detector-owned inputs, so replay preserves an unchanged composite assessment.
+            if assessment is not None:
+                original = assessment["detector_input"]
+                same = (old["title"] == alert.title and original["explanation"] == alert.explanation
+                        and original["score"] == alert.score and measurements == alert.evidence)
+            else:
+                same = tuple(old[k] for k in ("title", "explanation", "risk_score", "severity", "evidence_json")) == values
+            if same:
+                unchanged += 1
+                continue
+            db.execute("UPDATE alerts SET title=?,explanation=?,risk_score=?,severity=?,evidence_json=?,primary_forecast_id=NULL WHERE id=?",
+                       (*values, old["id"]))
+            updated += 1
+    for row in existing.values():
+        evidence, _ = split_risk_evidence(json.loads(row["evidence_json"]))
+        if evidence[0].get("state") != "withdrawn":
+            evidence[0]["state"] = "withdrawn"
+            db.execute("""UPDATE alerts SET risk_score=0,severity='low',explanation=?,evidence_json=?,primary_forecast_id=NULL WHERE id=?""",
+                       ("Withdrawn after replay of revised telemetry.", json.dumps(evidence), row["id"]))
+            withdrawn += 1
+    return inserted, updated, unchanged, withdrawn

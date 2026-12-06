@@ -1,0 +1,188 @@
+# NetSentry
+
+NetSentry is an endpoint and network monitoring project. Startup loads typed configuration and initializes SQLite. Live network capture and host telemetry are opt-in.
+
+NetSentry runs only on the monitored (victim) machine. The traffic generator is a separate project deployed only on the attacker VM.
+
+## Windows startup
+
+Open PowerShell in the project root. If you already have a virtual environment, use its Python directly.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install PyYAML
+.\.venv\Scripts\python.exe run_netsentry.py
+```
+
+With an activated environment the startup command is `python run_netsentry.py`. For a new environment, create it with `python -m venv .venv`. To install the full project dependency set, use `python -m pip install -r requirements.txt` in that environment.
+
+## Live capture in a VM
+
+In the VM, install Scapy and grant the account access to the capture adapter. Windows uses Npcap. With the project environment active, list adapters and start capture on the adapter carrying your test traffic.
+
+```powershell
+python -m pip install "scapy>=2.6,<3" pytest
+python -c "from scapy.all import conf; conf.ifaces.show()"
+python run_netsentry.py --capture --interface "Ethernet"
+```
+
+Use the adapter's Scapy name in place of `Ethernet`. A null interface selects Scapy's default. Set `capture.enabled` to true to capture on startup. Press Ctrl+C to close the listener, commit queued observations and print the counters.
+
+Each SQLite row represents one direction of a five-tuple per host, interface and UTC minute. Timestamps are epoch milliseconds. Byte counts use observed on-wire lengths when available. TCP flags are combined across packets. Direction is relative to the interface IPs and can be inbound, outbound, local or unknown. Process ID stays NULL until process attribution exists.
+
+Scapy decodes frames in memory. Only selected fields enter the queue. DNS questions and visible TLS ClientHello server names are normalized. HTTP/1 request paths keep common static route segments and redact other segments. Query strings and fragments are discarded. Encrypted or split application headers can leave fields NULL. A row keeps the last available DNS, HTTP and TLS metadata in capture order.
+
+The writer commits batches while capture runs. A full queue drops the newest observation and counts it. The configured capacity is 4096 by default, with an upper limit of 5000. The shutdown counters cover application queue drops and malformed packets; the adapter may also drop frames before Scapy receives them.
+
+Run `python -m pytest tests/test_capture.py -q` for offline checks. For a live check, ping the VM gateway during capture, then stop with Ctrl+C. The following read-only query shows recent flows.
+
+```powershell
+python -c "import sqlite3; db=sqlite3.connect('file:data/netsentry.db?mode=ro',uri=True); print(*db.execute('SELECT interface,src_ip,dst_ip,protocol,packet_count,byte_count,direction FROM network_events ORDER BY last_seen_ms DESC LIMIT 5'),sep='\n'); db.close()"
+```
+
+## Live host telemetry
+
+With the project environment active, run:
+
+```powershell
+python -m pip install "psutil>=6.1,<8"
+python run_netsentry.py --host
+```
+
+Set `host_collection.enabled` to true to enable polling on startup. The default interval is three seconds, configured by `host_collection.interval_seconds`. To collect both host and network metadata, use `--host --capture`. Ctrl+C drains the queues and prints the committed event counts.
+
+Each poll records process identity, executable path, account, RSS and CPU usage when available. CPU percentage uses two samples of the same PID and start time, so a new process initially has NULL CPU. Observations of Internet sockets include protocol, state and available endpoints. Restricted fields and unknown socket owners remain NULL. Host-wide network counters record cumulative bytes and packets sent and received. The collector reads only the listed metadata. Its queue holds up to 5,000 events and counts observations dropped on overflow.
+
+## Flow and process correlation
+
+Run `python run_netsentry.py --correlate` to reconcile stored observations. To see matches during collection, add `--correlate` to the collector command, for example `python run_netsentry.py --capture --host --interface "Wi-Fi" --correlate`. Live correlation refreshes recent flow buckets. After Ctrl+C, a full pass includes late historical observations. Replaying preserves each flow's correlation ID and can revise its process link when new evidence arrives.
+
+Correlation uses the host, transport protocol, local IP and port, and the peer endpoint. It uses the destination for inbound traffic and the source for outbound and local traffic. Socket observations must agree on PID and process start time. A corresponding process sample must fall inside the flow interval extended by `correlation.window_seconds` on each side. A known flow PID must agree. A wildcard binding or unconnected UDP socket requires a known flow PID. A listening TCP socket alone cannot establish ownership. Ambiguous and unsupported flows get a NULL process link.
+
+One `correlated_events` row represents one directional flow bucket. Its timestamp is the flow's last-seen time and its optional foreign key points to a process sample. `netsentry.correlate.build_sequences(database_path, length, stride=1)` streams full event-count windows in timestamp order, within each host. Unresolved flows remain in the sequence. The CLI uses `forecasting.sequence_length` (default 20) and stride 1.
+
+## Detection and forecasting features
+
+Run `python run_netsentry.py --features` to reconcile saved inputs and persist feature vectors. Combined with collectors, the feature replay runs after shutdown and queue drain. Schedule this batch when collectors are idle on large databases. It uses a single SQLite transaction and preserves vector IDs on replay.
+
+Every correlated flow anchors a vector, including warm-up. The 60-second window includes completed flow buckets with last-seen times in `(anchor - 60s, anchor]`, ordered by network event ID on ties. Packet/byte counts include whole buckets. Unique ports count destination ports. The direction ratio uses outbound and inbound packets. Intervals are gaps between bucket end times in milliseconds. Hosts have separate windows and histories.
+
+Capture now counts SYN-bearing packets (including SYN/ACK), decoded DNS requests and complete DNS replies. It retains normalized DNS question names and their counts. DNS query frequency is requests per second over the configured feature window. Query length is the mean character count across named questions, weighted by occurrence. Response size is mean DNS message bytes, excluding transport headers. Missing historical measurements and undefined divisions use JSON null.
+
+Process features use host observations available by the anchor time. They include the executable, parent PID and available parent name, CPU, RSS and distinct socket endpoints at the latest eligible socket poll. Each numeric baseline reports the mean, population standard deviation and raw deviation from up to 20 preceding host vectors. Sequence features contain the last ten host events (or the available prefix), their types, inter-event gaps and cumulative packet/byte counts starting at the first sequence event.
+
+## Detection
+
+Run `python run_netsentry.py --detect` on saved vectors, or add `--features` to refresh them first. During capture, detection runs after the queues drain. `detection.enabled` opts in at startup. The independent `rules_enabled` and `anomaly_model_enabled` switches select the engines.
+
+Five rules check port probing, periodic external connections, DNS tunneling indicators, unusually large external uploads and internal administrative fan-out. Evidence records feature and flow IDs, measurements and thresholds. PID and process creation time distinguish process identities. Legitimate administration, backups and scheduled connections can resemble these patterns.
+
+Isolation Forest uses at least 64 prior eligible vectors per host. Training and calibration precede the scored window. A model alert needs two disjoint outlying windows with substantial increases in multiple measurements. Cold-start or incomplete vectors can remain unscored. The learned baseline can contain previously undetected abnormal activity.
+
+Replay preserves alert IDs and groups repeat findings by scope over five minutes. Superseded detector alerts retain their evidence with a withdrawn status. To inspect active detection alerts, filter `alerts` by `json_extract(evidence_json,'$[0].source')='netsentry.detect.v1'` and `json_extract(evidence_json,'$[0].state')='active'`.
+
+## Configuration
+
+The default file is `config/settings.yaml`. Set the process environment variable `NETSENTRY_CONFIG` to use a different YAML file. An explicit `--config PATH` takes precedence. Relative database paths resolve from the YAML file's directory. The default database is `data/netsentry.db` under the project root. The project ignores generated database files. The Python entry point reads process environment variables directly.
+
+## Storage
+
+Startup creates nine tables in one transaction. Repeated startup preserves existing rows. Each worker should open its own connection through `database.connect()`. The helper enables foreign keys, commits on success, rolls back on failure and closes the connection. SQLite serializes writes with a bounded lock wait.
+
+| Table | Purpose |
+|---|---|
+| `network_events` | Flow metadata and observed traffic counts |
+| `flow_dns_domains` | Normalized DNS question names and observation counts per flow |
+| `process_events` | Process samples (NULL protocol) and TCP/UDP socket observations |
+| `host_network_counters` | Per-poll host-wide network I/O counters |
+| `correlated_events` | Link a flow with a process observation when available |
+| `feature_vectors` | Features for an observation window |
+| `forecasts` | Next-event and horizon-risk outputs |
+| `alerts` | Detection evidence and severity |
+| `actions` | Response requests, approval decisions, execution and rollback history |
+
+## Forecasting
+
+Run `python run_netsentry.py --forecast` on saved feature vectors. With `--features --forecast`, NetSentry rebuilds vectors first. Each host's latest complete sequence produces up to one next-event forecast and one independent 10-minute probability per trained risk. The forecast time is the last observed event time in milliseconds UTC. Replaying archived inputs produces historical forecasts.
+
+The multiclass random forest learns the next observed flow-event type. Each binary forest learns from complete annotated recordings of that host. Training requires at least 16 historical examples and at least two observed target values per model. Input windows use the configured sequence length (default 20). A gap over 10 minutes resets the sequence. Training outcomes must precede the inference window. Binary models use only recordings completed before that cutoff.
+
+Use `python run_netsentry.py --forecast-labels PATH` with an existing UTF-8 JSON file. The root object contains a `recordings` array. Each recording requires `host_id`, `start_ms`, `end_ms`, `observed_risks` and `events`. Each event contains `at_ms` and `risk`. Intervals for the same host must be disjoint. List a risk under `observed_risks` only when its outcomes were monitored for the entire interval. An empty event list then represents verified negatives for those risks. A positive label means an event occurred strictly after the input and within 600 seconds, including the endpoint.
+
+| Risk | Minimum probability | Distinct signals |
+| --- | ---: | ---: |
+| port_scan | 60% | 2 |
+| c2_beaconing, dns_tunneling, lateral_movement, credential_stuffing | 70% | 3 |
+| data_exfiltration, privilege_escalation | 75% | 3 |
+
+A probability below the gate yields `below-threshold`. At or above the gate, insufficient evidence yields `watchlist`, and sufficient evidence yields `active`. Only active risks compete for primary. Priority uses 50% probability, 25% base impact, 15% distinct signal strength and 10% asset sensitivity. Configure `forecasting.asset_sensitivity` by host and risk, using `"*"` for a host default. The fallback is 40/100. Current flow telemetry supplies signals for five risks. Credential stuffing and privilege escalation require separate authentication or privilege evidence before they can become active.
+
+The SQLite `forecasts.details_json` column records the input time, training counts, thresholds, signals, score and primary selection as applicable. Replaying the same inputs preserves IDs. Supplying corrected annotations replaces the labeled results for the scored host anchor and withdraws unsupported heads. Running without annotations leaves previously issued risk forecasts available. Run `python -m pytest tests/test_features.py -k forecast -v` for isolated acceptance checks.
+
+## Risk scoring
+
+Run `python run_netsentry.py --risk` to score stored outputs. The CLI also scores after detection or forecasting. A feature vector is the assessment boundary. The inputs are its strongest active rule score (40%), measured Isolation Forest score (30%), and active primary 10-minute forecast probability (30%). Model values are scaled to 0–100. Missing channels are omitted and the available weights are normalized. Next-event, watchlist and below-threshold forecasts do not contribute. Severity bands start at 0 (low), 40 (medium), 70 (high) and 90 (critical).
+
+The original detection alert IDs retain their evidence, final score, severity and explanation. A forecast-only anchor gets one alert linked to its primary forecast. Each assessment records its contributing IDs, values and effective weights in `alerts.evidence_json`. Scoring historical inputs describes risk at their observation time. Run `python -m pytest tests/test_detect.py -k risk -v` for the risk checks.
+
+## Prevention
+
+Start the local policy worker with `python run_netsentry.py --prevention watch`. It reads committed risk assessments, reloads policy and checks leases every three seconds. Capture and scoring can run in a separate terminal. For one pass that only records decisions, use `python run_netsentry.py --prevention decide`. Its output lists the new request IDs.
+
+| Operator task | CLI arguments after `run_netsentry.py` |
+| --- | --- |
+| Inspect the full chain | `--prevention audit --request-id ID` |
+| Approve or deny | `--prevention approve --request-id ID` or `--prevention deny --request-id ID` |
+| Execute an approved request and wait for cleanup | `--prevention execute --request-id ID` |
+| Roll back immediately | `--prevention rollback --request-id ID` |
+
+Monitor-only records observations with their actual severity. Soft mode temporarily restricts one observed connection using its protocol, local IP and port, and remote IP and port. Hard mode blocks the remote service across local source ports. Both use dedicated outbound Windows Firewall rules on the originating host. Eligible inputs are recent, high or critical detections of beaconing, exfiltration or lateral movement with an attributable outbound flow. Other assessments stay under observation.
+
+Hard blocks always require manual approval. Soft auto-approval requires `require_approval: false`, an explicit low-impact IP in `auto_approve_peers`, and a matching active primary forecast of at least 85%. Treat write access to the SQLite database and policy configuration as local operator access. Native changes require Windows administrator privileges.
+
+Requests expire after five minutes or ten minutes from the original observation, whichever comes first. The watcher reconciles outstanding operations and removes expired or invalidated controls. The standalone execute command also supervises its own lease. Following an abrupt termination, restart the watcher to recover any remaining controls. SQLite `actions` contains linked, append-only decisions, actors, approvals, execution outcomes and rollback results.
+
+Run `python -m pytest tests/test_detect.py -k prevention -v` for the lifecycle tests. The two native Windows cases are opt-in. To exercise both real Firewall scopes and their removal against a documentation-only IP, set `$env:NETSENTRY_NATIVE_TEST='1'` in an administrator PowerShell and run the same test command.
+
+## HTTP API
+
+From the project root, initialize SQLite with `python run_netsentry.py`. Start the local API with `python -m uvicorn netsentry.api:app --app-dir src --host 127.0.0.1 --port 8000`. Open `http://127.0.0.1:8000/docs` for interactive schemas. The API uses the same YAML configuration, including the `NETSENTRY_CONFIG` override. A missing or unavailable database returns HTTP 503.
+
+| GET endpoint | Response |
+| --- | --- |
+| `/api/health` | Database readiness and latest recorded flow time |
+| `/api/dashboard/live` or `/api/dashboard` | Overview metrics, ten latest flows, latest active alert and current primary forecast |
+| `/api/events`, `/api/events/{event_id}` | Flow metadata and matched process identity when known |
+| `/api/alerts`, `/api/alerts/{alert_id}` | Alert severity, explanation and evidence. The list accepts `state=active`, `withdrawn` or `all` |
+| `/api/forecasts` | Recorded predictions, optionally filtered by `kind=next_event` or `horizon_risk` |
+| `/api/forecasts/next-event`, `/api/forecasts/horizon` | Latest next-event prediction (optional `host_id`) and unexpired horizon forecasts |
+| `/api/actions` | Prevention audit history, optionally filtered by `alert_id` |
+
+List endpoints use `limit` (1–200, default 50) and `offset` (default 0). Times are Unix milliseconds. Dashboard packet rate is the total for the last **completed UTC minute**. Active flows are distinct directional connections seen during the trailing 60 seconds. Active forecasts are unexpired, active horizon risks from each host's latest forecast batch. Action requests count the roots of audit chains. Operator actions use the local prevention CLI.
+
+## Streamlit dashboard
+
+From the project directory, start the local dashboard with the same virtual environment as the collectors.
+
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run src\netsentry\dashboard.py --server.address 127.0.0.1
+```
+
+Open [NetSentry](http://127.0.0.1:8501). The dashboard reads the configured SQLite database directly. Home shows the ten newest flow buckets and refreshes that table every two seconds. The traffic chart measures changes in committed packet totals over the last minute while Home is open. Each direction gets its first rate after two samples. Other live sections use `dashboard.refresh_seconds`.
+
+To see new Wi-Fi traffic, run `python run_netsentry.py --capture --interface "Wi-Fi"` in a second activated terminal. Live Events, Alerts, Forecasts, Processes, Flows and Actions explore recorded telemetry. System Health shows the latest stored timestamp for each source. All displayed observation times are UTC.
+
+## Other entry points
+
+`python run_evaluation.py` prints `Not implemented yet` and exits. Standalone training scripts are reserved for future stages.
+
+## Docker
+
+Run `docker compose run --rm netsentry` to initialize the database in the named volume. The container exits after initialization.
+
+## Manual acceptance check
+
+Run startup twice and confirm both runs report the same database path. To inspect the default database on Windows after startup, use:
+
+```powershell
+.\.venv\Scripts\python.exe -c "import sqlite3; db = sqlite3.connect('file:data/netsentry.db?mode=ro', uri=True); print([r[0] for r in db.execute('SELECT name FROM sqlite_schema WHERE type=? ORDER BY name', ('table',))]); db.close()"
+```

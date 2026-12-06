@@ -1,0 +1,194 @@
+"""Load and validate NetSentry's typed YAML configuration."""
+
+import os
+from ipaddress import ip_address
+from dataclasses import MISSING, dataclass, field, fields
+from pathlib import Path
+from typing import TypeVar
+
+import yaml
+
+
+DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "settings.yaml"
+T = TypeVar("T")
+
+
+class SettingsError(ValueError):
+    """Configuration could not be loaded or validated."""
+
+
+@dataclass(frozen=True)
+class AppSettings:
+    name: str
+    environment: str
+
+
+@dataclass(frozen=True)
+class DatabaseSettings:
+    path: Path
+
+
+@dataclass(frozen=True)
+class CaptureSettings:
+    enabled: bool
+    interface: str | None
+    queue_capacity: int
+    store_payload: bool
+
+    def __post_init__(self) -> None:
+        """Reject unsafe capture settings for YAML and programmatic callers."""
+        if not 1 <= self.queue_capacity <= 5000:
+            raise SettingsError("'capture.queue_capacity' must be between 1 and 5000")
+        if self.store_payload:
+            raise SettingsError("'capture.store_payload' must be false")
+
+
+@dataclass(frozen=True)
+class HostSettings:
+    enabled: bool
+    interval_seconds: int
+
+
+@dataclass(frozen=True)
+class CorrelationSettings:
+    window_seconds: int
+
+
+@dataclass(frozen=True)
+class DetectionSettings:
+    enabled: bool
+    rules_enabled: bool
+    anomaly_model_enabled: bool
+
+
+@dataclass(frozen=True)
+class ForecastSettings:
+    enabled: bool
+    sequence_length: int
+    horizon_seconds: int
+    asset_sensitivity: dict[str, dict[str, int]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Validate host-specific impact overrides and the fixed forecast horizon."""
+        if self.horizon_seconds != 600:
+            raise SettingsError("'forecasting.horizon_seconds' must be 600")
+        if not isinstance(self.asset_sensitivity, dict):
+            raise SettingsError("'forecasting.asset_sensitivity' must map hosts to risk scores")
+        for host, risks in self.asset_sensitivity.items():
+            if not isinstance(host, str) or not isinstance(risks, dict) or any(
+                not isinstance(key, str) or type(value) is not int or not 0 <= value <= 100
+                for key, value in risks.items()
+            ):
+                raise SettingsError("Asset sensitivity scores must be integers between 0 and 100")
+
+
+@dataclass(frozen=True)
+class PreventionSettings:
+    mode: str
+    require_approval: bool
+    auto_approve_peers: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        """Accept only explicit host addresses for unattended soft controls."""
+        if self.mode not in {"monitor-only", "soft", "hard"} or type(self.require_approval) is not bool:
+            raise SettingsError("Invalid prevention policy")
+        try:
+            if not isinstance(self.auto_approve_peers, list) or not all(isinstance(v, str) for v in self.auto_approve_peers):
+                raise ValueError
+            peers = sorted({str(ip_address(peer)) for peer in self.auto_approve_peers})
+        except ValueError:
+            raise SettingsError("'prevention.auto_approve_peers' must list individual IP addresses") from None
+        object.__setattr__(self, "auto_approve_peers", peers)
+
+
+@dataclass(frozen=True)
+class DashboardSettings:
+    host: str
+    port: int
+    refresh_seconds: int
+
+
+@dataclass(frozen=True)
+class LoggingSettings:
+    level: str
+
+
+@dataclass(frozen=True)
+class Settings:
+    app: AppSettings
+    database: DatabaseSettings
+    capture: CaptureSettings
+    host_collection: HostSettings
+    correlation: CorrelationSettings
+    detection: DetectionSettings
+    forecasting: ForecastSettings
+    prevention: PreventionSettings
+    dashboard: DashboardSettings
+    logging: LoggingSettings
+
+
+def _section(document: dict, name: str, model: type[T], config_dir: Path) -> T:
+    if name not in document:
+        raise SettingsError(f"missing required section '{name}'")
+    raw = document[name]
+    if not isinstance(raw, dict):
+        raise SettingsError(f"'{name}' must be a mapping")
+    values = {}
+    for field in fields(model):
+        key = f"{name}.{field.name}"
+        if field.name not in raw:
+            if field.default_factory is not MISSING:
+                continue
+            raise SettingsError(f"missing required field '{key}'")
+        value = raw[field.name]
+        kind = field.type
+        if kind == (str | None):
+            if value is None:
+                values[field.name] = None
+                continue
+            kind = str
+        if kind in (str, Path):
+            if not isinstance(value, str) or not value.strip():
+                raise SettingsError(f"'{key}' must be a non-empty string")
+            value = value.strip()
+            if kind is Path:
+                value = (config_dir / Path(value).expanduser()).resolve()
+        elif kind is bool and type(value) is not bool:
+            raise SettingsError(f"'{key}' must be true or false")
+        elif kind is int and (type(value) is not int or value <= 0):
+            raise SettingsError(f"'{key}' must be a positive integer")
+        values[field.name] = value
+    unknown = raw.keys() - values.keys()
+    if unknown:
+        raise SettingsError(f"unknown field(s) in '{name}': {', '.join(map(str, unknown))}")
+    return model(**values)
+
+
+def load_settings(path: str | Path | None = None) -> Settings:
+    """Explicit path takes precedence over NETSENTRY_CONFIG and the project default."""
+    config_file = Path(path or os.environ.get("NETSENTRY_CONFIG") or DEFAULT_CONFIG).expanduser()
+    try:
+        document = yaml.safe_load(config_file.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError as exc:
+        raise SettingsError(f"Configuration file not found: {config_file}") from exc
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise SettingsError(f"Cannot read configuration {config_file}: {exc}") from exc
+
+    try:
+        if not isinstance(document, dict):
+            raise SettingsError("top level must be a mapping")
+        sections = {field.name: _section(document, field.name, field.type, config_file.parent)
+                    for field in fields(Settings)}
+        unknown = document.keys() - sections.keys()
+        if unknown:
+            raise SettingsError(f"unknown section(s): {', '.join(map(str, unknown))}")
+        result = Settings(**sections)
+        if result.dashboard.port > 65535:
+            raise SettingsError("'dashboard.port' must be between 1 and 65535")
+        if result.prevention.mode not in {"monitor-only", "soft", "hard"}:
+            raise SettingsError("'prevention.mode' must be monitor-only, soft or hard")
+        if result.logging.level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise SettingsError("'logging.level' must be DEBUG, INFO, WARNING, ERROR or CRITICAL")
+        return result
+    except SettingsError as exc:
+        raise SettingsError(f"{config_file}: {exc}") from exc

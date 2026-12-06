@@ -1,0 +1,43 @@
+app:
+  name: NetSentry
+  environment: development
+
+database:
+  path: ../data/netsentry.db
+
+capture:
+  enabled: false
+  interface: null
+  queue_capacity: 4096
+  store_payload: false
+
+host_collection:
+  enabled: false
+  interval_seconds: 3
+
+correlation:
+  window_seconds: 5
+
+detection:
+  enabled: false
+  rules_enabled: true
+  anomaly_model_enabled: true
+
+forecasting:
+  enabled: false
+  sequence_length: 20
+  horizon_seconds: 600
+  asset_sensitivity: {}
+
+prevention:
+  mode: monitor-only
+  require_approval: true
+  auto_approve_peers: []
+
+dashboard:
+  host: 127.0.0.1
+  port: 8501
+  refresh_seconds: 5
+
+logging:
+  level: INFO

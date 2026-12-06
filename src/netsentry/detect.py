@@ -1,0 +1,399 @@
+"""Detect evidence-backed suspicious activity in saved NetSentry feature vectors."""
+
+import json
+import logging
+import math
+import sqlite3
+from collections import Counter, deque
+from dataclasses import dataclass
+from ipaddress import ip_address, ip_network
+from pathlib import Path
+from statistics import mean, pstdev
+
+from .database import connect, write_transaction
+from .features import SCHEMA_VERSION
+from .storage import DetectionAlert, reconcile_detection_alerts
+
+
+LOG = logging.getLogger(__name__)
+PRIVATE = tuple(map(ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")))
+ADMIN_PORTS = {22, 135, 139, 445, 3389, 5985, 5986}
+POLICIES = {
+    "port_scan": ("Possible port scan", 72, "Short SYN flows reached many ports on one peer."),
+    "c2_beaconing": ("C2-like beaconing", 72, "One process opened small external connections at regular intervals."),
+    "dns_tunneling": ("Possible DNS tunneling", 78, "Many distinct, long DNS labels shared one parent domain."),
+    "data_exfiltration": ("Possible data exfiltration", 80, "External upload volume exceeded the host baseline and return traffic."),
+    "lateral_movement": ("Possible lateral movement", 76, "One process exchanged administrative traffic with several internal peers."),
+    "isolation_forest": ("Sustained traffic anomaly", 55, "Two disjoint windows exceeded the calibrated Isolation Forest threshold."),
+}
+
+
+class DetectionError(RuntimeError):
+    """Detection failed before a consistent result could be committed."""
+
+
+@dataclass
+class DetectionStats:
+    """Counts for the enabled engines in this replay."""
+
+    vectors: int = 0
+    model_scored: int = 0
+    active: int = 0
+    inserted: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    withdrawn: int = 0
+
+
+def _zone(address: str) -> str:
+    try:
+        ip = ip_address(address)
+    except ValueError:
+        return "unknown"
+    if any(ip in subnet for subnet in PRIVATE):
+        return "internal"
+    return "external" if ip.is_global and not ip.is_multicast else "other"
+
+
+@dataclass
+class Event:
+    """A feature vector together with its observed anchor flow."""
+
+    fid: int
+    flow: int
+    cid: int
+    host: str
+    iface: str
+    start: int
+    end: int
+    first: int
+    src: str
+    dst: str
+    sport: int | None
+    port: int | None
+    protocol: str
+    direction: str | None
+    packets: int
+    size: int
+    flags: int
+    zone: str
+    owner: tuple[int, int] | None
+    network: dict
+    dns: dict
+    baseline: dict
+    names: dict[str, int]
+
+
+def _events(db: sqlite3.Connection) -> list[Event]:
+    """Read feature anchors in event order. Only normalized DNS metadata is used."""
+    sql = """SELECT f.id AS fid,c.id AS cid,f.window_start_ms,f.window_end_ms,c.observed_at_ms,
+                    f.features_json,n.* FROM feature_vectors f
+             JOIN correlated_events c ON c.id=f.correlated_event_id
+             JOIN network_events n ON n.id=c.network_event_id
+             WHERE f.schema_version=? ORDER BY n.host_id,f.window_end_ms,n.id,f.id"""
+    result = []
+    for r in db.execute(sql, (SCHEMA_VERSION,)):
+        if r["window_end_ms"] != r["last_seen_ms"] or r["observed_at_ms"] != r["last_seen_ms"]:
+            raise DetectionError("Flow timestamps changed. Rebuild feature vectors before detection.")
+        data = json.loads(r["features_json"])
+        if not isinstance(data, dict) or not isinstance(data.get("network"), dict):
+            raise DetectionError("Invalid feature vector. Rebuild features before detection.")
+        process = data.get("process") or {}
+        identity = (process.get("pid"), process.get("start_ms"))
+        owner = identity if all(type(v) is int and v > 0 for v in identity) else None
+        names = {}
+        if r["direction"] == "outbound" and r["dns_query_count"]:
+            names = dict(db.execute("SELECT name,question_count FROM flow_dns_domains WHERE network_event_id=?",
+                                    (r["id"],)))
+        result.append(Event(
+            r["fid"], r["id"], r["cid"], r["host_id"], r["interface"], r["window_start_ms"], r["window_end_ms"],
+            r["first_seen_ms"], r["src_ip"], r["dst_ip"], r["src_port"], r["dst_port"], r["protocol"],
+            r["direction"], r["packet_count"], r["byte_count"], r["tcp_flags"] or 0, _zone(r["dst_ip"]), owner,
+            data["network"], data.get("dns") or {}, (data.get("baseline") or {}).get("byte_count") or {}, names,
+        ))
+    return result
+
+
+@dataclass
+class Finding:
+    """A detector decision with its deduplication scope."""
+
+    scope: tuple
+    alert: DetectionAlert
+
+
+def build_evidence(kind: str, anchor: Event, flows: list[Event], metrics: dict) -> list[dict]:
+    """Attach the vector, contributing flow IDs, and finite observed measurements."""
+    if kind not in POLICIES or not flows or not metrics:
+        raise ValueError("Incomplete detection evidence")
+    ids = list(dict.fromkeys(f.flow for f in flows))
+    evidence = [{"source": "netsentry.detect.v1", "detector": kind, "state": "active",
+                 "feature_vector_id": anchor.fid, "correlated_event_id": anchor.cid,
+                 "window_end_ms": anchor.end, "supporting_flow_count": len(ids),
+                 "supporting_flow_ids": ids[-16:]}]
+    for metric, value in metrics.items():
+        if not math.isfinite(value):
+            raise ValueError("Invalid evidence measurement")
+        evidence.append({"metric": metric, "value": value})
+    return evidence
+
+
+def _finding(kind: str, anchor: Event, scope: tuple, flows: list[Event], **metrics: float) -> Finding:
+    title, score, explanation = POLICIES[kind]
+    evidence = build_evidence(kind, anchor, flows, metrics)
+    return Finding((kind, *scope), DetectionAlert(anchor.fid, kind, title, score, explanation, evidence))
+
+
+def _scan(e: Event, probes: list[Event]) -> Finding | None:
+    if (e.network.get("unique_port_count") or 0) < 12:
+        return None
+    short = [f for f in probes if f.protocol == "TCP" and f.port
+             and f.flags & 2 and not f.flags & 16 and f.packets <= 4 and f.size <= 512]
+    ports = len({f.port for f in short})
+    if short and short[-1].fid == e.fid and ports >= 12:
+        return _finding("port_scan", e, (e.iface, e.src, e.dst), short, distinct_syn_only_ports=ports,
+                        minimum_ports=12, short_probe_flows=len(short))
+    return None
+
+
+def _beacon(e: Event, history: deque[Event]) -> Finding | None:
+    if e.zone != "external" or e.protocol != "TCP" or e.owner is None or not e.flags & 2:
+        return None
+    sessions = [f for f in history if f.direction == "outbound" and f.protocol == "TCP" and f.flags & 2
+                and (f.iface, f.src, f.dst, f.port, f.owner) == (e.iface, e.src, e.dst, e.port, e.owner)
+                and f.first >= e.end - 900_000]
+    sessions = sorted(sessions, key=lambda f: (f.first, f.flow))[-8:]
+    if len(sessions) < 6 or sessions[-1].fid != e.fid or any(f.size > 2048 or not f.sport for f in sessions):
+        return None
+    if len({f.sport for f in sessions}) != len(sessions):
+        return None
+    gaps = [b.first - a.first for a, b in zip(sessions, sessions[1:])]
+    period = mean(gaps)
+    if 5000 <= period <= 180_000 and pstdev(gaps) <= 0.12 * period:
+        return _finding("c2_beaconing", e, (e.iface, e.src, e.dst, e.port, e.owner), sessions,
+                        distinct_connections=len(sessions), mean_interval_ms=round(period, 2),
+                        interval_cv=round(pstdev(gaps) / period, 4), max_interval_cv=0.12, source_pid=e.owner[0])
+    return None
+
+
+def _dns(e: Event, outbound: list[Event]) -> Finding | None:
+    if not e.names or (e.dns.get("query_count") or 0) < 16:
+        return None
+    groups: dict[str, Counter] = {}
+    sources: dict[str, list[Event]] = {}
+    for f in outbound:
+        if f.dst != e.dst:
+            continue
+        parents = set()
+        for name, count in f.names.items():
+            label, _, parent = name.partition(".")
+            if len(label) < 24 or "." not in parent or parent.endswith((".arpa", ".local")):
+                continue
+            entropy = -sum((n / len(label)) * math.log2(n / len(label)) for n in Counter(label).values())
+            if entropy >= 3.2:
+                groups.setdefault(parent, Counter())[label] += count
+                parents.add(parent)
+        for parent in parents:
+            sources.setdefault(parent, []).append(f)
+    for parent, labels in sorted(groups.items(), key=lambda item: -len(item[1])):
+        total = sum(labels.values())
+        if sources[parent][-1].fid == e.fid and total >= 16 and len(labels) >= max(12, 0.65 * total):
+            return _finding("dns_tunneling", e, (e.iface, e.src, e.dst, parent), sources[parent],
+                            qualifying_questions=total, distinct_long_labels=len(labels),
+                            minimum_label_length=24, minimum_label_entropy=3.2)
+    return None
+
+
+def _exfil(e: Event, outbound: list[Event], window: list[Event]) -> Finding | None:
+    center, std = e.baseline.get("mean"), e.baseline.get("std")
+    if e.zone != "external" or e.protocol not in ("TCP", "UDP") or (e.baseline.get("samples") or 0) < 12:
+        return None
+    if not all(type(v) in (int,float) and math.isfinite(v) and v >= 0 for v in (center,std)):
+        return None
+    sent = [f for f in outbound if f.dst == e.dst and f.protocol in ("TCP", "UDP")]
+    replies = [f for f in window if f.direction == "inbound" and f.src == e.dst and f.dst == e.src
+               and f.protocol in ("TCP", "UDP")]
+    tx, rx = sum(f.size for f in sent), sum(f.size for f in replies)
+    threshold = max(8 * 1024**2, 4 * center, center + 6 * std)
+    if tx >= threshold and tx >= 8 * max(rx, 1):
+        return _finding("data_exfiltration", e, (e.iface, e.src, e.dst), sent + replies,
+                        outbound_peer_bytes=tx, inbound_peer_bytes=rx, threshold_bytes=math.ceil(threshold),
+                        host_baseline_mean_bytes=center, baseline_samples=e.baseline["samples"])
+    return None
+
+
+def _lateral(e: Event, outbound: list[Event], window: list[Event]) -> Finding | None:
+    # Either half can complete the pair. Reverse the inbound tuple to identify the observed initiator.
+    if e.protocol != "TCP" or (e.port if e.direction == "outbound" else e.sport) not in ADMIN_PORTS:
+        return None
+    replies = {(f.dst, f.src, f.port, f.sport): f for f in window if f.direction == "inbound"
+               and f.protocol == "TCP" and f.flags & 16 and not f.flags & 4}
+    pairs = []
+    owner = None
+    for f in outbound:
+        reverse = replies.get((f.src, f.dst, f.sport, f.port))
+        if (f.zone == "internal" and f.owner and f.protocol == "TCP" and f.port in ADMIN_PORTS
+                and f.flags & 16 and not f.flags & 4 and reverse):
+            pairs.append((f, reverse))
+            if e.fid in (f.fid, reverse.fid):
+                owner = f.owner
+    confirmed = [(f, r) for f, r in pairs if f.owner == owner]
+    peers = len({f.dst for f, _ in confirmed})
+    if owner and peers >= 4:
+        return _finding("lateral_movement", e, (e.iface, owner), [v for pair in confirmed for v in pair],
+                        confirmed_admin_peers=peers, minimum_peers=4, source_pid=owner[0], process_start_ms=owner[1])
+    return None
+
+
+def _rules(e: Event, history: deque[Event]) -> list[Finding]:
+    if e.direction not in ("inbound", "outbound"):
+        return []
+    window = [f for f in history if f.end > e.start and f.iface == e.iface]
+    local = e.src if e.direction == "outbound" else e.dst
+    outbound = [f for f in window if f.direction == "outbound" and f.src == local]
+    findings = [_lateral(e, outbound, window)]
+    if e.direction == "outbound":
+        findings.extend((_scan(e, [f for f in outbound if f.dst == e.dst]), _beacon(e, history),
+                         _dns(e, outbound), _exfil(e, outbound, window)))
+    else:
+        # A remote scanner is an inbound peer: many short SYN probes to local ports.
+        findings.append(_scan(e, [f for f in window if f.direction == "inbound" and f.src == e.src]))
+    return [finding for finding in findings if finding is not None]
+
+
+# Minimum increases guard against treating small differences in quiet traffic as significant.
+_AXES = {"packet_count": 128, "byte_count": 524288, "unique_destination_count": 8,
+         "unique_port_count": 12, "outbound_packets": 64, "inbound_packets": 64}
+
+
+class _Forest:
+    """A deterministic host-local forest, with disjoint historical training and calibration."""
+
+    def __init__(self) -> None:
+        try:
+            from sklearn.ensemble import IsolationForest
+        except ImportError:
+            raise DetectionError("Install the project's scikit-learn dependency for anomaly detection.") from None
+        self.estimator = IsolationForest
+        self.pending: deque[tuple[int, tuple]] = deque()
+        self.reference: deque[tuple[int, tuple]] = deque(maxlen=256)
+        self.added = 0
+        self.model = None
+        self.cutoff = 0.0
+        self.maxima: list[float] = []
+        self.ref_end = 0
+        self.ref_count = 0
+        self.first: Event | None = None
+
+    def _fit(self) -> None:
+        reference = list(self.reference)
+        holdout = max(16, len(reference) // 4)
+        train = [values for _, values in reference[:-holdout]]
+        calibration = [values for _, values in reference[-holdout:]]
+        self.added = 0
+        if len(set(train)) < 8:
+            self.model = None
+            return
+        self.model = self.estimator(n_estimators=64, max_samples=min(128, len(train)),
+                                    contamination="auto", random_state=19, n_jobs=1)
+        self.model.fit(train)
+        scores = sorted(-float(v) for v in self.model.score_samples(calibration))
+        self.cutoff = max(0.60, scores[math.ceil(0.95 * len(scores)) - 1])
+        self.maxima = [max(col) for col in zip(*(v for _, v in reference))]
+        self.ref_end = reference[-1][0]
+        self.ref_count = len(reference)
+
+    def assess(self, e: Event, rule_hit: bool, stats: DetectionStats) -> Finding | None:
+        """Score later windows and require two disjoint, materially elevated outliers."""
+        while self.pending and self.pending[0][0] < e.start:
+            self.reference.append(self.pending.popleft())
+            self.added += 1
+        if len(self.reference) >= 64 and self.added >= 64:
+            self._fit()
+        values = tuple(e.network.get(key) for key in _AXES)
+        if not all(type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 1e30 for v in values):
+            self.first = None
+            return None
+        elevated = {}
+        score = 0.0
+        if self.model is not None:
+            stats.model_scored += 1
+            score = -float(self.model.score_samples([values])[0])
+            for (name, margin), value, maximum in zip(_AXES.items(), values, self.maxima):
+                if value > max(maximum * 1.5, maximum + margin):
+                    elevated[name] = (value, maximum)
+        if score <= self.cutoff or len(elevated) < 2:
+            self.first = None
+            if not rule_hit:
+                self.pending.append((e.end, values))
+            return None
+        previous = self.first
+        if previous is None or e.end - previous.end > 4 * max(1, e.end - e.start):
+            self.first = e
+            return None
+        if previous.end > e.start:
+            return None
+        self.first = e
+        metrics = {}
+        for name, (value, maximum) in elevated.items():
+            metrics[name] = value
+            metrics[name + "_reference_max"] = maximum
+        return _finding("isolation_forest", e, (), [previous,e], isolation_score=score,
+                        calibrated_cutoff=self.cutoff, reference_vectors=self.ref_count,
+                        reference_end_ms=self.ref_end, previous_outlier_vector=previous.fid, **metrics)
+
+
+def run_detection(database_path: Path | str, *, rules: bool = True, anomaly: bool = True) -> DetectionStats:
+    """Replay enabled engines and atomically persist their evidence-backed decisions."""
+    if not (rules or anomaly):
+        raise DetectionError("Enable a detection engine in settings.")
+    stats = DetectionStats()
+    desired = {}
+    enabled = set(POLICIES) - {"isolation_forest"} if rules else set()
+    if anomaly:
+        enabled.add("isolation_forest")
+    try:
+        with connect(database_path) as db:
+            # End the read transaction before fitting trees or scoring so other writers can commit.
+            with db:
+                db.execute("BEGIN")
+                revision = db.execute("PRAGMA data_version").fetchone()[0]
+                events = _events(db)
+            host = None
+            history: deque[Event] = deque()
+            last_alert = {}
+            forest = None
+            for event in events:
+                if event.host != host:
+                    host = event.host
+                    history.clear()
+                    last_alert.clear()
+                    forest = _Forest() if anomaly else None
+                while history and history[0].end < min(event.start, event.end - 900_000):
+                    history.popleft()
+                history.append(event)
+                hits = _rules(event, history) if rules else []
+                if forest is not None:
+                    extra = forest.assess(event, bool(hits), stats)
+                    if extra is not None:
+                        hits.append(extra)
+                for hit in hits:
+                    last = last_alert.get(hit.scope)
+                    if last is None or event.end - last >= 300_000:
+                        desired[(event.fid, hit.alert.detector)] = hit.alert
+                        last_alert[hit.scope] = event.end
+                stats.vectors += 1
+            stats.active = len(desired)
+            with write_transaction(db):
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("PRAGMA data_version").fetchone()[0] != revision:
+                    raise DetectionError("Telemetry changed during detection. Replay after collection stops.")
+                stats.inserted, stats.updated, stats.unchanged, stats.withdrawn = reconcile_detection_alerts(
+                    db, desired, enabled)
+    except DetectionError as exc:
+        LOG.error("%s", exc)
+        raise
+    except (sqlite3.Error, ValueError, ArithmeticError, TypeError, AttributeError) as exc:
+        LOG.error("Detection replay failed (%s)", type(exc).__name__)
+        raise DetectionError("Could not evaluate the saved feature vectors.") from None
+    return stats

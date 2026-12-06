@@ -1,0 +1,10 @@
+services:
+  netsentry:
+    build: .
+    environment:
+      NETSENTRY_CONFIG: ${NETSENTRY_CONFIG:-config/settings.yaml}
+    volumes:
+      - netsentry_data:/app/data
+
+volumes:
+  netsentry_data:

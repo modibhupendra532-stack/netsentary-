@@ -1,0 +1,391 @@
+"""Streamlit console for the local NetSentry telemetry database."""
+
+import logging
+import sqlite3
+import sys
+from collections.abc import Callable, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from time import time_ns
+
+import altair as alt
+import pandas as pd
+import streamlit as st
+from pydantic import ValidationError
+from streamlit.navigation.page import StreamlitPage
+
+# Streamlit executes this file as a script from the source checkout.
+if not __package__:
+    source_root = str(Path(__file__).resolve().parents[1])
+    if source_root not in sys.path:
+        sys.path.insert(0, source_root)
+
+from netsentry.database import connect
+from netsentry.settings import Settings, SettingsError, load_settings
+
+# The API module validates its default configuration when imported.
+try:
+    from netsentry import api
+except SettingsError:
+    api = None
+
+LOG = logging.getLogger(__name__)
+PAGE_SIZE = 50
+DIRECTIONS = ("inbound", "outbound", "local", "unknown")
+COLORS = ["#167b80", "#d4774e", "#6982be", "#848b8d"]
+CounterSample = tuple[int, tuple[int, ...]]
+STYLE = """
+<style>
+[data-testid="stSidebar"] {background:#132b36;color:#e6f1f2}
+[data-testid="stSidebar"] a, [data-testid="stSidebar"] p,
+[data-testid="stSidebar"] [data-testid="stIconMaterial"] {color:#d7e7e9}
+[data-testid="stSidebar"] a:hover, [data-testid="stSidebar"] a[aria-current="page"] {
+    background:#284954;border-radius:8px}
+.ns-brand {font:700 1.55rem/1.4 Inter,system-ui,sans-serif;letter-spacing:-.06em;
+    display:flex;align-items:center;gap:.62rem;color:#eff9f8;margin:.3rem 0 1.6rem}
+.ns-brand span {background:#7cd7c7;color:#102e34;border-radius:9px;padding:.1rem .45rem;
+    font:700 1rem/1.8 ui-monospace,monospace;letter-spacing:-.09em}
+[data-testid="stMainBlockContainer"] {max-width:1470px;padding-top:2.7rem}
+[data-testid="stMetric"] {border-top:3px solid #258c88;border-radius:8px}
+[data-testid="stMetricValue"] {font-variant-numeric:tabular-nums;letter-spacing:-.045em}
+h1,h2,h3 {font-family:Inter,system-ui,sans-serif;letter-spacing:-.035em}
+</style>
+"""
+
+
+def utc(ms: int | None) -> str:
+    """Format an observation in UTC at table precision."""
+    if ms is None:
+        return "—"
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def query(path: Path, sql: str, params: tuple = ()) -> list[dict]:
+    """Read a bounded view with a fresh, read-only connection for this refresh."""
+    with connect(path, read_only=True) as db:
+        return [dict(row) for row in db.execute(sql, params)]
+
+
+def table(rows: Sequence[dict], fields: dict[str, str], empty: str) -> None:
+    """Render selected public columns with readable headings and UTC timestamps."""
+    if not rows:
+        st.caption(empty)
+        return
+    data = pd.DataFrame([{label: row[key] for key, label in fields.items()} for row in rows])
+    for key, label in fields.items():
+        if key.endswith("_ms"):
+            data[label] = [utc(row[key]) for row in rows]
+    st.dataframe(data, hide_index=True, width="stretch", row_height=32,
+                 height=min(12, len(data)) * 32 + 39)
+
+
+EVENT_FIELDS = {"id":"ID", "last_seen_ms":"Seen (UTC)", "direction":"Direction", "src_ip":"Source IP",
+                "src_port":"Source port", "dst_ip":"Destination IP", "dst_port":"Destination port",
+                "protocol":"Protocol", "process_name":"Process", "packet_count":"Packets"}
+
+
+def update_samples(samples: list[CounterSample], stamp: int, counts: tuple[int, ...]) -> list[CounterSample]:
+    """Retain a minute of actual counter samples and restart after a gap or reset."""
+    if samples:
+        previous, values = samples[-1]
+        if stamp == previous and counts == values:
+            return samples
+        if stamp <= previous or stamp - previous > 60_000 or any(a < b for a, b in zip(counts, values)):
+            samples = []
+    # Keep one predecessor for the first rate interval still on the chart.
+    cutoff = stamp - 60_000
+    start = 0
+    while start + 1 < len(samples) and samples[start + 1][0] <= cutoff:
+        start += 1
+    return [*samples[start:], (stamp, counts)]
+
+
+def traffic_chart(settings: Settings) -> None:
+    """Plot measured changes in committed directional packet counts during this session."""
+    rows = query(settings.database.path, """SELECT COALESCE(direction, 'unknown') AS direction,SUM(packet_count) AS packets
+        FROM network_events GROUP BY COALESCE(direction, 'unknown')""")
+    counts = {r["direction"]: r["packets"] for r in rows}
+    stamp = time_ns() // 1_000_000
+    key = f"traffic:{settings.database.path}"
+    samples = update_samples(st.session_state.get(key, []), stamp, tuple(counts.get(d,0) for d in DIRECTIONS))
+    st.session_state[key] = samples
+    st.subheader("Live traffic")
+    st.caption("Last 60 seconds · packets committed to SQLite per second")
+    if len(samples) < 2:
+        st.info("Collecting the next counter sample to measure the traffic rate.")
+        return
+    rates = []
+    for (start, previous), (end, current) in zip(samples,samples[1:]):
+        for index, direction in enumerate(DIRECTIONS):
+            rates.append({"Time": datetime.fromtimestamp(end / 1000, timezone.utc), "Direction":direction.title(),
+                          "Packets/s": (current[index]-previous[index])*1000/(end-start)})
+    domain = [stamp - 60_000, stamp]
+    chart = alt.Chart(pd.DataFrame(rates)).mark_line(point=True, strokeWidth=2).encode(
+        x=alt.X("Time:T", title="Time (UTC)", scale=alt.Scale(type="utc", domain=domain),
+                axis=alt.Axis(format="%H:%M:%S",tickCount=5)),
+        y=alt.Y("Packets/s:Q", title="Packets/s", scale=alt.Scale(domainMin=0)),
+        color=alt.Color("Direction:N", scale=alt.Scale(domain=[d.title() for d in DIRECTIONS],range=COLORS),
+                        legend=alt.Legend(title=None,orient="top")),
+        tooltip=[alt.Tooltip("Direction:N"), alt.Tooltip("Packets/s:Q",format=".2f")])
+    st.altair_chart(chart.properties(height=170), width="stretch")
+
+
+def overview(settings: Settings) -> None:
+    """Render overview metrics and current evidence from the same snapshot as the API."""
+    snap = api.dashboard_snapshot(settings.database.path, settings.prevention.mode)
+    last = snap.recent_events[0].last_seen_ms if snap.recent_events else None
+    st.caption(f"Last flow · {utc(last)} UTC   |   Refreshed · {utc(snap.as_of_ms)} UTC")
+    for col, (label, value, hint) in zip(st.columns(4), (
+        ("Packets / min", snap.packets_last_complete_minute, "Packets in the last completed UTC minute."),
+        ("Active flows", snap.active_flows, "Distinct directional flows observed in the last 60 seconds."),
+        ("Active alerts", snap.active_alerts, "Alerts whose stored state is active."),
+        ("Active forecasts", snap.active_forecasts, "Unexpired active horizon forecasts in the latest host batches."),
+    )):
+        col.metric(label, f"{value:,}", help=hint, border=True)
+    left, right = st.columns([1.6,1])
+    with left, st.container(border=True):
+        traffic_chart(settings)
+    with right, st.container(border=True):
+        st.subheader("Current detection")
+        if snap.latest_alert:
+            alert = snap.latest_alert
+            st.text(alert.title)
+            st.caption(f"{alert.severity.title()} · Risk {alert.risk_score:g}/100")
+        else:
+            st.caption("No active alerts.")
+        st.divider()
+        st.subheader("10-minute risk")
+        primary = snap.primary_forecast
+        if primary:
+            st.text(primary.class_name.replace("_"," ").title())
+            info = primary.details or {}
+            st.caption(f"Probability {primary.probability:.0%} · Supporting signals {len(info.get('signals', []))}")
+        else:
+            st.caption("No active primary forecast.")
+
+
+def latest_flows(settings: Settings) -> None:
+    """Read precisely the ten newest buckets on each independent table refresh."""
+    st.subheader("Latest network flows")
+    rows = query(settings.database.path,api._EVENTS + api._EVENT_ORDER + " LIMIT 10")
+    if rows:
+        st.caption(f"Newest flow #{rows[0]['id']} · latest 10 · refreshes every 2 s")
+    table(rows,EVENT_FIELDS,"Waiting for the first captured flow.")
+
+
+def offset(key: str) -> int:
+    """Return the requested page offset for a 50-row explorer."""
+    page = st.number_input("Page",min_value=1,max_value=1_000_000,value=1,step=1,key=f"{key}_page")
+    return (int(page)-1)*PAGE_SIZE
+
+
+def events(settings: Settings) -> None:
+    """Search all stored flow events and inspect a selected event's metadata."""
+    search_col, filter_col, page_col = st.columns([3, 2, 1])
+    term = search_col.text_input("Search IP, host, process or protocol",key="event_search").strip().lower()
+    direction = filter_col.selectbox("Direction",["All","inbound","outbound","local","unknown"])
+    with page_col:
+        skip = offset("event")
+    rows = query(settings.database.path,api._EVENTS + """ WHERE (?='All' OR COALESCE(n.direction,'unknown')=?)
+        AND instr(lower(n.host_id || ' ' || n.src_ip || ' ' || n.dst_ip || ' ' || n.protocol || ' ' ||
+        COALESCE(p.process_name,'')),?)>0""" + api._EVENT_ORDER + " LIMIT ? OFFSET ?",
+        (direction,direction,term,PAGE_SIZE,skip))
+    table(rows, EVENT_FIELDS, "No events on this page match the current filters.")
+    if rows:
+        with st.expander("Event details"):
+            selected = st.selectbox("Event ID",[r["id"] for r in rows],key="event_details")
+            st.json(next(r for r in rows if r["id"]==selected), expanded=False)
+
+
+def alerts(settings: Settings) -> None:
+    """Inspect active or withdrawn findings and the underlying evidence."""
+    state_col, severity_col, page_col = st.columns([2, 2, 1])
+    state = state_col.selectbox("State",["active","withdrawn","all"],key="alert_state")
+    severity = severity_col.selectbox("Severity",["all","critical","high","medium","low"])
+    with page_col:
+        skip = offset("alert")
+    with connect(settings.database.path,read_only=True) as db:
+        records = api._rows(db,api.Alert,api._ALERTS + f" WHERE (?='all' OR {api._STATE}=?)"
+                            + " AND (?='all' OR a.severity=?)" + api._ALERT_ORDER + " LIMIT ? OFFSET ?",
+                            (state,state,severity,severity,PAGE_SIZE,skip))
+    table([r.model_dump() for r in records],{"id":"ID","created_at_ms":"Created (UTC)","severity":"Severity",
+          "risk_score":"Risk / 100","title":"Detection","state":"State"},"No alerts match this selection.")
+    if records:
+        by_id = {r.id:r for r in records}
+        record = by_id[st.selectbox("Inspect alert",list(by_id))]
+        st.text(record.explanation)
+        with st.expander("Evidence"):
+            st.json(record.evidence)
+
+
+def forecasts(settings: Settings) -> None:
+    """Keep next-event predictions distinct from currently applicable horizon risks."""
+    view = st.radio("Forecast view", ["10-minute horizon","Next event","History"], horizontal=True)
+    skip = offset("forecast")
+    now = time_ns()//1_000_000
+    with connect(settings.database.path,read_only=True) as db:
+        if view == "10-minute horizon":
+            records = api._rows(db,api.Forecast,api._LIVE + " ORDER BY issued_at_ms DESC,id DESC LIMIT ? OFFSET ?",
+                                (now-600_000,now,PAGE_SIZE,skip))
+        else:
+            where = " WHERE p.kind='next_event'" if view == "Next event" else ""
+            records = api._rows(db,api.Forecast,api._FORECASTS + where + api._FORECAST_ORDER + " LIMIT ? OFFSET ?",
+                                (PAGE_SIZE,skip))
+    rows = [
+        dict(record.model_dump(), confidence=f"{record.probability:.1%}", primary=(record.details or {}).get("is_primary"))
+        for record in records
+    ]
+    table(rows,{"id":"ID","issued_at_ms":"Issued (UTC)","host_id":"Host","kind":"Model task","class_name":"Prediction",
+                "confidence":"Probability","status":"Status","primary":"Primary"},"No forecasts for this view and page.")
+    if records:
+        by_id = {r.id:r for r in records}
+        record = by_id[st.selectbox("Inspect forecast",list(by_id))]
+        with st.expander("Model evidence"):
+            if record.details:
+                st.json(record.details)
+            else:
+                st.caption("This forecast has no stored model details.")
+
+def processes(settings: Settings) -> None:
+    """Explore recorded process identities and their sampled socket observations."""
+    mode = st.radio("Process view",["Processes","Sockets"],horizontal=True)
+    search_col, page_col = st.columns([4, 1])
+    term = search_col.text_input("Search host, PID or process name",key="process_search").strip().lower()
+    with page_col:
+        skip = offset("process")
+    search = """instr(lower(host_id || ' ' || COALESCE(pid,'') || ' ' || COALESCE(process_name,'')),?)>0"""
+    if mode == "Processes":
+        sql = """WITH ranked AS (SELECT *,row_number() OVER (PARTITION BY host_id,pid,process_start_ms
+            ORDER BY observed_at_ms DESC,id DESC) AS position FROM process_events WHERE protocol IS NULL)
+            SELECT * FROM ranked WHERE position=1 AND """ + search
+        fields = {"observed_at_ms":"Sampled (UTC)","host_id":"Host","pid":"PID","process_name":"Process",
+                  "parent_pid":"Parent PID","cpu_percent":"CPU %","rss_bytes":"Memory (bytes)","executable_path":"Executable"}
+    else:
+        sql = "SELECT * FROM process_events WHERE protocol IS NOT NULL AND " + search
+        fields = {"observed_at_ms":"Sampled (UTC)","host_id":"Host","pid":"PID","protocol":"Protocol",
+                  "local_ip":"Local IP","local_port":"Local port","remote_ip":"Remote IP",
+                  "remote_port":"Remote port","socket_status":"Socket state"}
+    rows = query(settings.database.path,sql+" ORDER BY observed_at_ms DESC,id DESC LIMIT ? OFFSET ?",(term,PAGE_SIZE,skip))
+    table(rows,fields,"No matching host samples. Start host collection to record process and socket metadata.")
+
+
+def flows(settings: Settings) -> None:
+    """Group directional five-tuples across minute buckets for a flow-level traffic view."""
+    search_col, filter_col, page_col = st.columns([3, 2, 1])
+    term = search_col.text_input("Search host or endpoint IP",key="flow_search").strip().lower()
+    window = filter_col.selectbox("Observation window",["All history","Last hour","Last 15 minutes"])
+    with page_col:
+        skip = offset("flow")
+    now = time_ns()//1_000_000
+    start = {"All history":0,"Last hour":now-3_600_000,"Last 15 minutes":now-900_000}[window]
+    rows = query(settings.database.path,"""SELECT host_id,interface,src_ip,src_port,dst_ip,dst_port,
+        direction,protocol,COUNT(*) AS buckets,SUM(packet_count) AS packets,SUM(byte_count) AS bytes,
+        MAX(last_seen_ms) AS last_ms FROM network_events WHERE last_seen_ms BETWEEN ? AND ?
+        AND instr(lower(host_id || ' ' || src_ip || ' ' || dst_ip),?)>0
+        GROUP BY host_id,interface,direction,src_ip,src_port,dst_ip,dst_port,protocol
+        ORDER BY last_ms DESC,MAX(id) DESC LIMIT ? OFFSET ?""",(start,now,term,PAGE_SIZE,skip))
+    table(rows,{"last_ms":"Last seen (UTC)","host_id":"Host","src_ip":"Source IP","src_port":"Source port",
+          "dst_ip":"Destination IP","dst_port":"Destination port","protocol":"Protocol","direction":"Direction",
+          "interface":"Interface","buckets":"Buckets","packets":"Packets","bytes":"Bytes"},"No matching flows.")
+
+
+def actions(settings: Settings) -> None:
+    """Display the prevention audit chain and operator decisions."""
+    filter_col, page_col = st.columns([4, 1])
+    alert_id = filter_col.number_input("Filter by alert ID",min_value=0,max_value=2**31-1,step=1,
+                              help="Use 0 to show all alerts.")
+    with page_col:
+        skip = offset("action")
+    rows = query(settings.database.path,api._ACTIONS + """ WHERE (?=0 OR alert_id=?)
+        ORDER BY recorded_at_ms DESC,id DESC LIMIT ? OFFSET ?""",(alert_id,alert_id,PAGE_SIZE,skip))
+    table(rows,{"id":"ID","previous_action_id":"Previous ID","alert_id":"Alert ID","recorded_at_ms":"Recorded (UTC)",
+          "action_type":"Action","status":"State","target":"Target","actor":"Actor","reason":"Reason"},
+          "No prevention audit entries match this view.")
+
+
+def health(settings: Settings) -> None:
+    """Report stored collection timestamps and counts without inferring worker liveness."""
+    path = settings.database.path
+    sources = [
+        ("Network capture","network_events","last_seen_ms"),("Process and socket samples","process_events","observed_at_ms"),
+        ("Host counters","host_network_counters","observed_at_ms"),("Correlation","correlated_events","observed_at_ms"),
+        ("Features","feature_vectors","window_end_ms"),("Alerts","alerts","created_at_ms"),
+        ("Forecasts","forecasts","issued_at_ms"),("Prevention audit","actions","recorded_at_ms"),
+    ]
+    rows = []
+    with connect(path,read_only=True) as db:
+        db.execute("BEGIN")
+        for name, source, stamp in sources:
+            count, last = db.execute(f"SELECT COUNT(*),MAX({stamp}) FROM {source}").fetchone()
+            rows.append({"source":name,"records":count,"last_ms":last})
+    a,b,c = st.columns(3)
+    a.metric("SQLite","Readable",border=True)
+    b.metric("Environment",settings.app.environment.title(),border=True)
+    c.metric("Refresh interval",f"{settings.dashboard.refresh_seconds} s",border=True)
+    st.subheader("Telemetry sources")
+    table(rows,{"source":"Source","records":"Stored records","last_ms":"Latest timestamp (UTC)"},"No sources available.")
+    st.caption("Collector queue and drop counters are reported by the collector CLI.")
+    with st.expander("Database location"):
+        st.code(str(path),language=None)
+
+
+def live(view: Callable[[Settings], None], settings: Settings, seconds: int) -> None:
+    """Refresh a section on its own timer and retry reads after a recoverable failure."""
+    def draw() -> None:
+        try:
+            view(settings)
+        except (sqlite3.Error, ValidationError, ValueError, OSError, OverflowError) as exc:
+            LOG.error("Dashboard section %s failed (%s)",view.__name__,type(exc).__name__)
+            st.error("Telemetry could not be loaded. Check the configured database. Retrying on the next refresh.")
+    # Give each fragment a distinct identity even when several share this wrapper.
+    draw.__qualname__ = f"refresh_{view.__name__}"
+    st.fragment(run_every=seconds)(draw)()
+
+
+PAGES = (
+    ("Home","home","space_dashboard",overview),
+    ("Live Events","live-events","sensors",events),
+    ("Alerts","alerts","notifications_active",alerts),
+    ("Forecasts","forecasts","timeline",forecasts),
+    ("Processes","processes","memory",processes),
+    ("Flows","flows","swap_horiz",flows),
+    ("Actions","actions","history",actions),
+    ("System Health","system-health","monitor_heart",health),
+)
+
+
+def make_page(title: str, slug: str, icon: str, view: Callable[[Settings],None], settings: Settings) -> StreamlitPage:
+    """Register a callable page so deep links and sidebar navigation share the same renderer."""
+    def render() -> None:
+        st.title("Live overview" if title == "Home" else title)
+        live(view, settings, settings.dashboard.refresh_seconds)
+        if title == "Home":
+            live(latest_flows, settings, 2)
+    return st.Page(render,title=title,icon=f":material/{icon}:",url_path=slug,default=title=="Home")
+
+
+def main() -> None:
+    """Launch all eight pages against the selected NetSentry configuration."""
+    st.set_page_config(page_title="NetSentry",page_icon=":material/shield:",layout="wide")
+    try:
+        settings = load_settings()
+        if api is None:
+            raise SettingsError("API read views could not be initialized")
+    except SettingsError as exc:
+        LOG.error("Dashboard configuration failed (%s)",type(exc).__name__)
+        st.error("Cannot load NetSentry settings. Check NETSENTRY_CONFIG and the YAML configuration.")
+        return
+    pages = [make_page(*spec,settings) for spec in PAGES]
+    current = st.navigation(pages,position="hidden")
+    st.html(STYLE)
+    with st.sidebar:
+        st.html('<div class="ns-brand"><span>NS</span>NetSentry</div>')
+        for page in pages:
+            st.page_link(page)
+        st.divider()
+        st.caption(f"Prevention · {settings.prevention.mode.title()}")
+    current.run()
+
+
+if __name__ == "__main__":
+    main()

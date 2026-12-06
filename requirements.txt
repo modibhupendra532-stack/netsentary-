@@ -1,0 +1,11 @@
+scapy>=2.6,<3
+psutil>=6.1,<8
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+pydantic>=2.8,<3
+pyyaml>=6,<7
+streamlit>=1.52,<2
+scikit-learn>=1.5,<2
+joblib>=1.4,<2
+pytest>=8,<10
+httpx>=0.27,<1
