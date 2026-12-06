@@ -4,12 +4,13 @@ import errno
 import logging
 import re
 import socket
+import sqlite3
 from dataclasses import dataclass
 from ipaddress import ip_address
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, sleep
 
 from scapy.all import DNS, IP, IPv6, TCP, UDP, conf, sniff
 from scapy.interfaces import NetworkInterface, resolve_iface
@@ -223,7 +224,15 @@ def _write_flows(inbox: _Inbox, path: Path, host: str, interface: str,
                     except Empty:
                         break
                 if batch:
-                    store_observations(db, host, interface, batch)
+                    for attempt in range(60):
+                        try:
+                            store_observations(db, host, interface, batch)
+                            break
+                        except sqlite3.OperationalError as exc:
+                            if "locked" not in str(exc) or attempt == 59:
+                                raise
+                            LOG.warning("SQLite busy. Retrying capture batch")
+                            sleep(1)
                     inbox.stats.stored_packets += len(batch)
     except Exception:
         failed.set()

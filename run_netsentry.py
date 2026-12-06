@@ -21,6 +21,7 @@ from netsentry.database import initialize_database
 from netsentry.detect import DetectionError, run_detection
 from netsentry.features import FeatureError, build_feature_vectors
 from netsentry.forecast import ForecastError, run_forecasting
+from netsentry.live import follow_alerts
 from netsentry.risk import RiskError, run_risk_scoring
 from netsentry.settings import CaptureSettings, HostSettings, Settings, SettingsError, load_settings
 
@@ -168,6 +169,7 @@ def main() -> int:
     parser.add_argument("--config", type=Path, help="Path to a NetSentry YAML configuration")
     parser.add_argument("--capture", action="store_true", help="Start live network capture")
     parser.add_argument("--interface", help="Capture on this Scapy adapter (implies --capture)")
+    parser.add_argument("--live", action="store_true", help="Raise rule alerts while capture runs (implies --capture)")
     parser.add_argument("--host", action="store_true", help="Start live process, socket and network I/O polling")
     parser.add_argument("--correlate", action="store_true", help="Match saved flows and build event sequences")
     parser.add_argument("--features", action="store_true", help="Reconcile and build SQLite feature vectors")
@@ -189,10 +191,11 @@ def main() -> int:
         return 1
     print(f"{settings.app.name} | environment={settings.app.environment}")
     print(f"SQLite schema initialized: {settings.database.path}")
-    capture_enabled = settings.capture.enabled or args.capture or args.interface is not None
+    capture_enabled = settings.capture.enabled or args.capture or args.live or args.interface is not None
     host_enabled = settings.host_collection.enabled or args.host
     collecting = capture_enabled or host_enabled
-    detect = args.detect or settings.detection.enabled
+    # Live mode leaves the full replay to an explicit --detect, so Ctrl+C stops quickly.
+    detect = args.detect or (settings.detection.enabled and not args.live)
     forecast = args.forecast or args.forecast_labels is not None or settings.forecasting.enabled
     features = args.features or ((detect or forecast) and (collecting or args.correlate))
     reconcile = args.correlate or features
@@ -211,9 +214,11 @@ def main() -> int:
     previous_term = signal.signal(signal.SIGTERM, lambda *_: stop.set())
     previous_int = signal.signal(signal.SIGINT, lambda *_: stop.set())
     try:
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="netsentry") as pool:
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="netsentry") as pool:
             workers = []
-            if reconcile:
+            if args.live and settings.detection.rules_enabled:
+                workers.append(pool.submit(follow_alerts, path, settings.correlation.window_seconds, stop))
+            if reconcile and not args.live:
                 workers.append(pool.submit(follow_correlations, path, settings.correlation.window_seconds, stop))
             if host_enabled and capture_enabled:
                 host = pool.submit(_host, settings.host_collection, path, stop)

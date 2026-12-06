@@ -211,7 +211,8 @@ def _persist(db: sqlite3.Connection, cid: int, start: int, end: int, vector: dic
 
 
 def build_feature_vectors(database_path: Path | str, *, window_seconds: int = 60,
-                          baseline_windows: int = 20, correlation_seconds: int = 5) -> FeatureStats:
+                          baseline_windows: int = 20, correlation_seconds: int = 5,
+                          since_ms: int | None = None) -> FeatureStats:
     """Replay correlated events per host, storing one versioned vector per anchor, including warm-up."""
     if any(type(n) is not int or n <= 0 for n in (window_seconds, baseline_windows, correlation_seconds)):
         raise ValueError("Feature window sizes must be positive integers")
@@ -219,23 +220,30 @@ def build_feature_vectors(database_path: Path | str, *, window_seconds: int = 60
         SELECT c.id AS cid,c.observed_at_ms,n.* FROM correlated_events c
         JOIN network_events n ON n.id=c.network_event_id
         WHERE c.id=(SELECT MIN(c2.id) FROM correlated_events c2 WHERE c2.network_event_id=n.id)
+        AND n.last_seen_ms>=?
         ORDER BY n.host_id,c.observed_at_ms,n.id
     """
+    # Live passes read ten minutes of history for windows and baselines, but only write recent anchors.
+    first = 0 if since_ms is None else since_ms - 600_000
+    pending: list[tuple[int, int, int, dict]] = []
     stats = FeatureStats()
     window: deque[_Flow] = deque()
     recent: deque[_Flow] = deque(maxlen=10)
     history: deque[dict] = deque(maxlen=baseline_windows)
     host = None
     try:
-        with connect(database_path) as db, write_transaction(db):
-            db.execute("BEGIN IMMEDIATE")
-            for row in db.execute(query):
+        with connect(database_path) as db:
+            if since_ms is None:
+                db.execute("BEGIN IMMEDIATE")
+            for row in db.execute(query, (first,)).fetchall():
                 if host != row["host_id"]:
                     window.clear()
                     recent.clear()
                     history.clear()
                     host = row["host_id"]
                 if row["last_seen_ms"] != row["observed_at_ms"]:
+                    if since_ms is not None:
+                        continue  # Still growing. The next pass picks it up after correlation.
                     LOG.error("Flow changed after correlation")
                     raise FeatureError("Flow timestamps changed. Reconcile before rebuilding features.")
                 event = _flow(db, row)
@@ -257,8 +265,17 @@ def build_feature_vectors(database_path: Path | str, *, window_seconds: int = 60
                 vector = {"window_seconds": window_seconds, "baseline_windows": baseline_windows,
                           "network": network, "dns": dns, "process": process,
                           "baseline": _baselines(metrics, history), "sequence": _sequence(tuple(recent))}
-                _persist(db, event.cid, max(0, start), event.ts, vector, stats)
+                if since_ms is None:
+                    _persist(db, event.cid, max(0, start), event.ts, vector, stats)
+                elif event.ts >= since_ms:
+                    pending.append((event.cid, max(0, start), event.ts, vector))
                 history.append(metrics)
+            if pending:
+                # Computation is finished, so the write lock is held only while saving.
+                with write_transaction(db):
+                    db.execute("BEGIN IMMEDIATE")
+                    for item in pending:
+                        _persist(db, *item, stats)
     except (sqlite3.Error, ValueError, ArithmeticError) as exc:
         LOG.error("Feature replay failed (%s)", type(exc).__name__)
         raise FeatureError("Could not build SQLite feature vectors.") from None

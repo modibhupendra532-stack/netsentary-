@@ -160,6 +160,12 @@ def initialize_database(path: Path | str) -> None:
     """Create the storage directory and all schema objects in one transaction."""
     database_path = Path(path)
     database_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Write-ahead logging lets the dashboard read while capture writes.
+    setup = sqlite3.connect(database_path, timeout=10.0)
+    try:
+        setup.execute("PRAGMA journal_mode=WAL")
+    finally:
+        setup.close()
     with connect(database_path) as connection:
         connection.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
         forecast_columns = {row["name"] for row in connection.execute("PRAGMA table_info(forecasts)")}

@@ -84,16 +84,18 @@ class Event:
     names: dict[str, int]
 
 
-def _events(db: sqlite3.Connection) -> list[Event]:
+def _events(db: sqlite3.Connection, since_ms: int | None = None) -> list[Event]:
     """Read feature anchors in event order. Only normalized DNS metadata is used."""
     sql = """SELECT f.id AS fid,c.id AS cid,f.window_start_ms,f.window_end_ms,c.observed_at_ms,
                     f.features_json,n.* FROM feature_vectors f
              JOIN correlated_events c ON c.id=f.correlated_event_id
              JOIN network_events n ON n.id=c.network_event_id
-             WHERE f.schema_version=? ORDER BY n.host_id,f.window_end_ms,n.id,f.id"""
+             WHERE f.schema_version=? AND n.last_seen_ms>=? ORDER BY n.host_id,f.window_end_ms,n.id,f.id"""
     result = []
-    for r in db.execute(sql, (SCHEMA_VERSION,)):
+    for r in db.execute(sql, (SCHEMA_VERSION, since_ms or 0)).fetchall():
         if r["window_end_ms"] != r["last_seen_ms"] or r["observed_at_ms"] != r["last_seen_ms"]:
+            if since_ms is not None:
+                continue  # A flow that is still growing is evaluated on the next live pass.
             raise DetectionError("Flow timestamps changed. Rebuild feature vectors before detection.")
         data = json.loads(r["features_json"])
         if not isinstance(data, dict) or not isinstance(data.get("network"), dict):
@@ -144,15 +146,37 @@ def _finding(kind: str, anchor: Event, scope: tuple, flows: list[Event], **metri
     return Finding((kind, *scope), DetectionAlert(anchor.fid, kind, title, score, explanation, evidence))
 
 
-def _scan(e: Event, probes: list[Event]) -> Finding | None:
-    if (e.network.get("unique_port_count") or 0) < 12:
+def _scan(e: Event, window: list[Event]) -> Finding | None:
+    """Count short TCP probes to distinct ports on one peer, in either direction.
+
+    The probe set is scoped to the anchor's direction, interface and endpoint pair, so an
+    inbound scan is measured independently of unrelated host traffic. Pure SYNs and completed
+    TCP connects are both counted. A completed connect keeps the SYN bit and gains ACK, so a
+    SYN-only filter would hide it. Rows that are replies to an earlier reverse-direction flow
+    (for example the victim's SYN-ACK answering an outbound connection) are excluded so normal
+    responses are not mistaken for probes.
+    """
+    if e.direction not in ("inbound", "outbound") or e.protocol != "TCP" or not e.port:
         return None
-    short = [f for f in probes if f.protocol == "TCP" and f.port
-             and f.flags & 2 and not f.flags & 16 and f.packets <= 4 and f.size <= 512]
-    ports = len({f.port for f in short})
-    if short and short[-1].fid == e.fid and ports >= 12:
-        return _finding("port_scan", e, (e.iface, e.src, e.dst), short, distinct_syn_only_ports=ports,
-                        minimum_ports=12, short_probe_flows=len(short))
+    endpoint = (e.src, e.dst)
+    strict = [f for f in window if f.direction == e.direction and f.iface == e.iface
+              and (f.src, f.dst) == endpoint and f.protocol == "TCP" and f.port
+              and f.flags & 2 and not f.flags & 16 and f.packets <= 4 and f.size <= 512]
+    reverse_first: dict[tuple, int] = {}
+    for f in window:
+        if f.direction != e.direction and f.iface == e.iface and f.protocol == "TCP":
+            key = (f.src, f.dst, f.sport, f.port)
+            reverse_first[key] = min(reverse_first.get(key, f.first), f.first)
+    completed = [f for f in window if f.direction == e.direction and f.iface == e.iface
+                 and (f.src, f.dst) == endpoint and f.protocol == "TCP" and f.port
+                 and f.flags & 2 and f.flags & 16 and f.packets <= 8 and f.size <= 4096
+                 and reverse_first.get((f.dst, f.src, f.port, f.sport), f.first) >= f.first]
+    keep = {f.flow for f in strict} | {f.flow for f in completed}
+    probes = [f for f in window if f.flow in keep]
+    ports = len({f.port for f in probes})
+    if probes and probes[-1].fid == e.fid and ports >= 12:
+        return _finding("port_scan", e, (e.iface, e.src, e.dst), probes, distinct_syn_only_ports=ports,
+                        minimum_ports=12, short_probe_flows=len(probes))
     return None
 
 
@@ -251,13 +275,9 @@ def _rules(e: Event, history: deque[Event]) -> list[Finding]:
     window = [f for f in history if f.end > e.start and f.iface == e.iface]
     local = e.src if e.direction == "outbound" else e.dst
     outbound = [f for f in window if f.direction == "outbound" and f.src == local]
-    findings = [_lateral(e, outbound, window)]
+    findings = [_lateral(e, outbound, window), _scan(e, window)]
     if e.direction == "outbound":
-        findings.extend((_scan(e, [f for f in outbound if f.dst == e.dst]), _beacon(e, history),
-                         _dns(e, outbound), _exfil(e, outbound, window)))
-    else:
-        # A remote scanner is an inbound peer: many short SYN probes to local ports.
-        findings.append(_scan(e, [f for f in window if f.direction == "inbound" and f.src == e.src]))
+        findings.extend((_beacon(e, history), _dns(e, outbound), _exfil(e, outbound, window)))
     return [finding for finding in findings if finding is not None]
 
 
@@ -397,3 +417,46 @@ def run_detection(database_path: Path | str, *, rules: bool = True, anomaly: boo
         LOG.error("Detection replay failed (%s)", type(exc).__name__)
         raise DetectionError("Could not evaluate the saved feature vectors.") from None
     return stats
+
+
+def run_live_detection(database_path: Path | str, since_ms: int) -> int:
+    """Apply the rules to anchors newer than since_ms and insert new alerts only.
+
+    Nothing is updated or withdrawn here. The anomaly model needs the full history and
+    stays in the batch replay. Returns the number of alerts inserted.
+    """
+    try:
+        with connect(database_path) as db:
+            events = _events(db, since_ms - 900_000)
+            history: dict[str, deque[Event]] = {}
+            found: list[tuple[Event, DetectionAlert]] = []
+            for event in events:
+                recent = history.setdefault(event.host, deque())
+                while recent and recent[0].end < min(event.start, event.end - 900_000):
+                    recent.popleft()
+                recent.append(event)
+                if event.end >= since_ms:
+                    found.extend((event, hit.alert) for hit in _rules(event, recent))
+            if not found:
+                return 0
+            inserted = 0
+            with write_transaction(db):
+                db.execute("BEGIN IMMEDIATE")
+                for event, alert in found:
+                    # One alert per detector and endpoint pair in five minutes.
+                    repeat = db.execute("""SELECT 1 FROM alerts a
+                        JOIN feature_vectors f ON f.id=a.feature_vector_id
+                        JOIN correlated_events c ON c.id=f.correlated_event_id
+                        JOIN network_events n ON n.id=c.network_event_id
+                        WHERE json_extract(a.evidence_json,'$[0].detector')=?
+                        AND n.host_id=? AND n.interface=? AND n.src_ip=? AND n.dst_ip=?
+                        AND ABS(json_extract(a.evidence_json,'$[0].window_end_ms')-?)<300000""",
+                        (alert.detector, event.host, event.iface, event.src, event.dst, event.end)).fetchone()
+                    if repeat is None:
+                        # An empty enabled set means existing alerts are never withdrawn.
+                        inserted += reconcile_detection_alerts(
+                            db, {(event.fid, alert.detector): alert}, set())[0]
+            return inserted
+    except (sqlite3.Error, ValueError, ArithmeticError, TypeError, AttributeError) as exc:
+        LOG.warning("Live detection pass deferred (%s)", type(exc).__name__)
+        raise DetectionError("Live detection pass failed.") from None
