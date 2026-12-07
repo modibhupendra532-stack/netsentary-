@@ -23,6 +23,7 @@ LOG = logging.getLogger(__name__)
 SOURCE = "netsentry.prevention.v1"
 LEASE_MS = 300_000
 MAX_AGE_MS = 600_000
+OPERATION_STALE_MS = 30_000
 
 
 class PreventionError(RuntimeError):
@@ -267,7 +268,7 @@ def review(path: str | Path, request: int, policy: PreventionSettings, *, approv
 
 
 def _operate(path: str | Path, request: int, policy: PreventionSettings, *, remove: bool, actor: str) -> str:
-    """Commit intent before native I/O, then serialize verification and the outcome."""
+    """Commit intent and state before native I/O; never hold the database lock across PowerShell."""
     intent = "reverting" if remove else "applying"
     done = "rolled_back" if remove else "applied"
     with _transaction(path) as db:
@@ -281,33 +282,65 @@ def _operate(path: str | Path, request: int, policy: PreventionSettings, *, remo
         allowed = ("applied", "applying", "apply_failed", "rollback_failed", "reverting") if remove else ("approved", "applying")
         if last["status"] not in allowed:
             raise PreventionError("Action state does not permit this operation.")
+        if (last["status"] in ("applying", "reverting")
+                and _now() - last["recorded_at_ms"] < OPERATION_STALE_MS):
+            return last["status"]
         if not remove and last["status"] == "approved" and not _current(db, root, details, policy):
             _append(db, last, "cancelled", actor, "Approval scope or expiry changed")
             return "cancelled"
         if last["status"] != intent:
             _append(db, last, intent, actor, "Remove owned network policy" if remove else "Install approved network policy")
-    error = None
+
+    def record_failure(state: str) -> None:
+        with _transaction(path) as db:
+            rows = _history(db, request)
+            if rows[-1]["status"] == intent:
+                _append(db, rows[-1], state, actor, "Native policy state unconfirmed")
+
+    if not remove:
+        with _transaction(path) as db:
+            rows = _history(db, request)
+            root, last = rows[0], rows[-1]
+            if last["status"] != intent:
+                return last["status"]
+            if not _current(db, root, details, policy):
+                _append(db, last, "reverting", actor, "Evidence, approval window or policy changed")
+                remove, intent, done = True, "reverting", "rolled_back"
+
+    try:
+        enforce(root["action_type"], details, remove=remove)
+    except PreventionError:
+        record_failure("rollback_failed" if remove else "apply_failed")
+        LOG.error("Prevention request %d requires reconciliation", request)
+        raise
+
+    if not remove:
+        with _transaction(path) as db:
+            rows = _history(db, request)
+            root, last = rows[0], rows[-1]
+            if last["status"] != intent:
+                return last["status"]
+            if not _current(db, root, details, policy):
+                _append(db, last, "reverting", actor, "Evidence, approval window or policy changed")
+                intent, done, remove = "reverting", "rolled_back", True
+            else:
+                _append(db, last, done, actor, "Policy installation verified")
+                return done
+        try:
+            enforce(root["action_type"], details, remove=True)
+        except PreventionError:
+            with _transaction(path) as db:
+                rows = _history(db, request)
+                if rows[-1]["status"] == intent:
+                    _append(db, rows[-1], "rollback_failed", actor, "Native policy state unconfirmed")
+            LOG.error("Prevention request %d requires reconciliation", request)
+            raise
+
     with _transaction(path) as db:
         rows = _history(db, request)
-        root, last = rows[0], rows[-1]
-        if last["status"] != intent:
-            return last["status"]
-        details = json.loads(root["details_json"])
-        if not remove and not _current(db, root, details, policy):
-            # A prior crashed applying attempt might already have installed the rule.
-            remove, done = True, "rolled_back"
-            _append(db, last, "reverting", actor, "Reconcile invalidated execution intent")
-            last = _history(db, request)[-1]
-        try:
-            enforce(root["action_type"], details, remove=remove)
-        except PreventionError as exc:
-            error = exc
-            _append(db, last, "rollback_failed" if remove else "apply_failed", actor, "Native policy state unconfirmed")
-        else:
-            _append(db, last, done, actor, "Policy absence verified" if remove else "Policy installation verified")
-    if error is not None:
-        LOG.error("Prevention request %d requires reconciliation", request)
-        raise error
+        if rows[-1]["status"] != intent:
+            return rows[-1]["status"]
+        _append(db, rows[-1], done, actor, "Policy absence verified")
     return done
 
 

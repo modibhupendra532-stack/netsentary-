@@ -13,7 +13,7 @@ from netsentry.capture import _observation
 from netsentry.correlate import correlate_events
 from netsentry.database import connect, initialize_database
 from netsentry.features import FeatureError, build_feature_vectors
-from netsentry.forecast import (POLICIES, ForecastError, Prediction, Recording, classify,
+from netsentry.forecast import (POLICIES, Anchor, ForecastError, Prediction, Recording, classify,
                                 load_recordings, rank_primary, run_forecasting)
 from netsentry.storage import Observation, ProcessEvent, store_host_events, store_observations
 from scapy.all import DNS, DNSQR, IP, TCP, UDP
@@ -118,6 +118,39 @@ def test_baseline_sequence_late_inputs_and_host_isolation(path):
     assert (replay.inserted,replay.updated,replay.unchanged)==(0,0,14)
 
 
+def test_live_baseline_matches_batch_for_sparse_history(path):
+    with connect(path) as db:
+        store_observations(db, "a", "if0", [
+            packet(100_000 + index * 700_000, 100 + index, size=100 + index)
+            for index in range(22)
+        ])
+    correlate_events(path, 5)
+    build_feature_vectors(path, baseline_windows=20)
+    before = vectors(path)
+    last_stamp = 100_000 + 21 * 700_000
+
+    stats = build_feature_vectors(path, baseline_windows=20, since_ms=last_stamp)
+    after = vectors(path)
+
+    assert stats.unchanged == 1
+    assert after[-1] == before[-1]
+    assert after[-1][1]["baseline"]["packet_count"]["samples"] == 20
+
+
+def test_live_replay_reports_corrupt_saved_baseline(path):
+    with connect(path) as db:
+        store_observations(db, "a", "if0", [packet(1_000), packet(2_000)])
+    correlate_events(path, 5)
+    build_feature_vectors(path)
+    with connect(path) as db:
+        db.execute("UPDATE feature_vectors SET features_json='{}'")
+        store_observations(db, "a", "if0", [packet(100_000)])
+    correlate_events(path, 5)
+
+    with pytest.raises(FeatureError):
+        build_feature_vectors(path, since_ms=100_000)
+
+
 def test_process_evidence_uses_only_past_samples(path):
     ts=100_000
     birth=10_000
@@ -203,6 +236,32 @@ def test_forecast_primary_uses_score_and_only_active_risks():
     assert c2.details["is_primary"] and not exfil.details["is_primary"]
     rank_primary([watch, low])
     assert not any(p.details["is_primary"] for p in (watch, low))
+
+
+def test_forecast_reuses_fitted_model_for_unchanged_training(monkeypatch):
+    from sklearn.ensemble import RandomForestClassifier
+    from netsentry import forecast
+
+    examples = [
+        (Anchor(index, index, 0, 0, "test", {"value": float(index % 4)}), index % 2)
+        for index in range(20)
+    ]
+    anchor = Anchor(21, 21, 0, 0, "test", {"value": 2.0})
+    calls = 0
+    original_fit = RandomForestClassifier.fit
+
+    def counted_fit(model, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original_fit(model, *args, **kwargs)
+
+    forecast._FIT_CACHE.clear()
+    monkeypatch.setattr(RandomForestClassifier, "fit", counted_fit)
+    first = forecast._distribution(examples, anchor)
+    second = forecast._distribution(examples, anchor)
+
+    assert calls == 1
+    assert second == first
 
 
 def test_forecast_horizon_edges_and_annotation_coverage(tmp_path):

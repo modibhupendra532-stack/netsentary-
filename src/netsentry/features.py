@@ -192,6 +192,23 @@ def _baselines(current: dict, history: deque[dict]) -> dict:
     return result
 
 
+def _baseline_metrics(vector: dict) -> dict:
+    """Extract the same measured values used by _baselines from a saved vector."""
+    network, dns, process = vector["network"], vector["dns"], vector["process"]
+    metrics = {key: value for key, value in network.items() if key != "interval_ms"}
+    metrics.update(
+        queries_per_second=dns["queries_per_second"],
+        unique_domain_count=dns["unique_domain_count"],
+        mean_query_length_chars=dns["mean_query_length_chars"],
+        mean_response_bytes=dns["mean_response_bytes"],
+        mean_interval_ms=network["interval_ms"]["mean"],
+        cpu_percent=process["cpu_percent"],
+        rss_bytes=process["rss_bytes"],
+        socket_count=process["socket_count"],
+    )
+    return metrics
+
+
 def _persist(db: sqlite3.Connection, cid: int, start: int, end: int, vector: dict, stats: FeatureStats) -> None:
     payload = json.dumps(vector, allow_nan=False, separators=(",", ":"), sort_keys=True)
     old = db.execute("""SELECT id,window_start_ms,window_end_ms,features_json FROM feature_vectors
@@ -223,8 +240,8 @@ def build_feature_vectors(database_path: Path | str, *, window_seconds: int = 60
         AND n.last_seen_ms>=?
         ORDER BY n.host_id,c.observed_at_ms,n.id
     """
-    # Live passes read ten minutes of history for windows and baselines, but only write recent anchors.
-    first = 0 if since_ms is None else since_ms - 600_000
+    # Live passes need only the configured network window; prior baseline samples come from saved vectors.
+    first = 0 if since_ms is None else since_ms - window_seconds * 1000
     pending: list[tuple[int, int, int, dict]] = []
     stats = FeatureStats()
     window: deque[_Flow] = deque()
@@ -235,12 +252,34 @@ def build_feature_vectors(database_path: Path | str, *, window_seconds: int = 60
         with connect(database_path) as db:
             if since_ms is None:
                 db.execute("BEGIN IMMEDIATE")
-            for row in db.execute(query, (first,)).fetchall():
+            for row in db.execute(query, (first,)):
                 if host != row["host_id"]:
                     window.clear()
                     recent.clear()
                     history.clear()
                     host = row["host_id"]
+                    if since_ms is not None:
+                        prior_flows = db.execute("""
+                            SELECT c.id AS cid,c.observed_at_ms,n.* FROM correlated_events c
+                            JOIN network_events n ON n.id=c.network_event_id
+                            WHERE n.host_id=? AND c.id=(SELECT MIN(c2.id) FROM correlated_events c2
+                                                       WHERE c2.network_event_id=n.id)
+                              AND c.observed_at_ms<?
+                            ORDER BY c.observed_at_ms DESC,n.id DESC LIMIT 9
+                        """, (host, first)).fetchall()
+                        for prior_flow in reversed(prior_flows):
+                            recent.append(_flow(db, prior_flow))
+                        prior = db.execute("""
+                            SELECT f.features_json FROM feature_vectors f
+                            JOIN correlated_events c ON c.id=f.correlated_event_id
+                            JOIN network_events n ON n.id=c.network_event_id
+                            WHERE n.host_id=? AND f.schema_version=? AND c.observed_at_ms<?
+                              AND f.id=(SELECT MIN(f2.id) FROM feature_vectors f2
+                                        WHERE f2.correlated_event_id=c.id AND f2.schema_version=?)
+                            ORDER BY c.observed_at_ms DESC,n.id DESC LIMIT ?
+                        """, (host, SCHEMA_VERSION, first, SCHEMA_VERSION, baseline_windows)).fetchall()
+                        for saved in reversed(prior):
+                            history.append(_baseline_metrics(json.loads(saved["features_json"])))
                 if row["last_seen_ms"] != row["observed_at_ms"]:
                     if since_ms is not None:
                         continue  # Still growing. The next pass picks it up after correlation.
@@ -276,7 +315,7 @@ def build_feature_vectors(database_path: Path | str, *, window_seconds: int = 60
                     db.execute("BEGIN IMMEDIATE")
                     for item in pending:
                         _persist(db, *item, stats)
-    except (sqlite3.Error, ValueError, ArithmeticError) as exc:
+    except (sqlite3.Error, ValueError, ArithmeticError, TypeError, KeyError) as exc:
         LOG.error("Feature replay failed (%s)", type(exc).__name__)
         raise FeatureError("Could not build SQLite feature vectors.") from None
     return stats

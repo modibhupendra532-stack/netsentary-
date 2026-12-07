@@ -19,7 +19,7 @@ from netsentry.database import connect, initialize_database
 from netsentry.detect import DetectionError, run_detection
 from netsentry.forecast import MODEL_VERSION
 from netsentry.risk import RiskError, calculate_risk, run_risk_scoring, severity_for
-from netsentry.storage import DetectionAlert, reconcile_detection_alerts
+from netsentry.storage import DetectionAlert, ProcessEvent, reconcile_detection_alerts, store_host_events
 
 
 @pytest.fixture
@@ -332,6 +332,48 @@ def test_prevention_approval_execution_and_rollback(path, monkeypatch, mode, act
     assert [r["previous_action_id"] for r in rows[1:]] == [r["id"] for r in rows[:-1]]
     assert all(r["actor"] for r in rows)
     assert prevention.plan(path,policy) == []
+
+
+def test_prevention_native_io_does_not_hold_database_write_lock(path, monkeypatch):
+    from threading import Event, Thread
+
+    prevention_alert(path)
+    policy = PreventionSettings("hard", True)
+    request, = prevention.plan(path, policy)
+    assert prevention.review(path, request, policy, approve=True) == "approved"
+    native_started, release_native, writer_done, execution_done = Event(), Event(), Event(), Event()
+    errors = []
+
+    def slow_native(*_args, **_kwargs):
+        native_started.set()
+        if not release_native.wait(5):
+            raise AssertionError("Native operation was not released")
+
+    def execute():
+        try:
+            prevention.execute(path, request, policy)
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            execution_done.set()
+
+    def write_host_sample():
+        with connect(path) as db:
+            store_host_events(db, "host", [ProcessEvent(1, 1, 1, process_name="writer")])
+        writer_done.set()
+
+    monkeypatch.setattr(prevention, "enforce", slow_native)
+    executor = Thread(target=execute)
+    executor.start()
+    assert native_started.wait(2)
+    writer = Thread(target=write_host_sample)
+    writer.start()
+    assert writer_done.wait(2), "Host telemetry waited for the external Firewall operation"
+    release_native.set()
+    assert execution_done.wait(5)
+    executor.join()
+    writer.join()
+    assert not errors
 
 
 def test_prevention_denial_and_changed_risk(path, monkeypatch):

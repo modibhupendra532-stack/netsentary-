@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from netsentry import capture
 from netsentry.database import SCHEMA, connect, initialize_database
 from netsentry.settings import CaptureSettings, SettingsError
-from netsentry.storage import store_observations
+from netsentry.storage import Observation, store_observations
 
 
 def decoded(packet: Packet, seconds: int = 75) -> Packet:
@@ -92,6 +92,31 @@ def test_aggregation_across_commits_and_minutes(tmp_path: Path) -> None:
     assert rows[3]["packet_count"] == 2 and rows[3]["src_port"] is None
 
 
+def test_directional_totals_follow_flow_upserts_and_updates(tmp_path: Path) -> None:
+    path = tmp_path / "totals.db"
+    initialize_database(path)
+    observations = [
+        Observation(60_001 + i, "10.0.0.1", 5000, "10.0.0.2", 443, "TCP", 100, "outbound")
+        for i in range(2)
+    ]
+    with connect(path) as db:
+        store_observations(db, "vm", "eth0", observations)
+        row_id = db.execute("SELECT id FROM network_events").fetchone()[0]
+        totals = {row["direction"]: (row["packet_count"], row["byte_count"])
+                  for row in db.execute("SELECT * FROM traffic_totals")}
+        assert totals["outbound"] == (2, 200)
+
+        db.execute("UPDATE network_events SET direction='inbound' WHERE id=?", (row_id,))
+        totals = {row["direction"]: (row["packet_count"], row["byte_count"])
+                  for row in db.execute("SELECT * FROM traffic_totals")}
+        assert totals["outbound"] == (0, 0) and totals["inbound"] == (2, 200)
+
+        db.execute("DELETE FROM network_events WHERE id=?", (row_id,))
+        totals = {row["direction"]: (row["packet_count"], row["byte_count"])
+                  for row in db.execute("SELECT * FROM traffic_totals")}
+        assert totals["inbound"] == (0, 0)
+
+
 def test_ipv6_and_bad_packets(caplog: pytest.LogCaptureFixture) -> None:
     inbox = capture._Inbox(1, {"::1"}, capture.CaptureStats())
     pkt = decoded(IPv6(src="::1", dst="::1") / IPv6ExtHdrDestOpt() / UDP(sport=1000, dport=2000))
@@ -163,3 +188,6 @@ def test_phase_zero_upgrade_preserves_rows(tmp_path: Path) -> None:
     initialize_database(path)
     with connect(path) as db:
         assert tuple(db.execute("SELECT id, direction, byte_count FROM network_events").fetchone()) == (42, None, 48)
+        assert tuple(db.execute("SELECT direction,packet_count,byte_count FROM traffic_totals").fetchone()) == (
+            "unknown", 1, 48
+        )

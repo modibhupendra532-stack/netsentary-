@@ -85,6 +85,7 @@ forecasting:
   sequence_length: 20
   horizon_seconds: 600
   asset_sensitivity: {}
+  live_interval_seconds: 30   # How often --live refreshes forecasts
 
 prevention:
   mode: monitor-only
@@ -94,7 +95,7 @@ prevention:
 dashboard:
   host: 127.0.0.1
   port: 8501
-  refresh_seconds: 5
+  refresh_seconds: 2   # Lower to 1 for faster updates if the laptop keeps up
 
 logging:
   level: INFO

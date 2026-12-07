@@ -1,13 +1,18 @@
 """Persist normalized network flows and host metadata in SQLite."""
 
 import json
+import logging
 import sqlite3
-from time import time_ns
+from time import monotonic, time_ns
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
 
 from .database import write_transaction
+
+LOG = logging.getLogger(__name__)
+SLOW_BATCH_SECONDS = 1.0
+_ROWS_PER_STATEMENT = 40  # 40 rows x 16 columns stays under SQLite's older 999 variable limit
 
 
 @dataclass(frozen=True)
@@ -31,16 +36,14 @@ class Observation:
     dns_response_size: int | None = None
 
 
-_UPSERT = """
+_UPSERT_HEAD = """
 INSERT INTO network_events (
     host_id, interface, first_seen_ms, last_seen_ms, src_ip, src_port, dst_ip, dst_port,
     protocol, packet_count, byte_count, direction, tcp_flags, dns_query, http_method,
     http_path, tls_sni, process_id, syn_count, dns_query_count, dns_response_count, dns_response_bytes
-) VALUES (
-    :host_id, :interface, :timestamp_ms, :timestamp_ms, :src_ip, :src_port, :dst_ip, :dst_port,
-    :protocol, 1, :size, :direction, :tcp_flags, :dns_query, :http_method,
-    :http_path, :tls_sni, NULL, :syn_count, :dns_query_count, :dns_response_count, :dns_response_bytes
-)
+) VALUES """
+_UPSERT_ROW = "(?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)"
+_UPSERT_TAIL = """
 ON CONFLICT DO UPDATE SET
     first_seen_ms = MIN(first_seen_ms, excluded.first_seen_ms),
     last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms),
@@ -57,6 +60,23 @@ ON CONFLICT DO UPDATE SET
     http_path = CASE WHEN excluded.http_method IS NULL THEN http_path ELSE excluded.http_path END,
     tls_sni = COALESCE(excluded.tls_sni, tls_sni)
 """
+_FLOW_ROWS_PER_STATEMENT = 40  # 20 values per row stays under SQLite's older 999 variable limit
+
+
+def _flow_values(values: dict) -> list:
+    """The bound values of one flow, in the column order of _UPSERT_ROW."""
+    return [values["host_id"], values["interface"], values["timestamp_ms"], values["timestamp_ms"],
+            values["src_ip"], values["src_port"], values["dst_ip"], values["dst_port"], values["protocol"],
+            values["size"], values["direction"], values["tcp_flags"], values["dns_query"],
+            values["http_method"], values["http_path"], values["tls_sni"], values["syn_count"],
+            values["dns_query_count"], values["dns_response_count"], values["dns_response_bytes"]]
+
+
+def _upsert_flows(connection: sqlite3.Connection, rows: list[list], *, returning: bool = False):
+    """Merge flows in one statement. Rows apply in order, so repeats of a flow still add up."""
+    return connection.execute(_UPSERT_HEAD + ", ".join([_UPSERT_ROW] * len(rows)) + _UPSERT_TAIL
+                              + (" RETURNING id" if returning else ""),
+                              [value for row in rows for value in row])
 
 
 def store_observations(connection: sqlite3.Connection, host_id: str, interface: str,
@@ -64,6 +84,7 @@ def store_observations(connection: sqlite3.Connection, host_id: str, interface: 
     """Merge one batch atomically. SQLite's unique flow index also covers absent ports."""
     context = {"host_id": host_id, "interface": interface}
     with write_transaction(connection):
+        pending: list[list] = []
         for item in batch:
             names = item.dns_questions
             if names is None and item.dns_query is not None:
@@ -77,13 +98,22 @@ def store_observations(connection: sqlite3.Connection, host_id: str, interface: 
             if item.protocol == "TCP" and item.tcp_flags is None:
                 values["syn_count"] = None
             if names:
-                flow_id = connection.execute(_UPSERT + " RETURNING id", values).fetchone()[0]
+                # A DNS flow needs its row id, so earlier flows are merged first to keep the order.
+                if pending:
+                    _upsert_flows(connection, pending)
+                    pending = []
+                flow_id = _upsert_flows(connection, [_flow_values(values)], returning=True).fetchone()[0]
                 connection.executemany("""
                     INSERT INTO flow_dns_domains(network_event_id,name,question_count) VALUES (?,?,1)
                     ON CONFLICT(network_event_id,name) DO UPDATE SET question_count=question_count+1
                 """, ((flow_id, name) for name in names))
             else:
-                connection.execute(_UPSERT, values)
+                pending.append(_flow_values(values))
+                if len(pending) >= _FLOW_ROWS_PER_STATEMENT:
+                    _upsert_flows(connection, pending)
+                    pending = []
+        if pending:
+            _upsert_flows(connection, pending)
 
 
 class ProcessEvent(NamedTuple):
@@ -121,14 +151,27 @@ HostEvent = ProcessEvent | NetworkCounters
 
 def store_host_events(connection: sqlite3.Connection, host_id: str, batch: Sequence[HostEvent]) -> None:
     """Commit process, socket and host-wide observations together on the writer connection."""
+    started = inserted = monotonic()
     with write_transaction(connection):
+        started = monotonic()  # The lock is ours now, so waiting for it is not counted below.
         for model, table in ((ProcessEvent, "process_events"), (NetworkCounters, "host_network_counters")):
             columns = ", ".join(("host_id", *model._fields))
             placeholders = ", ".join("?" for _ in range(len(model._fields) + 1))
-            connection.executemany(
-                f"INSERT INTO {table} ({columns}) VALUES ({placeholders})",
-                ((host_id, *event) for event in batch if isinstance(event, model)),
-            )
+            rows = [(host_id, *event) for event in batch if isinstance(event, model)]
+            # Several rows per statement. Each statement step hands the interpreter lock to other
+            # threads once, and with busy threads that handoff cost more than the insert itself.
+            for start in range(0, len(rows), _ROWS_PER_STATEMENT):
+                chunk = rows[start:start + _ROWS_PER_STATEMENT]
+                connection.execute(
+                    f"INSERT INTO {table} ({columns}) VALUES " + ", ".join([f"({placeholders})"] * len(chunk)),
+                    [value for row in chunk for value in row],
+                )
+        inserted = monotonic()
+    done = monotonic()
+    if done - started >= SLOW_BATCH_SECONDS:
+        # Shows whether a slow writer spent its time inserting rows or committing (disk, checkpoint).
+        LOG.warning("Slow host batch of %d rows: insert %.1fs, commit %.1fs", len(batch),
+                    inserted - started, done - inserted)
 
 
 

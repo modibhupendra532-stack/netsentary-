@@ -102,8 +102,7 @@ def update_samples(samples: list[CounterSample], stamp: int, counts: tuple[int, 
 
 def traffic_chart(settings: Settings) -> None:
     """Plot measured changes in committed directional packet counts during this session."""
-    rows = query(settings.database.path, """SELECT COALESCE(direction, 'unknown') AS direction,SUM(packet_count) AS packets
-        FROM network_events GROUP BY COALESCE(direction, 'unknown')""")
+    rows = query(settings.database.path, "SELECT direction,packet_count AS packets FROM traffic_totals")
     counts = {r["direction"]: r["packets"] for r in rows}
     stamp = time_ns() // 1_000_000
     key = f"traffic:{settings.database.path}"

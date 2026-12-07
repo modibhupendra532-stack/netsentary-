@@ -70,6 +70,8 @@ Capture now counts SYN-bearing packets (including SYN/ACK), decoded DNS requests
 
 Process features use host observations available by the anchor time. They include the executable, parent PID and available parent name, CPU, RSS and distinct socket endpoints at the latest eligible socket poll. Each numeric baseline reports the mean, population standard deviation and raw deviation from up to 20 preceding host vectors. Sequence features contain the last ten host events (or the available prefix), their types, inter-event gaps and cumulative packet/byte counts starting at the first sequence event.
 
+Live feature passes read the configured network window and seed baselines/sequences from saved vectors and recent flow metadata instead of replaying ten minutes on every pass. On a cold start without saved feature history, baselines warm up as vectors are produced; rules requiring a minimum baseline abstain until enough samples exist.
+
 ## Detection
 
 Run `python run_netsentry.py --detect` on saved vectors, or add `--features` to refresh them first. During capture, detection runs after the queues drain. `detection.enabled` opts in at startup. The independent `rules_enabled` and `anomaly_model_enabled` switches select the engines.
@@ -86,11 +88,14 @@ The default file is `config/settings.yaml`. Set the process environment variable
 
 ## Storage
 
-Startup creates nine tables in one transaction. Repeated startup preserves existing rows. Each worker should open its own connection through `database.connect()`. The helper enables foreign keys, commits on success, rolls back on failure and closes the connection. SQLite serializes writes with a bounded lock wait.
+Startup creates ten tables in one transaction. Repeated startup preserves existing rows. Each worker should open its own connection through `database.connect()`. The helper enables foreign keys, commits on success, rolls back on failure and closes the connection. SQLite serializes writes with a bounded lock wait.
+
+At startup, and once per day during collection, retention removes telemetry and its derived records older than 90 days in small transactions. Expired prevention actions are removed from the leaves of their history chains; if a recent action still depends on an older action, its linked alert evidence is retained until the chain expires. Deleted SQLite pages are reused, but the database file is not automatically compacted.
 
 | Table | Purpose |
 |---|---|
 | `network_events` | Flow metadata and observed traffic counts |
+| `traffic_totals` | Trigger-maintained directional packet and byte totals for the dashboard |
 | `flow_dns_domains` | Normalized DNS question names and observation counts per flow |
 | `process_events` | Process samples (NULL protocol) and TCP/UDP socket observations |
 | `host_network_counters` | Per-poll host-wide network I/O counters |

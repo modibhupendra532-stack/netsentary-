@@ -160,6 +160,18 @@ def _finding(kind: str, anchor: Event, scope: tuple, flows: list[Event], *, stre
     return Finding((kind, *scope), DetectionAlert(anchor.fid, kind, title, score, explanation, evidence))
 
 
+def _grew(old_score, old_evidence, new: DetectionAlert) -> bool:
+    """True when a later hit of the same attack is stronger: higher score, or (once the score
+    has saturated) a larger main measurement such as more scanned ports."""
+    if new.score > old_score:
+        return True
+    try:
+        old, cur = old_evidence[1], new.evidence[1]
+        return old["metric"] == cur["metric"] and float(cur["value"]) > float(old["value"])
+    except (IndexError, KeyError, TypeError, ValueError):
+        return False
+
+
 def _escalate(first: DetectionAlert, stronger: DetectionAlert) -> DetectionAlert:
     """Keep the first alert's anchor but carry the stronger score and measurements of a growing attack."""
     head = dict(stronger.evidence[0], feature_vector_id=first.feature_vector_id,
@@ -476,7 +488,7 @@ def run_detection(database_path: Path | str, *, rules: bool = True, anomaly: boo
                     if last is None or event.end - last[0] >= _cooldown_ms():
                         desired[(event.fid, hit.alert.detector)] = hit.alert
                         last_alert[hit.scope] = (event.end, event.fid, hit.alert)
-                    elif hit.alert.score > last[2].score:
+                    elif _grew(last[2].score, last[2].evidence, hit.alert):
                         # The same attack kept growing inside the cooldown. Raise the existing alert.
                         stronger = _escalate(last[2], hit.alert)
                         desired[(last[1], hit.alert.detector)] = stronger
@@ -538,7 +550,7 @@ def run_live_detection(database_path: Path | str, since_ms: int) -> int:
                         continue
                     measurements, assessment = split_risk_evidence(json.loads(repeat["evidence_json"]))
                     stored = assessment["detector_input"]["score"] if assessment else repeat["risk_score"]
-                    if alert.score > stored:
+                    if _grew(stored, measurements, alert):
                         # The attack is still growing. Raise the score and measurements of the existing alert.
                         stronger = _escalate(DetectionAlert(repeat["feature_vector_id"], alert.detector, alert.title,
                                                             stored, alert.explanation, measurements), alert)

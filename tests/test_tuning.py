@@ -139,3 +139,28 @@ def test_growing_scan_raises_the_existing_alert(tmp_path):
     assert run_detection(path, anomaly=False).active == 1
     grown = detectors(path)
     assert len(grown) == 1 and grown[0][1] > first[0][1]
+
+
+def test_saturated_scan_still_reports_its_real_size(tmp_path):
+    path = make_db(tmp_path)
+    with connect(path) as db:
+        for i in range(120):
+            add(db, 1_000_000 + i * 20, src="10.1.0.9", dst="10.1.0.2", sport=40000, port=300 + i,
+                direction="inbound", flags=2, size=60, packets=1, owner=None)
+    run_detection(path, anomaly=False)
+    with connect(path) as db:
+        for i in range(120, 1000):
+            add(db, 1_000_000 + i * 20, src="10.1.0.9", dst="10.1.0.2", sport=40000, port=300 + i,
+                direction="inbound", flags=2, size=60, packets=1, owner=None)
+    run_detection(path, anomaly=False)
+    with connect(path) as db:
+        rows = db.execute("SELECT evidence_json, risk_score FROM alerts").fetchall()
+    assert len(rows) == 1
+    ports = [e["value"] for e in json.loads(rows[0][0]) if e.get("metric") == "distinct_syn_only_ports"]
+    assert ports and ports[0] >= 900
+
+
+def test_forecast_and_dashboard_settings_load(tmp_path):
+    settings = load_settings(Path(__file__).resolve().parents[1] / "config" / "settings.yaml")
+    assert settings.forecasting.live_interval_seconds == 30
+    assert settings.dashboard.refresh_seconds == 2

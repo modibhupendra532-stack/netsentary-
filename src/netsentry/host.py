@@ -19,7 +19,7 @@ from .storage import HostEvent, NetworkCounters, ProcessEvent, store_host_events
 LOG = logging.getLogger(__name__)
 # A poll emits a few hundred rows, so this absorbs minutes of SQLite lock waits instead of dropping.
 QUEUE_CAPACITY = 50_000
-BATCH_SIZE = 1024
+BATCH_SIZE = 128
 _PROCESS_FIELDS = ("name", "exe", "username", "ppid", "create_time", "cpu_times", "memory_info")
 _DENIED = object()
 _PROTOCOLS = {socket.SOCK_STREAM: "TCP", socket.SOCK_DGRAM: "UDP"}
@@ -198,6 +198,7 @@ def _write(events: Queue[HostEvent], path: Path, host: str, stats: HostStats,
                         break
                 if batch:
                     store_host_events(db, host, batch)
+                    time.sleep(0.002)  # Let a waiting writer take the lock before the next batch.
                     for event in batch:
                         if isinstance(event, NetworkCounters):
                             stats.counters += 1

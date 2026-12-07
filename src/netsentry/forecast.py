@@ -1,15 +1,17 @@
 """Fit chronological random forests on recorded telemetry and forecast at each host's latest anchor."""
 
+import hashlib
 import json
 import logging
 import math
 import sqlite3
 from bisect import bisect_right
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from itertools import groupby
 from pathlib import Path
 from statistics import mean, pstdev
+from threading import Lock
 
 from . import tuning
 from .database import connect, write_transaction
@@ -20,6 +22,9 @@ LOG = logging.getLogger(__name__)
 MODEL_VERSION = "netsentry.forecast.rf.v1"
 HORIZON_MS = 600_000
 MIN_EXAMPLES = 16
+_FIT_CACHE_SIZE = 16
+_FIT_CACHE: OrderedDict[str, tuple[object, object]] = OrderedDict()
+_FIT_CACHE_LOCK = Lock()
 
 
 class ForecastError(RuntimeError):
@@ -257,10 +262,33 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor) -> d
         return {}
     from sklearn.ensemble import RandomForestClassifier
     from sklearn.feature_extraction import DictVectorizer
-    encoder = DictVectorizer()
-    inputs = encoder.fit_transform([row.inputs for row, _ in examples])
-    model = RandomForestClassifier(n_estimators=96, min_samples_leaf=2, random_state=42, n_jobs=1)
-    model.fit(inputs, [label for _, label in examples])
+    digest = hashlib.sha256()
+    for row, label in examples:
+        encoded = json.dumps((row.inputs, label), sort_keys=True, allow_nan=False,
+                             separators=(",", ":")).encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    signature = digest.hexdigest()
+    with _FIT_CACHE_LOCK:
+        fitted = _FIT_CACHE.get(signature)
+        if fitted is not None:
+            _FIT_CACHE.move_to_end(signature)
+    if fitted is None:
+        encoder = DictVectorizer()
+        inputs = encoder.fit_transform([row.inputs for row, _ in examples])
+        model = RandomForestClassifier(n_estimators=96, min_samples_leaf=2, random_state=42, n_jobs=1)
+        model.fit(inputs, [label for _, label in examples])
+        fitted = (encoder, model)
+        with _FIT_CACHE_LOCK:
+            existing = _FIT_CACHE.get(signature)
+            if existing is not None:
+                fitted = existing
+                _FIT_CACHE.move_to_end(signature)
+            else:
+                _FIT_CACHE[signature] = fitted
+                if len(_FIT_CACHE) > _FIT_CACHE_SIZE:
+                    _FIT_CACHE.popitem(last=False)
+    encoder, model = fitted
     probabilities = model.predict_proba(encoder.transform([anchor.inputs]))[0]
     return {label.item(): float(value) for label, value in zip(model.classes_, probabilities)}
 
@@ -365,9 +393,13 @@ def _persist(db: sqlite3.Connection, anchor: Anchor, predictions: list[Predictio
 
 
 def run_forecasting(database_path: Path | str, *, sequence_length: int = 20, horizon_seconds: int = 600,
-                    labels: Path | None = None, asset_sensitivity: dict[str, dict[str, int]] | None = None
-                    ) -> ForecastStats:
-    """Forecast once per latest complete host sequence. Unlabeled risks abstain."""
+                    labels: Path | None = None, asset_sensitivity: dict[str, dict[str, int]] | None = None,
+                    live: bool = False) -> ForecastStats:
+    """Forecast once per latest complete host sequence. Unlabeled risks abstain.
+
+    A live run happens while collectors keep writing, so it does not require a stable snapshot.
+    Each forecast is tied to its own feature vector, and the next run refreshes it.
+    """
     if type(sequence_length) is not int or sequence_length < 1 or horizon_seconds != 600:
         raise ForecastError("Forecasting requires a positive sequence length and a 600-second horizon.")
     recordings = load_recordings(labels) if labels is not None else []
@@ -387,7 +419,7 @@ def run_forecasting(database_path: Path | str, *, sequence_length: int = 20, hor
             stats = ForecastStats(hosts=len(hosts))
             with write_transaction(db):
                 db.execute("BEGIN IMMEDIATE")
-                if revision != db.execute("PRAGMA data_version").fetchone()[0]:
+                if not live and revision != db.execute("PRAGMA data_version").fetchone()[0]:
                     raise ForecastError("Telemetry changed during forecasting. Run again on a stable snapshot.")
                 for anchor, predictions, refresh_risks in results:
                     _persist(db, anchor, predictions, refresh_risks, stats)

@@ -21,7 +21,8 @@ from netsentry.database import initialize_database
 from netsentry.detect import DetectionError, run_detection
 from netsentry.features import FeatureError, build_feature_vectors
 from netsentry.forecast import ForecastError, run_forecasting
-from netsentry.live import follow_alerts
+from netsentry.live import follow_alerts, follow_forecasts
+from netsentry.maintenance import follow_retention, purge_expired
 from netsentry.risk import RiskError, run_risk_scoring
 from netsentry import tuning
 from netsentry.settings import CaptureSettings, HostSettings, Settings, SettingsError, load_settings
@@ -188,11 +189,14 @@ def main() -> int:
         settings = load_settings(args.config)
         tuning.configure(settings.detection.thresholds)
         initialize_database(settings.database.path)
+        removed = purge_expired(settings.database.path)
     except (SettingsError, tuning.TuningError, OSError, sqlite3.Error) as exc:
         print(f"Startup failed: {exc}", file=sys.stderr)
         return 1
     print(f"{settings.app.name} | environment={settings.app.environment}")
     print(f"SQLite schema initialized: {settings.database.path}")
+    if any(removed.values()):
+        print(f"90-day retention removed records: {removed}")
     capture_enabled = settings.capture.enabled or args.capture or args.live or args.interface is not None
     host_enabled = settings.host_collection.enabled or args.host
     collecting = capture_enabled or host_enabled
@@ -211,15 +215,21 @@ def main() -> int:
 
     config = settings.capture if args.interface is None else replace(settings.capture, interface=args.interface)
     path = settings.database.path
-    logging.basicConfig(level=settings.logging.level, format="%(levelname)s %(message)s")
+    logging.basicConfig(level=settings.logging.level, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    # Capture, host polling and the live pass share one interpreter. The default 5 ms hand-over made each
+    # database row wait for the busy threads, so inserts that take microseconds took milliseconds.
+    sys.setswitchinterval(0.0005)
     stop = Event()
     previous_term = signal.signal(signal.SIGTERM, lambda *_: stop.set())
     previous_int = signal.signal(signal.SIGINT, lambda *_: stop.set())
     try:
-        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="netsentry") as pool:
-            workers = []
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="netsentry") as pool:
+            workers = [pool.submit(follow_retention, path, stop)]
             if args.live and settings.detection.rules_enabled:
                 workers.append(pool.submit(follow_alerts, path, settings.correlation.window_seconds, stop))
+            if args.live and forecast:
+                workers.append(pool.submit(follow_forecasts, path, settings.forecasting,
+                                           args.forecast_labels, stop))
             if reconcile and not args.live:
                 workers.append(pool.submit(follow_correlations, path, settings.correlation.window_seconds, stop))
             if host_enabled and capture_enabled:

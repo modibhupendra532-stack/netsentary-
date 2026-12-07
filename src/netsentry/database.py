@@ -1,22 +1,88 @@
 """SQLite schema and transaction-scoped connections for NetSentry."""
 
+import logging
 import sqlite3
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from threading import Lock
+from threading import Condition, Lock, current_thread, local
+
+
+LOG = logging.getLogger(__name__)
+LOCK_WAIT_WARN_SECONDS = 1.0
+BULK_YIELD_SECONDS = 0.5
+_holder: tuple[str, float] | None = None
+_local = local()
+_turn = Condition()
+_urgent_waiting = 0
+
+
+def set_priority(urgent: bool) -> None:
+    """Mark the calling thread as latency-critical. Its writes go ahead of bulk telemetry writes."""
+    _local.urgent = urgent
 
 
 # Collectors in this service share one configured SQLite database.
 _WRITE_LOCK = Lock()
 
 
+def _take_lock(urgent: bool) -> None:
+    """Acquire the write lock. Bulk writers poll and step aside while an urgent writer is waiting."""
+    global _urgent_waiting
+    asked = time.monotonic()
+    warned = False
+
+    def warn() -> None:
+        # Slow writers explain late alerts, so name who is holding the lock while we wait.
+        who = _holder
+        LOG.warning("%s has waited %.1fs for the write lock held by %s", current_thread().name,
+                    time.monotonic() - asked,
+                    f"{who[0]} for {time.monotonic() - who[1]:.1f}s" if who else "another writer")
+
+    if urgent:
+        with _turn:
+            _urgent_waiting += 1
+        try:
+            if not _WRITE_LOCK.acquire(timeout=LOCK_WAIT_WARN_SECONDS):
+                warn()
+                _WRITE_LOCK.acquire()
+        finally:
+            with _turn:
+                _urgent_waiting -= 1
+                _turn.notify_all()
+        return
+    yield_until = asked + BULK_YIELD_SECONDS
+    while True:
+        with _turn:
+            while _urgent_waiting and time.monotonic() < yield_until:
+                _turn.wait(0.01)
+        if _WRITE_LOCK.acquire(blocking=False):
+            return
+        if not warned and time.monotonic() - asked >= LOCK_WAIT_WARN_SECONDS:
+            warned = True
+            warn()
+        time.sleep(0.002)
+
+
 @contextmanager
 def write_transaction(connection: sqlite3.Connection) -> Iterator[None]:
-    """Serialize the service's writers before entering a SQLite transaction."""
-    with _WRITE_LOCK, connection:
-        yield
+    """Serialize the service's writers before entering a SQLite transaction.
 
+    Writers that serve alerts (see set_priority) are let in first. A bulk writer yields to them for at
+    most BULK_YIELD_SECONDS per transaction, so it can slow down but never starve.
+    """
+    global _holder
+    _take_lock(getattr(_local, "urgent", False))
+    try:
+        _holder = (current_thread().name, time.monotonic())
+        try:
+            with connection:
+                yield
+        finally:
+            _holder = None
+    finally:
+        _WRITE_LOCK.release()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS network_events (
@@ -34,6 +100,12 @@ CREATE TABLE IF NOT EXISTS network_events (
     byte_count INTEGER NOT NULL CHECK (byte_count >= 0)
 );
 CREATE INDEX IF NOT EXISTS ix_network_host_time ON network_events(host_id, last_seen_ms);
+
+CREATE TABLE IF NOT EXISTS traffic_totals (
+    direction TEXT PRIMARY KEY,
+    packet_count INTEGER NOT NULL,
+    byte_count INTEGER NOT NULL
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS flow_dns_domains (
     network_event_id INTEGER NOT NULL REFERENCES network_events(id) ON DELETE CASCADE,
@@ -150,6 +222,9 @@ def connect(path: Path | str, *, read_only: bool = False) -> Iterator[sqlite3.Co
     try:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
+        # In WAL mode NORMAL syncs at checkpoints instead of every commit. The file cannot be corrupted,
+        # and short write locks keep capture, host telemetry and live detection from stalling each other.
+        connection.execute("PRAGMA synchronous = NORMAL")
         with connection:
             yield connection
     finally:
@@ -193,3 +268,43 @@ def initialize_database(path: Path | str) -> None:
         for name in ("executable_path", "username", "socket_status"):
             if name not in process_columns:
                 connection.execute(f"ALTER TABLE process_events ADD COLUMN {name} TEXT")
+        if connection.execute("SELECT 1 FROM traffic_totals LIMIT 1").fetchone() is None:
+            connection.execute("""
+                INSERT INTO traffic_totals(direction,packet_count,byte_count)
+                SELECT COALESCE(direction,'unknown'),SUM(packet_count),SUM(byte_count)
+                FROM network_events GROUP BY COALESCE(direction,'unknown')
+            """)
+        connection.execute("""
+            CREATE TRIGGER IF NOT EXISTS tr_network_totals_insert AFTER INSERT ON network_events
+            BEGIN
+                INSERT INTO traffic_totals(direction,packet_count,byte_count)
+                VALUES(COALESCE(NEW.direction,'unknown'),NEW.packet_count,NEW.byte_count)
+                ON CONFLICT(direction) DO UPDATE SET
+                    packet_count=packet_count+excluded.packet_count,
+                    byte_count=byte_count+excluded.byte_count;
+            END
+        """)
+        connection.execute("""
+            CREATE TRIGGER IF NOT EXISTS tr_network_totals_update AFTER UPDATE OF
+                direction,packet_count,byte_count ON network_events
+            BEGIN
+                UPDATE traffic_totals SET
+                    packet_count=packet_count-OLD.packet_count,
+                    byte_count=byte_count-OLD.byte_count
+                WHERE direction=COALESCE(OLD.direction,'unknown');
+                INSERT INTO traffic_totals(direction,packet_count,byte_count)
+                VALUES(COALESCE(NEW.direction,'unknown'),NEW.packet_count,NEW.byte_count)
+                ON CONFLICT(direction) DO UPDATE SET
+                    packet_count=packet_count+excluded.packet_count,
+                    byte_count=byte_count+excluded.byte_count;
+            END
+        """)
+        connection.execute("""
+            CREATE TRIGGER IF NOT EXISTS tr_network_totals_delete AFTER DELETE ON network_events
+            BEGIN
+                UPDATE traffic_totals SET
+                    packet_count=packet_count-OLD.packet_count,
+                    byte_count=byte_count-OLD.byte_count
+                WHERE direction=COALESCE(OLD.direction,'unknown');
+            END
+        """)
