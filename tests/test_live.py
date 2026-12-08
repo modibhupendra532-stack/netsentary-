@@ -1,5 +1,7 @@
 """Live alerting on recent flows."""
 
+import logging
+
 from netsentry.database import connect, initialize_database
 from netsentry.live import live_pass
 from netsentry.storage import Observation, store_observations
@@ -49,6 +51,33 @@ def test_live_pass_scores_risk_in_the_same_pass(tmp_path):
     with connect(path) as db:
         evidence = json.loads(db.execute("SELECT evidence_json FROM alerts").fetchone()[0])
     assert "components" in evidence[-1]
+
+
+def test_live_pass_escalates_port_scan_explanation_and_logs_once(tmp_path, caplog):
+    import json
+
+    path = tmp_path / "live.db"
+    initialize_database(path)
+    scan(path, NOW, ports=20)
+    assert live_pass(path, 5, NOW - 15_000) == 1
+    with connect(path) as db:
+        old_score = db.execute("SELECT risk_score FROM alerts").fetchone()[0]
+
+    scan(path, NOW + 1_000, ports=1_000)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="netsentry.detect"):
+        assert live_pass(path, 5, NOW + 1_000) == 0
+
+    with connect(path) as db:
+        rows = db.execute("SELECT risk_score,explanation,evidence_json FROM alerts").fetchall()
+    assert len(rows) == 1
+    assert rows[0]["risk_score"] == 95
+    assert "distinct_syn_only_ports=1000" in rows[0]["explanation"]
+    assert "distinct_syn_only_ports=20" not in rows[0]["explanation"]
+    updates = [record.getMessage() for record in caplog.records
+               if record.getMessage().startswith("ALERT UPDATED:")]
+    assert updates == [f"ALERT UPDATED: port_scan {old_score:g} -> 95 (ports 20 -> 1000)"]
+    assert len(json.loads(rows[0]["evidence_json"])) > 1
 
 
 def test_follow_alerts_clears_thread_priority(tmp_path):

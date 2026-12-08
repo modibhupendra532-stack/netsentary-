@@ -178,7 +178,28 @@ def _escalate(first: DetectionAlert, stronger: DetectionAlert) -> DetectionAlert
                 correlated_event_id=first.evidence[0]["correlated_event_id"],
                 window_end_ms=first.evidence[0]["window_end_ms"])
     return DetectionAlert(first.feature_vector_id, first.detector, first.title, stronger.score,
-                          first.explanation, [head, *stronger.evidence[1:]])
+                          stronger.explanation, [head, *stronger.evidence[1:]])
+
+
+def _port_count(evidence: list[dict]) -> int | float | None:
+    """Return a measured distinct-port count, if the detector recorded one."""
+    for measurement in evidence[1:]:
+        if measurement.get("metric") in ("distinct_syn_only_ports", "distinct_udp_ports"):
+            return measurement["value"]
+    return None
+
+
+def _log_alert_updated(detector: str, old_score: float, new_score: float,
+                       old_evidence: list[dict], new_evidence: list[dict]) -> None:
+    """Log an escalation only when its detector score increased."""
+    if new_score <= old_score:
+        return
+    old_ports, new_ports = _port_count(old_evidence), _port_count(new_evidence)
+    if old_ports is not None and new_ports is not None:
+        LOG.info("ALERT UPDATED: %s %g -> %g (ports %g -> %g)",
+                 detector, old_score, new_score, old_ports, new_ports)
+    else:
+        LOG.info("ALERT UPDATED: %s %g -> %g", detector, old_score, new_score)
 
 
 def _scan(e: Event, window: list[Event]) -> Finding | None:
@@ -499,6 +520,19 @@ def run_detection(database_path: Path | str, *, rules: bool = True, anomaly: boo
                 db.execute("BEGIN IMMEDIATE")
                 if db.execute("PRAGMA data_version").fetchone()[0] != revision:
                     raise DetectionError("Telemetry changed during detection. Replay after collection stops.")
+                existing = {}
+                for row in db.execute("""SELECT a.*,
+                        json_extract(a.evidence_json,'$[0].detector') AS detector
+                        FROM alerts a
+                        WHERE json_extract(a.evidence_json,'$[0].source')='netsentry.detect.v1'
+                        AND json_extract(a.evidence_json,'$[0].state')='active'"""):
+                    existing[row["feature_vector_id"], row["detector"]] = row
+                for key, alert in desired.items():
+                    old = existing.get(key)
+                    if old is not None:
+                        evidence, assessment = split_risk_evidence(json.loads(old["evidence_json"]))
+                        old_score = assessment["detector_input"]["score"] if assessment else old["risk_score"]
+                        _log_alert_updated(alert.detector, old_score, alert.score, evidence, alert.evidence)
                 stats.inserted, stats.updated, stats.unchanged, stats.withdrawn = reconcile_detection_alerts(
                     db, desired, enabled)
     except DetectionError as exc:
@@ -531,11 +565,13 @@ def run_live_detection(database_path: Path | str, since_ms: int) -> int:
             if not found:
                 return 0
             inserted = 0
+            escalations = {}
             with write_transaction(db):
                 db.execute("BEGIN IMMEDIATE")
                 for event, alert in found:
                     # One alert per detector and endpoint pair in five minutes.
-                    repeat = db.execute("""SELECT a.id,a.feature_vector_id,a.risk_score,a.evidence_json FROM alerts a
+                    repeat = db.execute("""SELECT a.id,a.feature_vector_id,a.risk_score,a.evidence_json,
+                        f.window_end_ms FROM alerts a
                         JOIN feature_vectors f ON f.id=a.feature_vector_id
                         JOIN correlated_events c ON c.id=f.correlated_event_id
                         JOIN network_events n ON n.id=c.network_event_id
@@ -549,15 +585,24 @@ def run_live_detection(database_path: Path | str, since_ms: int) -> int:
                             db, {(event.fid, alert.detector): alert}, set())[0]
                         continue
                     measurements, assessment = split_risk_evidence(json.loads(repeat["evidence_json"]))
+                    measurements[0] = dict(measurements[0], window_end_ms=repeat["window_end_ms"])
                     stored = assessment["detector_input"]["score"] if assessment else repeat["risk_score"]
                     if _grew(stored, measurements, alert):
                         # The attack is still growing. Raise the score and measurements of the existing alert.
                         stronger = _escalate(DetectionAlert(repeat["feature_vector_id"], alert.detector, alert.title,
                                                             stored, alert.explanation, measurements), alert)
-                        db.execute("UPDATE alerts SET risk_score=?,severity=?,evidence_json=? WHERE id=?",
-                                   (stronger.score, "high" if stronger.score >= 70 else "medium",
+                        first = escalations.get(repeat["id"])
+                        if first is None:
+                            first = (stored, measurements)
+                        else:
+                            first = first[:2]
+                        escalations[repeat["id"]] = (*first, stronger)
+                        db.execute("UPDATE alerts SET risk_score=?,severity=?,explanation=?,evidence_json=? WHERE id=?",
+                                   (stronger.score, "high" if stronger.score >= 70 else "medium", stronger.explanation,
                                     json.dumps(stronger.evidence, allow_nan=False, sort_keys=True,
                                                separators=(",", ":")), repeat["id"]))
+            for old_score, old_evidence, stronger in escalations.values():
+                _log_alert_updated(stronger.detector, old_score, stronger.score, old_evidence, stronger.evidence)
             return inserted
     except (sqlite3.Error, ValueError, ArithmeticError, TypeError, AttributeError) as exc:
         LOG.warning("Live detection pass deferred (%s)", type(exc).__name__)

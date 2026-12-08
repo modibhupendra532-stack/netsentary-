@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 import random
 import socket
@@ -94,6 +95,34 @@ def test_rule_evidence_and_idempotent_storage(path, kind):
     assert ".fixture.test" not in json.dumps(record[3])
     assert run_detection(path,anomaly=False).unchanged == 1
     assert alerts(path) == [record]
+
+
+def test_port_scan_escalation_refreshes_risk_explanation_and_logs(path, caplog):
+    with connect(path) as db:
+        for i in range(20):
+            add(db, 1_000_000 + i * 10, src="10.1.0.2", dst="8.8.8.8", port=1000 + i,
+                direction="inbound", flags=2, size=60, packets=1, owner=None)
+    run_detection(path, anomaly=False)
+    run_risk_scoring(path)
+    with connect(path) as db:
+        old_score = db.execute("SELECT risk_score FROM alerts").fetchone()[0]
+        for i in range(20, 1000):
+            add(db, 1_000_000 + i * 10, src="10.1.0.2", dst="8.8.8.8", port=1000 + i,
+                direction="inbound", flags=2, size=60, packets=1, owner=None)
+
+    with caplog.at_level(logging.INFO, logger="netsentry.detect"):
+        assert run_detection(path, anomaly=False).updated == 1
+    run_risk_scoring(path)
+
+    with connect(path) as db:
+        rows = db.execute("SELECT risk_score,explanation FROM alerts").fetchall()
+    assert len(rows) == 1
+    assert rows[0]["risk_score"] == 95
+    assert "distinct_syn_only_ports=1000" in rows[0]["explanation"]
+    assert "distinct_syn_only_ports=20" not in rows[0]["explanation"]
+    updates = [record.getMessage() for record in caplog.records
+               if record.getMessage().startswith("ALERT UPDATED:")]
+    assert updates == [f"ALERT UPDATED: port_scan {old_score:g} -> 95 (ports 20 -> 1000)"]
 
 
 def test_benign_traffic_and_host_isolation(path):
