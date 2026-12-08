@@ -7,6 +7,7 @@ import sqlite3
 from collections import Counter, deque
 from dataclasses import dataclass
 from ipaddress import ip_address, ip_network
+from itertools import islice
 from pathlib import Path
 from statistics import mean, pstdev
 
@@ -376,7 +377,7 @@ def _lateral(e: Event, outbound: list[Event], window: list[Event]) -> Finding | 
     return None
 
 
-def _rules(e: Event, history: deque[Event]) -> list[Finding]:
+def _rules_reference(e: Event, history: deque[Event]) -> list[Finding]:
     if e.direction not in ("inbound", "outbound"):
         return []
     window = [f for f in history if f.end > e.start and f.iface == e.iface]
@@ -386,6 +387,185 @@ def _rules(e: Event, history: deque[Event]) -> list[Finding]:
     if e.direction == "outbound":
         findings.extend((_beacon(e, history), _dns(e, outbound), _exfil(e, outbound, window)))
     return [finding for finding in findings if finding is not None]
+
+
+class _CandidateCounts:
+    """Track unique probe flows and ports in one active endpoint window."""
+
+    def __init__(self) -> None:
+        self.flows: dict[int, Event] = {}
+        self.flow_counts: Counter[int] = Counter()
+        self.ports: Counter[int] = Counter()
+        self.duplicate_flows = 0
+
+    def add(self, event: Event) -> None:
+        if self.flow_counts[event.flow] == 1:
+            self.duplicate_flows += 1
+        self.flow_counts[event.flow] += 1
+        if self.flow_counts[event.flow] == 1:
+            self.flows[event.flow] = event
+            self.ports[event.port] += 1
+
+    def remove(self, event: Event) -> None:
+        self.flow_counts[event.flow] -= 1
+        if self.flow_counts[event.flow] == 1:
+            self.duplicate_flows -= 1
+        if not self.flow_counts[event.flow]:
+            del self.flow_counts[event.flow]
+            del self.flows[event.flow]
+            self.ports[event.port] -= 1
+            if not self.ports[event.port]:
+                del self.ports[event.port]
+
+    @property
+    def has_duplicates(self) -> bool:
+        return self.duplicate_flows > 0
+
+
+@dataclass
+class _TCPProbeGroup:
+    candidates: _CandidateCounts
+    active: int = 0
+
+
+@dataclass
+class _UDPProbeGroup:
+    candidates: _CandidateCounts
+    active: int = 0
+
+
+class _ProbeWindow:
+    """Incrementally index scan candidates in the anchor's trailing feature window."""
+
+    def __init__(self) -> None:
+        self.active: deque[tuple[Event, bool, bool]] = deque()
+        self.tcp: dict[tuple, _TCPProbeGroup] = {}
+        self.udp: dict[tuple, _UDPProbeGroup] = {}
+        self.tcp_endpoint_active: Counter[tuple] = Counter()
+        self.udp_endpoint_active: Counter[tuple] = Counter()
+        self.last_start: int | None = None
+        self.usable = True
+
+    @staticmethod
+    def _key(event: Event) -> tuple:
+        return event.iface, event.direction, event.src, event.dst
+
+    @staticmethod
+    def _has_reverse(groups: dict, active: Counter, event: Event) -> bool:
+        endpoint = event.iface, event.dst, event.src
+        same_direction = groups.get((event.iface, event.direction, event.dst, event.src))
+        return active[endpoint] > (same_direction.active if same_direction is not None else 0)
+
+    @staticmethod
+    def _tcp_strict(event: Event) -> bool:
+        t = tuning.current["port_scan"]
+        return (event.direction in ("inbound", "outbound") and event.protocol == "TCP"
+                and bool(event.port) and event.flags & 2 and not event.flags & 16
+                and event.packets <= t["max_probe_packets"] and event.size <= t["max_probe_bytes"])
+
+    @staticmethod
+    def _tcp_completed(event: Event) -> bool:
+        t = tuning.current["port_scan"]
+        return (event.direction in ("inbound", "outbound") and event.protocol == "TCP"
+                and bool(event.port) and event.flags & 2 and event.flags & 16
+                and event.packets <= t["max_connect_packets"] and event.size <= t["max_connect_bytes"])
+
+    @staticmethod
+    def _udp_candidate(event: Event) -> bool:
+        t = tuning.current["udp_scan"]
+        return (event.direction in ("inbound", "outbound") and event.protocol == "UDP"
+                and bool(event.port) and event.packets <= t["max_probe_packets"]
+                and event.size <= t["max_probe_bytes"])
+
+    def _change(self, event: Event, candidate: bool, udp_candidate: bool, direction: int) -> None:
+        key = self._key(event)
+        if event.protocol == "TCP":
+            endpoint = event.iface, event.src, event.dst
+            self.tcp_endpoint_active[endpoint] += direction
+            group = self.tcp.setdefault(key, _TCPProbeGroup(_CandidateCounts()))
+            if candidate:
+                (group.candidates.add if direction > 0 else group.candidates.remove)(event)
+            group.active += direction
+            if not group.active:
+                del self.tcp[key]
+            if not self.tcp_endpoint_active[endpoint]:
+                del self.tcp_endpoint_active[endpoint]
+        elif event.protocol == "UDP":
+            endpoint = event.iface, event.src, event.dst
+            self.udp_endpoint_active[endpoint] += direction
+            group = self.udp.setdefault(key, _UDPProbeGroup(_CandidateCounts()))
+            if udp_candidate:
+                (group.candidates.add if direction > 0 else group.candidates.remove)(event)
+            group.active += direction
+            if not group.active:
+                del self.udp[key]
+            if not self.udp_endpoint_active[endpoint]:
+                del self.udp_endpoint_active[endpoint]
+
+    def advance(self, event: Event) -> None:
+        if self.last_start is not None and event.start < self.last_start:
+            self.usable = False
+            return
+        self.last_start = event.start
+        while self.active and self.active[0][0].end <= event.start:
+            old, candidate, udp_candidate = self.active.popleft()
+            self._change(old, candidate, udp_candidate, -1)
+        candidate = self._tcp_strict(event) or self._tcp_completed(event)
+        udp_candidate = self._udp_candidate(event)
+        self._change(event, candidate, udp_candidate, 1)
+        self.active.append((event, candidate, udp_candidate))
+
+
+def _indexed_finding(kind: str, event: Event, scope: tuple, candidates: _CandidateCounts,
+                     minimum: int, metric: str, flow_name: str) -> Finding | None:
+    ports = len(candidates.ports)
+    if not candidates.flows or ports < minimum:
+        return None
+    last_flow = next(reversed(candidates.flows))
+    if candidates.flows[last_flow].fid != event.fid:
+        return None
+    ids = list(islice(reversed(candidates.flows), 16))
+    ids.reverse()
+    title, _, explanation = POLICIES[kind]
+    score = tuning.score_for(kind, ports / minimum)
+    evidence = [{
+        "source": "netsentry.detect.v1", "detector": kind, "state": "active",
+        "feature_vector_id": event.fid, "correlated_event_id": event.cid,
+        "window_end_ms": event.end, "supporting_flow_count": len(candidates.flows),
+        "supporting_flow_ids": ids,
+    }, {"metric": metric, "value": ports}, {"metric": "minimum_ports", "value": minimum},
+        {"metric": flow_name, "value": len(candidates.flows)}]
+    return Finding((kind, *scope), DetectionAlert(event.fid, kind, title, score, explanation, evidence))
+
+
+def _rules(e: Event, history: deque[Event], probes: _ProbeWindow | None = None) -> list[Finding]:
+    """Use incrementally maintained scan counts where other rules cannot match."""
+    if probes is not None and probes.usable and e.direction == "inbound":
+        if (e.protocol == "TCP" and e.sport not in ADMIN_PORTS
+                and e.port not in tuning.current["brute_force"]["service_ports"]):
+            candidate = _ProbeWindow._tcp_strict(e) or _ProbeWindow._tcp_completed(e)
+            if not candidate:
+                return []
+            group = probes.tcp.get(probes._key(e))
+            if (group is not None and not probes._has_reverse(probes.tcp, probes.tcp_endpoint_active, e)
+                    and not group.candidates.has_duplicates):
+                finding = _indexed_finding(
+                    "port_scan", e, (e.iface, e.src, e.dst), group.candidates,
+                    tuning.current["port_scan"]["min_ports"], "distinct_syn_only_ports",
+                    "short_probe_flows")
+                return [finding] if finding is not None else []
+        elif e.protocol == "UDP":
+            if not _ProbeWindow._udp_candidate(e):
+                return []
+            group = probes.udp.get(probes._key(e))
+            if (group is not None and not probes._has_reverse(probes.udp, probes.udp_endpoint_active, e)
+                    and not group.candidates.has_duplicates):
+                finding = _indexed_finding(
+                    "udp_scan", e, (e.iface, e.src, e.dst), group.candidates,
+                    tuning.current["udp_scan"]["min_ports"], "distinct_udp_ports",
+                    "probe_flows")
+                return [finding] if finding is not None else []
+    return _rules_reference(e, history)
 
 
 # Minimum increases guard against treating small differences in quiet traffic as significant.
@@ -490,16 +670,20 @@ def run_detection(database_path: Path | str, *, rules: bool = True, anomaly: boo
             history: deque[Event] = deque()
             last_alert = {}
             forest = None
+            probes = None
             for event in events:
                 if event.host != host:
                     host = event.host
                     history.clear()
                     last_alert.clear()
                     forest = _Forest() if anomaly else None
+                    probes = _ProbeWindow()
                 while history and history[0].end < min(event.start, event.end - _history_ms()):
                     history.popleft()
                 history.append(event)
-                hits = _rules(event, history) if rules else []
+                if probes is not None:
+                    probes.advance(event)
+                hits = _rules(event, history, probes) if rules else []
                 if forest is not None:
                     extra = forest.assess(event, bool(hits), stats)
                     if extra is not None:
@@ -554,14 +738,17 @@ def run_live_detection(database_path: Path | str, since_ms: int) -> int:
         with connect(database_path) as db:
             events = _events(db, since_ms - _history_ms())
             history: dict[str, deque[Event]] = {}
+            probes: dict[str, _ProbeWindow] = {}
             found: list[tuple[Event, DetectionAlert]] = []
             for event in events:
                 recent = history.setdefault(event.host, deque())
+                probe_window = probes.setdefault(event.host, _ProbeWindow())
                 while recent and recent[0].end < min(event.start, event.end - _history_ms()):
                     recent.popleft()
                 recent.append(event)
+                probe_window.advance(event)
                 if event.end >= since_ms:
-                    found.extend((event, hit.alert) for hit in _rules(event, recent))
+                    found.extend((event, hit.alert) for hit in _rules(event, recent, probe_window))
             if not found:
                 return 0
             inserted = 0

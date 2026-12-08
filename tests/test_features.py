@@ -90,6 +90,47 @@ def test_repeated_syn_and_window_boundaries(path):
     assert last["network"]["interval_ms"]=={"count":1,"min":1,"max":1,"mean":1,"std":0}
 
 
+def test_incremental_window_matches_reference_for_random_sliding_flows():
+    import random
+    from collections import deque
+
+    from netsentry import features
+
+    rng = random.Random(1907)
+    window = features._FeatureWindow()
+    reference = deque()
+    history = features._BaselineWindow(20)
+    baseline_reference = deque(maxlen=20)
+    stamp = 1_000_000
+    for index in range(3_000):
+        stamp += rng.randint(0, 100)
+        flow = features._Flow(
+            cid=index, ts=stamp, dst=rng.choice(("10.0.0.1", "10.0.0.2", "8.8.8.8")),
+            port=rng.choice((None, 53, 80, 443, 8080)), direction=rng.choice((None, "outbound", "inbound")),
+            packets=rng.randint(1, 4), size=rng.randint(40, 1_500),
+            syn=rng.choice((None, 0, 1, 2)), queries=rng.choice((None, 0, 1, 2)),
+            replies=rng.choice((None, 0, 1)), reply_bytes=rng.choice((None, 0, 60, 120)),
+            names=rng.choice((None, {}, {"a.test": 1}, {"long.example.test": 2})), kind="tcp_inbound",
+        )
+        start = stamp - 10_000
+        while reference and reference[0].ts <= start:
+            reference.popleft()
+        window.expire(start)
+        reference.append(flow)
+        window.append(flow)
+        assert features._network_dns(window, 10) == features._network_dns_reference(tuple(reference), 10)
+
+        current = {
+            "integer": rng.randint(0, 10_000),
+            "floating": rng.choice((None, rng.random() * 1_000, rng.randint(0, 1_000))),
+            "missing": rng.choice((None, None, rng.randint(0, 50))),
+        }
+        history.append(current)
+        baseline_reference.append(current)
+        assert features._baselines(current, history) == features._baselines_reference(
+            current, baseline_reference)
+
+
 def test_baseline_sequence_late_inputs_and_host_isolation(path):
     with connect(path) as db:
         store_observations(db,"a","if0",[packet(100_000+n*1000,100+n,size=n+1) for n in reversed(range(12))])

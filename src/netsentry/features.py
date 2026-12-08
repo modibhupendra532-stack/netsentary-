@@ -93,7 +93,7 @@ def _total(values: Iterable[int | None]) -> int | None:
     return result
 
 
-def _network_dns(window: Sequence[_Flow], seconds: int) -> tuple[dict, dict]:
+def _network_dns_reference(window: Sequence[_Flow], seconds: int) -> tuple[dict, dict]:
     """Aggregate completed flow buckets in the trailing time window."""
     outgoing = sum(f.packets for f in window if f.direction == "outbound")
     incoming = sum(f.packets for f in window if f.direction == "inbound")
@@ -129,6 +129,134 @@ def _network_dns(window: Sequence[_Flow], seconds: int) -> tuple[dict, dict]:
         "mean_response_bytes": reply_bytes / replies if replies and reply_bytes is not None else None,
     }
     return network, dns
+
+
+class _FeatureWindow:
+    """Maintain flow-window metrics as events enter and leave the trailing window."""
+
+    def __init__(self) -> None:
+        self.flows: deque[_Flow] = deque()
+        self.totals: Counter[str] = Counter()
+        self.missing: Counter[str] = Counter()
+        self.destinations: Counter[str] = Counter()
+        self.ports: Counter[int] = Counter()
+        self.domains: Counter[str] = Counter()
+        self.domain_questions = 0
+        self.domain_characters = 0
+        self.unknown_names = 0
+        self.gaps: deque[tuple[int, int]] = deque()
+        self.gap_min: deque[tuple[int, int]] = deque()
+        self.gap_max: deque[tuple[int, int]] = deque()
+        self.next_gap_id = 0
+
+    def clear(self) -> None:
+        self.__init__()
+
+    def _change_flow(self, flow: _Flow, direction: int) -> None:
+        self.totals["packets"] += direction * flow.packets
+        self.totals["bytes"] += direction * flow.size
+        if flow.direction == "outbound":
+            self.totals["outbound"] += direction * flow.packets
+        elif flow.direction == "inbound":
+            self.totals["inbound"] += direction * flow.packets
+        for key, value in (("syn", flow.syn), ("queries", flow.queries),
+                           ("replies", flow.replies), ("reply_bytes", flow.reply_bytes)):
+            if value is None:
+                self.missing[key] += direction
+            else:
+                self.totals[key] += direction * value
+        self.destinations[flow.dst] += direction
+        if not self.destinations[flow.dst]:
+            del self.destinations[flow.dst]
+        if flow.port is not None:
+            self.ports[flow.port] += direction
+            if not self.ports[flow.port]:
+                del self.ports[flow.port]
+        if flow.names is None:
+            self.unknown_names += direction
+        else:
+            for name, count in flow.names.items():
+                self.domains[name] += direction * count
+                if not self.domains[name]:
+                    del self.domains[name]
+                self.domain_questions += direction * count
+                self.domain_characters += direction * len(name) * count
+
+    def _add_gap(self, left: _Flow, right: _Flow) -> None:
+        gap = right.ts - left.ts
+        gap_id = self.next_gap_id
+        self.next_gap_id += 1
+        self.gaps.append((gap_id, gap))
+        while self.gap_min and self.gap_min[-1][1] > gap:
+            self.gap_min.pop()
+        self.gap_min.append((gap_id, gap))
+        while self.gap_max and self.gap_max[-1][1] < gap:
+            self.gap_max.pop()
+        self.gap_max.append((gap_id, gap))
+
+    def append(self, flow: _Flow) -> None:
+        if self.flows:
+            self._add_gap(self.flows[-1], flow)
+        self.flows.append(flow)
+        self._change_flow(flow, 1)
+
+    def _remove_oldest(self) -> None:
+        if len(self.flows) > 1:
+            gap_id, _ = self.gaps.popleft()
+            if self.gap_min and self.gap_min[0][0] == gap_id:
+                self.gap_min.popleft()
+            if self.gap_max and self.gap_max[0][0] == gap_id:
+                self.gap_max.popleft()
+        flow = self.flows.popleft()
+        self._change_flow(flow, -1)
+
+    def expire(self, start: int) -> None:
+        while self.flows and self.flows[0].ts <= start:
+            self._remove_oldest()
+
+    def network_dns(self, seconds: int) -> tuple[dict, dict]:
+        """Return incrementally maintained aggregates, computing ordered gap statistics once."""
+        gaps = len(self.gaps)
+        if gaps:
+            gap_values = [gap for _, gap in self.gaps]
+            interval_mean = mean(gap_values)
+            interval_std = pstdev(gap_values)
+            interval_min, interval_max = self.gap_min[0][1], self.gap_max[0][1]
+        else:
+            interval_mean = interval_std = interval_min = interval_max = None
+
+        def total(key: str) -> int | None:
+            return None if self.missing[key] else self.totals[key]
+
+        queries, replies, reply_bytes = total("queries"), total("replies"), total("reply_bytes")
+        network = {
+            "packet_count": self.totals["packets"], "byte_count": self.totals["bytes"],
+            "unique_destination_count": len(self.destinations), "unique_port_count": len(self.ports),
+            "syn_count": total("syn"), "dns_query_count": queries,
+            "outbound_packets": self.totals["outbound"], "inbound_packets": self.totals["inbound"],
+            "outbound_inbound_ratio": (self.totals["outbound"] / self.totals["inbound"]
+                                       if self.totals["inbound"] else None),
+            "interval_ms": {"count": gaps, "min": interval_min, "max": interval_max,
+                            "mean": interval_mean, "std": interval_std},
+        }
+        complete = self.unknown_names == 0
+        dns = {
+            "query_count": queries, "queries_per_second": queries / seconds if queries is not None else None,
+            "unique_domain_count": len(self.domains) if complete else None,
+            "mean_query_length_chars": (
+                self.domain_characters / self.domain_questions
+                if complete and self.domain_questions else None
+            ),
+            "response_count": replies, "response_bytes": reply_bytes,
+            "mean_response_bytes": (
+                reply_bytes / replies if replies and reply_bytes is not None else None
+            ),
+        }
+        return network, dns
+
+
+def _network_dns(window: _FeatureWindow, seconds: int) -> tuple[dict, dict]:
+    return window.network_dns(seconds)
 
 
 def _process(db: sqlite3.Connection, row: sqlite3.Row, tolerance_ms: int) -> dict:
@@ -180,7 +308,7 @@ def _sequence(events: Sequence[_Flow]) -> dict:
     }
 
 
-def _baselines(current: dict, history: deque[dict]) -> dict:
+def _baselines_reference(current: dict, history: deque[dict]) -> dict:
     """Compare each metric to prior host windows, excluding the anchor and missing samples."""
     result = {}
     for key, value in current.items():
@@ -190,6 +318,29 @@ def _baselines(current: dict, history: deque[dict]) -> dict:
         result[key] = {"samples": len(past), "mean": center, "std": pstdev(past) if past else None,
                        "deviation": delta if delta is not None and math.isfinite(delta) else None}
     return result
+
+
+class _BaselineWindow:
+    """Keep only the configured bounded history needed for exact baseline statistics."""
+
+    def __init__(self, maximum: int) -> None:
+        self.maximum = maximum
+        self.records: deque[dict] = deque()
+
+    def clear(self) -> None:
+        self.records.clear()
+
+    def append(self, record: dict) -> None:
+        if len(self.records) == self.maximum:
+            self.records.popleft()
+        self.records.append(record)
+
+    def baseline(self, current: dict) -> dict:
+        return _baselines_reference(current, self.records)
+
+
+def _baselines(current: dict, history: _BaselineWindow) -> dict:
+    return history.baseline(current)
 
 
 def _baseline_metrics(vector: dict) -> dict:
@@ -244,9 +395,9 @@ def build_feature_vectors(database_path: Path | str, *, window_seconds: int = 60
     first = 0 if since_ms is None else since_ms - window_seconds * 1000
     pending: list[tuple[int, int, int, dict]] = []
     stats = FeatureStats()
-    window: deque[_Flow] = deque()
+    window = _FeatureWindow()
     recent: deque[_Flow] = deque(maxlen=10)
-    history: deque[dict] = deque(maxlen=baseline_windows)
+    history = _BaselineWindow(baseline_windows)
     host = None
     try:
         with connect(database_path) as db:
@@ -287,11 +438,10 @@ def build_feature_vectors(database_path: Path | str, *, window_seconds: int = 60
                     raise FeatureError("Flow timestamps changed. Reconcile before rebuilding features.")
                 event = _flow(db, row)
                 start = event.ts - window_seconds * 1000
-                while window and window[0].ts <= start:
-                    window.popleft()
+                window.expire(start)
                 window.append(event)
                 recent.append(event)
-                network, dns = _network_dns(tuple(window), window_seconds)
+                network, dns = _network_dns(window, window_seconds)
                 process = _process(db, row, correlation_seconds * 1000)
                 metrics = {k: v for k, v in network.items() if k != "interval_ms"}
                 metrics.update(queries_per_second=dns["queries_per_second"],

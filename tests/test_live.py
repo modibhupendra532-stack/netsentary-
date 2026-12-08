@@ -80,6 +80,97 @@ def test_live_pass_escalates_port_scan_explanation_and_logs_once(tmp_path, caplo
     assert len(json.loads(rows[0]["evidence_json"])) > 1
 
 
+def test_reference_and_incremental_live_outputs_are_byte_identical(tmp_path, monkeypatch):
+    from collections import deque
+
+    from netsentry import detect, features
+    from netsentry.correlate import correlate_events
+    from netsentry.risk import run_risk_scoring
+
+    def build(path):
+        initialize_database(path)
+        items = [
+            Observation(NOW + index * 65, "10.0.0.9", 40_000, "10.0.0.5",
+                        10_000 + index, "TCP", 60, "inbound", 2)
+            for index in range(1_000)
+        ]
+        items.extend(
+            Observation(NOW + index * 400, f"10.0.1.{index % 20 + 1}", 45_000 + index,
+                        "10.0.0.5", 443 + index % 4, "TCP", 300 + index % 1_000,
+                        "inbound" if index % 2 else "outbound", 16)
+            for index in range(100)
+        )
+        items.extend(
+            Observation(NOW + index * 100, source, 43_000, "10.0.0.5", 20_000 + index,
+                        "UDP", 80, "inbound")
+            for source in ("10.0.0.7", "10.0.0.8")
+            for index in range(20)
+        )
+        items.extend(
+            Observation(NOW + 3_000 + index * 100, "10.0.0.5", 20_000 + index,
+                        "10.0.0.8", 43_000, "UDP", 80, "outbound")
+            for index in range(20)
+        )
+        with connect(path) as db:
+            store_observations(db, "bench-host", "eth0", items)
+
+    class ReferenceFeatureWindow:
+        def __init__(self):
+            self.flows = deque()
+
+        def clear(self):
+            self.flows.clear()
+
+        def expire(self, start):
+            while self.flows and self.flows[0].ts <= start:
+                self.flows.popleft()
+
+        def append(self, flow):
+            self.flows.append(flow)
+
+        def network_dns(self, seconds):
+            return features._network_dns_reference(tuple(self.flows), seconds)
+
+    class ReferenceBaselineWindow:
+        def __init__(self, maximum):
+            self.records = deque(maxlen=maximum)
+
+        def clear(self):
+            self.records.clear()
+
+        def append(self, record):
+            self.records.append(record)
+
+        def baseline(self, current):
+            return features._baselines_reference(current, self.records)
+
+    def outputs(path):
+        correlate_events(path, 5, since_ms=NOW - 15_000)
+        features.build_feature_vectors(path, correlation_seconds=5, since_ms=NOW - 15_000)
+        detect.run_live_detection(path, NOW - 15_000)
+        run_risk_scoring(path)
+        with connect(path) as db:
+            vectors = [row[0] for row in db.execute(
+                "SELECT features_json FROM feature_vectors ORDER BY id")]
+            alerts = [tuple(row) for row in db.execute(
+                "SELECT risk_score,evidence_json,explanation FROM alerts ORDER BY id")]
+        return vectors, alerts
+
+    reference_path = tmp_path / "reference.db"
+    optimized_path = tmp_path / "optimized.db"
+    build(reference_path)
+    build(optimized_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(features, "_FeatureWindow", ReferenceFeatureWindow)
+        patch.setattr(features, "_BaselineWindow", ReferenceBaselineWindow)
+        patch.setattr(detect, "_rules", lambda event, history, probes=None:
+                      detect._rules_reference(event, history))
+        reference = outputs(reference_path)
+    optimized = outputs(optimized_path)
+
+    assert optimized == reference
+
+
 def test_follow_alerts_clears_thread_priority(tmp_path):
     from threading import Event
 
