@@ -52,6 +52,34 @@ Set `host_collection.enabled` to true to enable polling on startup. The default 
 
 Each poll records process identity, executable path, account, RSS and CPU usage when available. CPU percentage uses two samples of the same PID and start time, so a new process initially has NULL CPU. Observations of Internet sockets include protocol, state and available endpoints. Restricted fields and unknown socket owners remain NULL. Host-wide network counters record cumulative bytes and packets sent and received. The collector reads only the listed metadata. Its queue holds up to 5,000 events and counts observations dropped on overflow.
 
+## Split live collection and analysis
+
+For large scans, run collection and analysis in separate processes so analysis does not compete with packet parsing and host sampling for the same Python GIL. Open three terminals in the project directory and use the same configuration/database path in each:
+
+**Terminal 1 — capture and host telemetry**
+
+```powershell
+python run_netsentry.py --collect --interface "Ethernet"
+```
+
+`--collect` requires `--interface` and runs only capture and host telemetry. Ctrl+C drains both collector queues.
+
+**Terminal 2 — live analysis**
+
+```powershell
+python run_netsentry.py --analyze
+```
+
+This runs correlation, feature generation, detection and risk scoring. Add `--forecast` to run live forecasting as well. The analyzer initializes the database and schema if needed, and can be stopped or restarted independently; it resumes using the same recent-overlap starting rule as `--live`.
+
+**Terminal 3 — dashboard**
+
+```powershell
+python -m streamlit run src\netsentry\dashboard.py --server.address 127.0.0.1
+```
+
+Use the existing `--live` option instead when you want the compatible single-process behavior (capture, host telemetry and analysis together), such as for simpler deployments or tests. The split modes cannot be combined with `--live`; `--analyze` also cannot start capture or host sampling.
+
 ## Flow and process correlation
 
 Run `python run_netsentry.py --correlate` to reconcile stored observations. To see matches during collection, add `--correlate` to the collector command, for example `python run_netsentry.py --capture --host --interface "Wi-Fi" --correlate`. Live correlation refreshes recent flow buckets. After Ctrl+C, a full pass includes late historical observations. Replaying preserves each flow's correlation ID and can revise its process link when new evidence arrives.

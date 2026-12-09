@@ -3,6 +3,7 @@
 import argparse
 import json
 import logging
+import os
 import time
 import signal
 import sqlite3
@@ -165,13 +166,15 @@ def _prevention(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
-def main() -> int:
-    """Initialize the schema and run the collectors selected by CLI or configuration."""
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI options and reject combinations that cross process responsibilities."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="Path to a NetSentry YAML configuration")
     parser.add_argument("--capture", action="store_true", help="Start live network capture")
     parser.add_argument("--interface", help="Capture on this Scapy adapter (implies --capture)")
     parser.add_argument("--live", action="store_true", help="Raise rule alerts while capture runs (implies --capture)")
+    parser.add_argument("--collect", action="store_true", help="Run network capture and host telemetry only")
+    parser.add_argument("--analyze", action="store_true", help="Run live correlation, features, detection and risk only")
     parser.add_argument("--host", action="store_true", help="Start live process, socket and network I/O polling")
     parser.add_argument("--correlate", action="store_true", help="Match saved flows and build event sequences")
     parser.add_argument("--features", action="store_true", help="Reconcile and build SQLite feature vectors")
@@ -181,12 +184,99 @@ def main() -> int:
     parser.add_argument("--risk", action="store_true", help="Score existing detection and forecast outputs")
     parser.add_argument("--prevention", choices=("decide", "watch", "audit", "approve", "deny", "execute", "rollback"))
     parser.add_argument("--request-id", type=int, help="Root prevention request ID from the audit trail")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.collect and args.analyze:
+        parser.error("--collect and --analyze cannot be used together")
+    if args.collect and args.interface is None:
+        parser.error("--collect requires --interface")
+    if args.analyze and (args.interface is not None or args.capture or args.host):
+        parser.error("--analyze cannot be combined with --interface, --capture or --host")
+    if (args.collect or args.analyze) and args.live:
+        parser.error("--live cannot be combined with --collect or --analyze")
+    if args.collect and (args.correlate or args.features or args.detect or args.forecast
+                         or args.forecast_labels is not None or args.risk or args.prevention):
+        parser.error("--collect runs collectors only; remove analysis and prevention options")
+    if args.analyze and (args.correlate or args.features or args.detect or args.risk or args.prevention):
+        parser.error("--analyze runs its live analysis loops; remove batch and prevention options")
     needs_id = args.prevention in ("audit", "approve", "deny", "execute", "rollback")
     if needs_id != (args.request_id is not None) or (args.request_id is not None and args.request_id <= 0):
         parser.error("Supply a positive --request-id only for audit, approve, deny, execute or rollback")
+    return args
+
+
+def _run_collect(settings: Settings, interface: str) -> int:
+    """Run the capture and host writers without analysis workers."""
+    path = settings.database.path
+    config = replace(settings.capture, interface=interface)
+    sys.setswitchinterval(0.0005)
+    stop = Event()
+    previous_term = signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    previous_int = signal.signal(signal.SIGINT, lambda *_: stop.set())
+    try:
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="netsentry") as pool:
+            host = pool.submit(_host, settings.host_collection, path, stop)
+            host.add_done_callback(lambda _: stop.set())
+            try:
+                _capture(config, path, stop)
+            finally:
+                stop.set()
+                host.result()
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
+    return 0
+
+
+def _run_analyze(settings: Settings, *, forecast: bool, labels: Path | None) -> int:
+    """Run analysis workers and restart either loop if an unexpected failure escapes."""
+    path, interval = settings.database.path, settings.correlation.window_seconds
+    stop = Event()
+    previous_term = signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    previous_int = signal.signal(signal.SIGINT, lambda *_: stop.set())
+    workers = {}
+    try:
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="netsentry-analysis") as pool:
+            workers["alerts"] = pool.submit(follow_alerts, path, interval, stop)
+            if forecast:
+                workers["forecasts"] = pool.submit(
+                    follow_forecasts, path, settings.forecasting, labels, stop)
+            while not stop.wait(0.25):
+                for name, worker in tuple(workers.items()):
+                    if worker.done():
+                        try:
+                            worker.result()
+                        except Exception:
+                            logging.exception("Live %s loop stopped unexpectedly; restarting", name)
+                        if not stop.is_set():
+                            if name == "alerts":
+                                workers[name] = pool.submit(follow_alerts, path, interval, stop)
+                            else:
+                                workers[name] = pool.submit(
+                                    follow_forecasts, path, settings.forecasting, labels, stop)
+    except KeyboardInterrupt:
+        stop.set()
+    finally:
+        stop.set()
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
+    return 0
+
+
+def main() -> int:
+    """Initialize the schema and run the collectors selected by CLI or configuration."""
+    args = _parse_args()
     try:
         settings = load_settings(args.config)
+        mode = ("collect" if args.collect else "analyze" if args.analyze else "live" if args.live
+                else "capture" if (args.capture or args.host or args.interface is not None
+                                   or settings.capture.enabled or settings.host_collection.enabled)
+                else "batch")
+        logging.basicConfig(level=settings.logging.level, format="%(asctime)s %(levelname)s %(message)s",
+                            datefmt="%H:%M:%S")
+        logging.info("Starting mode=%s pid=%d", mode, os.getpid())
         tuning.configure(settings.detection.thresholds)
         initialize_database(settings.database.path)
         removed = purge_expired(settings.database.path)
@@ -197,6 +287,11 @@ def main() -> int:
     print(f"SQLite schema initialized: {settings.database.path}")
     if any(removed.values()):
         print(f"90-day retention removed records: {removed}")
+    if args.collect:
+        return _run_collect(settings, args.interface)
+    if args.analyze:
+        return _run_analyze(settings, forecast=args.forecast or args.forecast_labels is not None,
+                            labels=args.forecast_labels)
     capture_enabled = settings.capture.enabled or args.capture or args.live or args.interface is not None
     host_enabled = settings.host_collection.enabled or args.host
     collecting = capture_enabled or host_enabled
@@ -215,7 +310,6 @@ def main() -> int:
 
     config = settings.capture if args.interface is None else replace(settings.capture, interface=args.interface)
     path = settings.database.path
-    logging.basicConfig(level=settings.logging.level, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
     # Capture, host polling and the live pass share one interpreter. The default 5 ms hand-over made each
     # database row wait for the busy threads, so inserts that take microseconds took milliseconds.
     sys.setswitchinterval(0.0005)

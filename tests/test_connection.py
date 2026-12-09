@@ -123,6 +123,44 @@ def test_host_events_are_stored_in_multi_row_statements(tmp_path):
     assert tuple(counters) == (7, sum(range(7)))
 
 
+def test_host_writer_retries_a_transient_cross_process_database_lock(tmp_path, monkeypatch, caplog):
+    import logging
+    import sqlite3
+    from queue import Queue
+    from threading import Event
+
+    from netsentry import host
+    from netsentry.storage import NetworkCounters
+
+    path = tmp_path / "host-retry.db"
+    initialize_database(path)
+    events = Queue()
+    events.put(NetworkCounters(1000, 1, 2, 3, 4))
+    stats = host.HostStats()
+    finished, failed, stop = Event(), Event(), Event()
+    finished.set()
+    original_store = host.store_host_events
+    calls = 0
+
+    def store_with_one_busy_failure(db, host_id, batch):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return original_store(db, host_id, batch)
+
+    monkeypatch.setattr(host, "store_host_events", store_with_one_busy_failure)
+    monkeypatch.setattr(host.time, "sleep", lambda _seconds: None)
+    with caplog.at_level(logging.WARNING, logger="netsentry.host"):
+        host._write(events, path, "host", stats, finished, failed, stop)
+
+    assert calls == 2
+    assert not failed.is_set()
+    assert "Retrying host telemetry batch" in caplog.text
+    with connect(path) as db:
+        assert db.execute("SELECT COUNT(*) FROM host_network_counters").fetchone()[0] == 1
+
+
 def test_multi_row_flow_upsert_matches_one_row_at_a_time(tmp_path):
     import random
 

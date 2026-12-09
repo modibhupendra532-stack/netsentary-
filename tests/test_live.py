@@ -10,6 +10,36 @@ from netsentry.storage import Observation, store_observations
 NOW = 1_790_000_000_000
 
 
+def _process_collector(path, start_ms, finished, errors):
+    """Write a small SYN scan from a separate OS process."""
+    try:
+        import time
+
+        from netsentry.database import connect
+        from netsentry.storage import Observation, store_observations
+
+        items = [Observation(start_ms + index * 10, "10.0.0.9", 40000, "10.0.0.5",
+                             2000 + index, "TCP", 60, "inbound", 2)
+                 for index in range(24)]
+        with connect(path) as db:
+            for offset in range(0, len(items), 3):
+                store_observations(db, "host", "eth0", items[offset:offset + 3])
+                time.sleep(0.25)
+        finished.set()
+    except BaseException as exc:
+        errors.put(f"collector: {type(exc).__name__}: {exc}")
+
+
+def _process_analyzer(path, stop, errors):
+    """Run the actual alert loop in a separate OS process."""
+    try:
+        from netsentry.live import follow_alerts
+
+        follow_alerts(path, 5, stop)
+    except BaseException as exc:
+        errors.put(f"analyzer: {type(exc).__name__}: {exc}")
+
+
 def scan(path, start, ports=20, source="10.0.0.9"):
     items = [Observation(start + i, source, 40000, "10.0.0.5", 1000 + i, "TCP", 60, "inbound", 2)
              for i in range(ports)]
@@ -270,6 +300,60 @@ def test_live_repeat_cache_matches_legacy_and_queries_once_per_scope(tmp_path, m
     assert len(cached_rows) == 3
     assert cached_queries < legacy_queries // 4
     assert cached_queries <= 2 * len(cached_rows)
+
+
+def test_collector_and_analyzer_processes_share_database_without_lock_failure(tmp_path):
+    import multiprocessing
+    import time
+    from queue import Empty
+
+    path = tmp_path / "process-live.db"
+    initialize_database(path)
+    context = multiprocessing.get_context("spawn")
+    stop = context.Event()
+    collector_finished = context.Event()
+    errors = context.Queue()
+    start_ms = time.time_ns() // 1_000_000
+    analyzer = context.Process(target=_process_analyzer, args=(path, stop, errors))
+    collector = context.Process(
+        target=_process_collector, args=(path, start_ms, collector_finished, errors))
+    analyzer.start()
+    collector.start()
+    found = False
+    deadline = time.monotonic() + 45
+    try:
+        while time.monotonic() < deadline:
+            if not analyzer.is_alive():
+                break
+            with connect(path) as db:
+                found = db.execute("""SELECT 1 FROM alerts
+                    WHERE json_extract(evidence_json,'$[0].detector')='port_scan' LIMIT 1""").fetchone() is not None
+            if found:
+                break
+            time.sleep(0.1)
+    finally:
+        collector.join(15)
+        stop.set()
+        analyzer.join(15)
+        if collector.is_alive():
+            collector.terminate()
+            collector.join()
+        if analyzer.is_alive():
+            analyzer.terminate()
+            analyzer.join()
+
+    failures = []
+    while True:
+        try:
+            failures.append(errors.get_nowait())
+        except Empty:
+            break
+    assert collector_finished.is_set()
+    assert collector.exitcode == 0
+    assert analyzer.exitcode == 0
+    assert found
+    assert not any("locked" in message.lower() for message in failures)
+    assert failures == []
 
 
 def test_follow_alerts_clears_thread_priority(tmp_path):

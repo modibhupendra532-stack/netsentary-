@@ -1,6 +1,7 @@
 """Poll local process, Internet socket and network counter metadata with psutil."""
 
 import logging
+import sqlite3
 import socket
 import time
 from dataclasses import dataclass
@@ -197,7 +198,15 @@ def _write(events: Queue[HostEvent], path: Path, host: str, stats: HostStats,
                     except Empty:
                         break
                 if batch:
-                    store_host_events(db, host, batch)
+                    for attempt in range(60):
+                        try:
+                            store_host_events(db, host, batch)
+                            break
+                        except sqlite3.OperationalError as exc:
+                            if "locked" not in str(exc).lower() or attempt == 59:
+                                raise
+                            LOG.warning("SQLite busy. Retrying host telemetry batch")
+                            time.sleep(1)
                     time.sleep(0.002)  # Let a waiting writer take the lock before the next batch.
                     for event in batch:
                         if isinstance(event, NetworkCounters):
