@@ -171,6 +171,107 @@ def test_reference_and_incremental_live_outputs_are_byte_identical(tmp_path, mon
     assert optimized == reference
 
 
+def test_live_repeat_cache_matches_legacy_and_queries_once_per_scope(tmp_path, monkeypatch, caplog):
+    import json
+
+    from netsentry import detect
+
+    def build(path):
+        initialize_database(path)
+        with connect(path) as db:
+            for source, start, count in (
+                ("10.0.0.9", NOW, 30),
+                ("10.0.0.8", NOW + 120_000, 18),
+                ("10.0.0.9", NOW + 600_000, 18),
+            ):
+                for index in range(count):
+                    stamp = start + index
+                    flow_id = db.execute("""INSERT INTO network_events
+                        (host_id,interface,first_seen_ms,last_seen_ms,src_ip,dst_ip,src_port,dst_port,
+                         protocol,packet_count,byte_count,direction,tcp_flags)
+                        VALUES ('host','eth0',?,?,?,?,?,?, 'TCP',1,60,'inbound',2)""",
+                        (stamp, stamp, source, "10.0.0.5", 40000, 1000 + index)).lastrowid
+                    cid = db.execute("""INSERT INTO correlated_events(network_event_id,observed_at_ms)
+                        VALUES (?,?)""", (flow_id, stamp)).lastrowid
+                    vector = {"network": {"packet_count": 1, "byte_count": 60,
+                                          "unique_destination_count": 1, "unique_port_count": count,
+                                          "outbound_packets": 0, "inbound_packets": 1},
+                              "dns": {}, "process": {}, "baseline": {}}
+                    db.execute("""INSERT INTO feature_vectors
+                        (correlated_event_id,window_start_ms,window_end_ms,schema_version,features_json)
+                        VALUES (?,?,?,1,?)""", (cid, stamp - 60_000, stamp, json.dumps(vector)))
+
+                    # Victim replies arrive after the probe; they must not be mistaken for scan probes.
+                    reply_stamp = stamp + 1
+                    reply_id = db.execute("""INSERT INTO network_events
+                        (host_id,interface,first_seen_ms,last_seen_ms,src_ip,dst_ip,src_port,dst_port,
+                         protocol,packet_count,byte_count,direction,tcp_flags)
+                        VALUES ('host','eth0',?,?,?,?,?,?, 'TCP',1,60,'outbound',18)""",
+                        (reply_stamp, reply_stamp, "10.0.0.5", source, 1000 + index, 40000)).lastrowid
+                    reply_cid = db.execute("""INSERT INTO correlated_events(network_event_id,observed_at_ms)
+                        VALUES (?,?)""", (reply_id, reply_stamp)).lastrowid
+                    reply_vector = {"network": {"packet_count": 1, "byte_count": 60,
+                                                "unique_destination_count": 1, "unique_port_count": 1,
+                                                "outbound_packets": 1, "inbound_packets": 0},
+                                    "dns": {}, "process": {}, "baseline": {}}
+                    db.execute("""INSERT INTO feature_vectors
+                        (correlated_event_id,window_start_ms,window_end_ms,schema_version,features_json)
+                        VALUES (?,?,?,1,?)""", (reply_cid, reply_stamp - 60_000, reply_stamp,
+                                                  json.dumps(reply_vector)))
+
+    lookup_marker = "json_extract(a.evidence_json,'$[0].detector')"
+
+    def run(path, legacy):
+        count = [0]
+        original_connect = connect
+
+        def traced_connect(database_path, **kwargs):
+            from contextlib import contextmanager
+
+            @contextmanager
+            def open_connection():
+                with original_connect(database_path, **kwargs) as db:
+                    def trace(sql):
+                        if lookup_marker in sql:
+                            count[0] += 1
+                    db.set_trace_callback(trace)
+                    yield db
+            return open_connection()
+
+        monkeypatch.setattr(detect, "connect", traced_connect)
+        if legacy:
+            def uncached(db, cache, key, event, alert):
+                return db.execute(detect._REPEAT_ALERT_SQL, (
+                    alert.detector, event.host, event.iface, event.src, event.dst,
+                    event.end, detect._cooldown_ms(),
+                )).fetchone()
+            monkeypatch.setattr(detect, "_repeat_alert", uncached)
+        with caplog.at_level(logging.INFO, logger="netsentry.detect"):
+            detect.run_live_detection(path, NOW - 1_000)
+        updates = [record.getMessage() for record in caplog.records
+                   if record.name == "netsentry.detect"
+                   and record.getMessage().startswith("ALERT UPDATED:")]
+        caplog.clear()
+        with original_connect(path) as db:
+            rows = [tuple(row) for row in db.execute(
+                "SELECT risk_score,severity,explanation,evidence_json FROM alerts ORDER BY id")]
+        return rows, updates, count[0]
+
+    legacy_path = tmp_path / "legacy-repeat.db"
+    cached_path = tmp_path / "cached-repeat.db"
+    build(legacy_path)
+    build(cached_path)
+    legacy_rows, legacy_logs, legacy_queries = run(legacy_path, True)
+    monkeypatch.undo()
+    cached_rows, cached_logs, cached_queries = run(cached_path, False)
+
+    assert cached_rows == legacy_rows
+    assert cached_logs == legacy_logs
+    assert len(cached_rows) == 3
+    assert cached_queries < legacy_queries // 4
+    assert cached_queries <= 2 * len(cached_rows)
+
+
 def test_follow_alerts_clears_thread_priority(tmp_path):
     from threading import Event
 

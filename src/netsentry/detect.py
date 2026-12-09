@@ -10,6 +10,7 @@ from ipaddress import ip_address, ip_network
 from itertools import islice
 from pathlib import Path
 from statistics import mean, pstdev
+from typing import Any
 
 from .database import connect, write_transaction
 from . import tuning
@@ -728,6 +729,32 @@ def run_detection(database_path: Path | str, *, rules: bool = True, anomaly: boo
     return stats
 
 
+_REPEAT_ALERT_SQL = """SELECT a.id,a.feature_vector_id,a.risk_score,a.evidence_json,
+                        f.window_end_ms FROM alerts a
+                        JOIN feature_vectors f ON f.id=a.feature_vector_id
+                        JOIN correlated_events c ON c.id=f.correlated_event_id
+                        JOIN network_events n ON n.id=c.network_event_id
+                        WHERE json_extract(a.evidence_json,'$[0].detector')=?
+                        AND n.host_id=? AND n.interface=? AND n.src_ip=? AND n.dst_ip=?
+                        AND ABS(json_extract(a.evidence_json,'$[0].window_end_ms')-?)<?"""
+_NO_REPEAT_CACHE_ENTRY = object()
+
+
+def _repeat_alert(db: sqlite3.Connection,
+                  cache: dict[tuple, sqlite3.Row | dict[str, Any] | None], key: tuple,
+                  event: Event, alert: DetectionAlert) -> sqlite3.Row | dict[str, Any] | None:
+    """Reuse an eligible same-scope repeat row, otherwise run the original lookup."""
+    repeat = cache.get(key, _NO_REPEAT_CACHE_ENTRY)
+    if (repeat is not _NO_REPEAT_CACHE_ENTRY and repeat is not None
+            and abs(repeat["window_end_ms"] - event.end) < _cooldown_ms()):
+        return repeat
+    repeat = db.execute(_REPEAT_ALERT_SQL, (
+        alert.detector, event.host, event.iface, event.src, event.dst, event.end, _cooldown_ms()
+    )).fetchone()
+    cache[key] = repeat
+    return repeat
+
+
 def run_live_detection(database_path: Path | str, since_ms: int) -> int:
     """Apply the rules to anchors newer than since_ms and insert new alerts only.
 
@@ -753,23 +780,18 @@ def run_live_detection(database_path: Path | str, since_ms: int) -> int:
                 return 0
             inserted = 0
             escalations = {}
+            repeat_cache = {}
             with write_transaction(db):
                 db.execute("BEGIN IMMEDIATE")
                 for event, alert in found:
                     # One alert per detector and endpoint pair in five minutes.
-                    repeat = db.execute("""SELECT a.id,a.feature_vector_id,a.risk_score,a.evidence_json,
-                        f.window_end_ms FROM alerts a
-                        JOIN feature_vectors f ON f.id=a.feature_vector_id
-                        JOIN correlated_events c ON c.id=f.correlated_event_id
-                        JOIN network_events n ON n.id=c.network_event_id
-                        WHERE json_extract(a.evidence_json,'$[0].detector')=?
-                        AND n.host_id=? AND n.interface=? AND n.src_ip=? AND n.dst_ip=?
-                        AND ABS(json_extract(a.evidence_json,'$[0].window_end_ms')-?)<?""",
-                        (alert.detector, event.host, event.iface, event.src, event.dst, event.end, _cooldown_ms())).fetchone()
+                    cache_key = (alert.detector, event.host, event.iface, event.src, event.dst)
+                    repeat = _repeat_alert(db, repeat_cache, cache_key, event, alert)
                     if repeat is None:
                         # An empty enabled set means existing alerts are never withdrawn.
                         inserted += reconcile_detection_alerts(
                             db, {(event.fid, alert.detector): alert}, set())[0]
+                        repeat_cache.pop(cache_key, None)
                         continue
                     measurements, assessment = split_risk_evidence(json.loads(repeat["evidence_json"]))
                     measurements[0] = dict(measurements[0], window_end_ms=repeat["window_end_ms"])
@@ -784,10 +806,16 @@ def run_live_detection(database_path: Path | str, since_ms: int) -> int:
                         else:
                             first = first[:2]
                         escalations[repeat["id"]] = (*first, stronger)
-                        db.execute("UPDATE alerts SET risk_score=?,severity=?,explanation=?,evidence_json=? WHERE id=?",
-                                   (stronger.score, "high" if stronger.score >= 70 else "medium", stronger.explanation,
-                                    json.dumps(stronger.evidence, allow_nan=False, sort_keys=True,
-                                               separators=(",", ":")), repeat["id"]))
+                        evidence_json = json.dumps(stronger.evidence, allow_nan=False, sort_keys=True,
+                                                   separators=(",", ":"))
+                        db.execute("""UPDATE alerts SET risk_score=?,severity=?,explanation=?,evidence_json=?
+                                      WHERE id=?""",
+                                   (stronger.score, "high" if stronger.score >= 70 else "medium",
+                                    stronger.explanation, evidence_json, repeat["id"]))
+                        cached = dict(repeat)
+                        cached["risk_score"] = stronger.score
+                        cached["evidence_json"] = evidence_json
+                        repeat_cache[cache_key] = cached
             for old_score, old_evidence, stronger in escalations.values():
                 _log_alert_updated(stronger.detector, old_score, stronger.score, old_evidence, stronger.evidence)
             return inserted
