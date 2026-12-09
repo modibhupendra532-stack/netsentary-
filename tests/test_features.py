@@ -320,6 +320,69 @@ def test_forecast_horizon_edges_and_annotation_coverage(tmp_path):
         load_recordings(labels)
 
 
+def _forecast_history(path, count=30):
+    with connect(path) as db:
+        store_observations(db, "a", "if0", [
+            packet(1_000_000 + index * 1_000, port=1000 + index, flags=2)
+            for index in range(count)
+        ])
+    correlate_events(path, 5)
+    build_feature_vectors(path)
+
+
+def _event_ids(path):
+    with connect(path) as db:
+        return [row[0] for row in db.execute("""
+            SELECT n.id FROM correlated_events c JOIN network_events n ON n.id=c.network_event_id
+            ORDER BY n.last_seen_ms,n.id
+        """)]
+
+
+def test_live_forecast_skips_stale_history_and_warns_once(path, caplog):
+    import logging
+
+    _forecast_history(path)
+    ids = _event_ids(path)
+    with connect(path) as db:
+        db.executemany("UPDATE network_events SET last_seen_ms=last_seen_ms+1 WHERE id=?",
+                       ((ids[index],) for index in (10, 11)))
+        row = db.execute("""
+            SELECT f.id,f.features_json FROM feature_vectors f
+            JOIN correlated_events c ON c.id=f.correlated_event_id
+            WHERE c.network_event_id=?
+        """, (ids[15],)).fetchone()
+        data = json.loads(row["features_json"])
+        data["sequence"]["event_types"] = []
+        db.execute("UPDATE feature_vectors SET features_json=? WHERE id=?",
+                   (json.dumps(data), row["id"]))
+
+    with caplog.at_level(logging.WARNING, logger="netsentry.forecast"):
+        stats = run_forecasting(path, sequence_length=2, live=True)
+    warnings = [record.getMessage() for record in caplog.records
+                if "Skipped" in record.getMessage() and "stale feature vectors" in record.getMessage()]
+
+    assert stats.hosts == 1
+    assert len(warnings) == 1
+    assert warnings[0] == "Skipped 3 stale feature vectors during live forecast"
+    with pytest.raises(ForecastError, match="Stale feature anchor"):
+        run_forecasting(path, sequence_length=2, live=False)
+
+
+def test_live_forecast_does_not_use_earlier_anchor_when_latest_is_stale(path):
+    _forecast_history(path)
+    latest = _event_ids(path)[-1]
+    with connect(path) as db:
+        db.execute("UPDATE network_events SET last_seen_ms=last_seen_ms+1 WHERE id=?", (latest,))
+
+    stats = run_forecasting(path, sequence_length=2, live=True)
+    with connect(path) as db:
+        persisted = db.execute("SELECT COUNT(*) FROM forecasts").fetchone()[0]
+
+    assert stats.hosts == 1
+    assert stats.inserted == 0
+    assert persisted == 0
+
+
 def test_forecast_models_persist_independent_probabilities_and_replay(path, tmp_path):
     # These observations and adjudicated outcomes are confined to the pytest database.
     def observations(start, count, spacing):
