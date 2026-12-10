@@ -169,7 +169,7 @@ def _evidence(flows: list[Flow], data: dict) -> dict[str, list[str]]:
     return {risk: [name for name, observed in items.items() if observed] for risk, items in flags.items()}
 
 
-def _anchors(db: sqlite3.Connection, length: int) -> dict[str, list[Anchor]]:
+def _anchors(db: sqlite3.Connection, length: int, live: bool = False) -> dict[str, list[Anchor]]:
     """Build positional event histories in capture order, resetting after collection gaps."""
     rows = db.execute("""SELECT f.id,f.window_start_ms,f.window_end_ms,f.features_json,c.id AS cid,
         c.observed_at_ms,n.last_seen_ms,n.host_id,n.direction,n.src_ip,n.dst_ip,n.src_port,n.dst_port,
@@ -177,6 +177,7 @@ def _anchors(db: sqlite3.Connection, length: int) -> dict[str, list[Anchor]]:
         JOIN correlated_events c ON c.id=f.correlated_event_id JOIN network_events n ON n.id=c.network_event_id
         WHERE f.schema_version=? ORDER BY n.host_id,f.window_end_ms,n.id,f.id""", (SCHEMA_VERSION,))
     result = {}
+    skipped = 0
     for host, group in groupby(rows, key=lambda r: r["host_id"]):
         history: deque[Flow] = deque(maxlen=length)
         anchors = []
@@ -186,9 +187,22 @@ def _anchors(db: sqlite3.Connection, length: int) -> dict[str, list[Anchor]]:
             sequence = data["sequence"]
             if (at != row["observed_at_ms"] or at != row["last_seen_ms"]
                     or not sequence["event_ids"] or sequence["event_ids"][-1] != row["cid"]):
+                if live:
+                    history.clear()
+                    skipped += 1
+                    continue
                 raise ForecastError("Stale feature anchor. Rebuild features before forecasting.")
-            kind = sequence["event_types"][-1]
+            event_types = sequence.get("event_types")
+            if live and (not isinstance(event_types, list) or not event_types):
+                history.clear()
+                skipped += 1
+                continue
+            kind = event_types[-1]
             if not isinstance(kind, str) or not kind:
+                if live:
+                    history.clear()
+                    skipped += 1
+                    continue
                 raise ForecastError("Missing event type. Rebuild features before forecasting.")
             if history and at - history[-1].at > HORIZON_MS:
                 history.clear()
@@ -221,6 +235,8 @@ def _anchors(db: sqlite3.Connection, length: int) -> dict[str, list[Anchor]]:
             anchors.append(Anchor(row["id"], at, row["window_start_ms"], history[0].at, kind, inputs,
                                   _evidence(visible, data)))
         result[host] = anchors if len(history) == length else []
+    if live and skipped:
+        LOG.warning("Skipped %d stale feature vectors during live forecast", skipped)
     return result
 
 def classify(risk: str, probability: float, signals: list[str], sensitivity: int = 40) -> tuple[str, float]:
@@ -409,7 +425,7 @@ def run_forecasting(database_path: Path | str, *, sequence_length: int = 20, hor
             with db:
                 db.execute("BEGIN")
                 revision = db.execute("PRAGMA data_version").fetchone()[0]
-                hosts = _anchors(db, sequence_length)
+                hosts = _anchors(db, sequence_length, live=live)
             results = []
             for host, rows in hosts.items():
                 if rows:
