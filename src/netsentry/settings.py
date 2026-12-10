@@ -78,6 +78,8 @@ class ForecastSettings:
     horizon_seconds: int
     asset_sensitivity: dict[str, dict[str, int]] = field(default_factory=dict)
     live_interval_seconds: int = 30
+    model_dir: Path = field(default_factory=lambda: Path("data/models"))
+    retrain_minutes: int = 60
 
     def __post_init__(self) -> None:
         """Validate host-specific impact overrides and the fixed forecast horizon."""
@@ -85,6 +87,8 @@ class ForecastSettings:
             raise SettingsError("'forecasting.horizon_seconds' must be 600")
         if type(self.live_interval_seconds) is not int or not 5 <= self.live_interval_seconds <= 3600:
             raise SettingsError("'forecasting.live_interval_seconds' must be between 5 and 3600")
+        if type(self.retrain_minutes) is not int or self.retrain_minutes <= 0:
+            raise SettingsError("forecasting.retrain_minutes must be a positive integer")
         if not isinstance(self.asset_sensitivity, dict):
             raise SettingsError("'forecasting.asset_sensitivity' must map hosts to risk scores")
         for host, risks in self.asset_sensitivity.items():

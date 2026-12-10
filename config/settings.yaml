@@ -86,6 +86,8 @@ forecasting:
   horizon_seconds: 600
   asset_sensitivity: {}
   live_interval_seconds: 30   # How often --live refreshes forecasts
+  model_dir: data/models
+  retrain_minutes: 60   # How often --live refreshes forecasts
 
 prevention:
   mode: monitor-only
