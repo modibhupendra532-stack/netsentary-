@@ -1,3 +1,96 @@
-"""Offline model evaluation."""
+"""Evaluate chronological forecast test sets and saved or supplied models."""
 
-# TODO: Define evaluation on held-out runs.
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+import joblib
+from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_score
+
+
+def evaluate_models(dataset, model_dir=None) -> dict:
+    """Report per-risk model and baseline metrics or insufficient-data status."""
+    results = {}
+    model_dir = Path(model_dir) if model_dir is not None else None
+    for risk, split in dataset.items():
+        train = split["train"]
+        test = split["test"]
+        y_train = [label for _, label in train]
+        y_test = [label for _, label in test]
+        if len(train) < 16 or len(set(y_train)) < 2:
+            results[risk] = {"status": "insufficient data",
+                             "support": len(test)}
+            continue
+        if not test:
+            results[risk] = {"status": "insufficient data",
+                             "support": 0}
+            continue
+
+        model = None
+        feature_importances = None
+        if model_dir is not None:
+            path = model_dir / f"risk_{risk}.joblib"
+            if path.exists():
+                try:
+                    encoder, model = joblib.load(path)
+                except Exception:
+                    model = None
+        if model is None:
+            results[risk] = {"status": "insufficient data",
+                             "support": len(test)}
+            continue
+
+        X_test = [features for features, _ in test]
+        y_pred = model.predict(encoder.transform(X_test))
+        y_pred = [int(value) for value in y_pred]
+        cm = confusion_matrix(y_test, y_pred, labels=[0, 1]).tolist()
+        tn = cm[0][0]
+        fp = cm[0][1]
+        fn = cm[1][0]
+        tp = cm[1][1]
+        precision = precision_score(y_test, y_pred, zero_division=0)
+        recall = recall_score(y_test, y_pred, zero_division=0)
+        f1 = f1_score(y_test, y_pred, zero_division=0)
+        false_positive_rate = fp / (fp + tn) if fp + tn else 0.0
+        support = len(y_test)
+
+        negative = [0 for _ in y_test]
+        positive_rate = sum(y_train) / len(y_train)
+        positive = [int(positive_rate >= 0.5) for _ in y_test]
+        baseline_negative = {
+            "precision": precision_score(y_test, negative, zero_division=0),
+            "recall": recall_score(y_test, negative, zero_division=0),
+            "f1": f1_score(y_test, negative, zero_division=0),
+        }
+        baseline_positive = {
+            "precision": precision_score(y_test, positive, zero_division=0),
+            "recall": recall_score(y_test, positive, zero_division=0),
+            "f1": f1_score(y_test, positive, zero_division=0),
+        }
+        importances = getattr(model, "feature_importances_", None)
+        feature_importances = ([
+            {"feature": name, "importance": float(value)}
+            for name, value in sorted(
+                zip(encoder.get_feature_names_out(), importances),
+                key=lambda item: -item[1],
+            )[:20]
+        ] if importances is not None else [])
+        results[risk] = {
+            "status": "evaluated",
+            "precision": precision,
+            "recall": recall,
+            "f1": f1,
+            "false_positive_rate": false_positive_rate,
+            "confusion_matrix": {"tn": tn, "fp": fp, "fn": fn, "tp": tp},
+            "support": support,
+            "feature_importances": feature_importances,
+            "baseline_always_negative": baseline_negative,
+            "baseline_training_positive_rate": baseline_positive,
+            "positive_training_rate": positive_rate,
+        }
+        model_f1 = f1
+        results[risk]["beats_always_negative"] = model_f1 > baseline_negative["f1"]
+        results[risk]["beats_training_positive_rate"] = model_f1 > baseline_positive["f1"]
+    return results

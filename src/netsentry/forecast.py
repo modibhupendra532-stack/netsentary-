@@ -240,6 +240,43 @@ def _anchors(db: sqlite3.Connection, length: int, live: bool = False) -> dict[st
         LOG.warning("Skipped %d stale feature vectors during live forecast", skipped)
     return result
 
+
+def chronological_recording_split(recordings: list[Recording]) -> tuple[list[Recording], list[Recording], int, int]:
+    """Split recordings in time and return (train,test,train_cutoff,test_start)."""
+    ordered = sorted(recordings, key=lambda rec: (rec.start, rec.end))
+    if len(ordered) < 2:
+        raise ValueError("Need at least two chronological recordings")
+    if any(left.end > right.start for left, right in zip(ordered, ordered[1:])
+           if left.host == right.host):
+        raise ValueError("Recording intervals overlap")
+    midpoint = max(1, len(ordered) // 2)
+    train, test = ordered[:midpoint], ordered[midpoint:]
+    train_cutoff = max(rec.end for rec in train)
+    test_start = min(rec.start for rec in test)
+    if test_start <= train_cutoff:
+        raise ValueError("Chronological split overlaps in time")
+    for rec in train:
+        if rec.end + HORIZON_MS > test_start:
+            raise ValueError("Training and test label horizons overlap")
+    return train, test, train_cutoff, test_start
+
+
+def labelled_training_examples(rows: list[Anchor], recordings: list[Recording],
+                               risk: str, host: str) -> list[tuple[Anchor, int]]:
+    """Use the existing Recording.target horizon labels for one risk."""
+    if risk not in POLICIES:
+        raise ValueError("Unknown forecast risk")
+    examples = []
+    for row in rows:
+        for record in recordings:
+            if record.host != host:
+                continue
+            label = record.target(risk, row.at)
+            if label is not None:
+                examples.append((row, label))
+                break
+    return examples
+
 def classify(risk: str, probability: float, signals: list[str], sensitivity: int = 40) -> tuple[str, float]:
     """Gate on probability first, then distinct evidence. Return status and priority on a 0-100 scale."""
     policy = POLICIES[risk]

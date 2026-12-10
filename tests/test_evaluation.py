@@ -1,0 +1,115 @@
+"""Chronological offline forecast evaluation checks."""
+
+import json
+import random
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from netsentry.database import connect, initialize_database
+from netsentry.storage import Observation, store_observations
+from netsentry.correlate import correlate_events
+from netsentry.features import build_feature_vectors
+from netsentry.forecast import Recording, chronological_recording_split
+from training.evaluate_models import evaluate_models
+
+
+def test_chronological_split_accepts_disjoint_and_rejects_overlap():
+    first = Recording("a", 0, 100, {})
+    second = Recording("a", 1_000_000, 1_000_100, {})
+    train, test, cutoff, start = chronological_recording_split([second, first])
+    assert train == [first] and test == [second]
+    assert cutoff == 100 and start == 1_000_000
+    with pytest.raises(ValueError, match="overlap"):
+        chronological_recording_split([
+            Recording("a", 0, 250, {}),
+            Recording("a", 200, 400, {}),
+        ])
+
+
+def train_and_evaluate(tmp_path, separable):
+    import joblib
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.feature_extraction import DictVectorizer
+
+    rng = random.Random(42)
+    train = []
+    test = []
+    for index in range(40):
+        signal = index % 2
+        label = signal if separable else rng.randint(0, 1)
+        train.append(({"signal": signal}, label))
+    for index in range(40):
+        signal = index % 2
+        label = signal if separable else rng.randint(0, 1)
+        test.append(({"signal": signal}, label))
+
+    encoder = DictVectorizer()
+    X = encoder.fit_transform([features for features, _ in train])
+    model = RandomForestClassifier(n_estimators=96, min_samples_leaf=2,
+                                   random_state=42, n_jobs=1)
+    model.fit(X, [label for _, label in train])
+    model_dir = tmp_path / "models"
+    model_dir.mkdir(parents=True)
+    joblib.dump((encoder, model), model_dir / "risk_port_scan.joblib")
+
+    dataset = {"port_scan": {"train": train, "test": test}}
+    return evaluate_models(dataset, model_dir)["port_scan"]
+
+
+def test_separable_evaluation_and_control(tmp_path):
+    separable = train_and_evaluate(tmp_path / "separable", True)
+    assert separable["status"] == "evaluated"
+    assert separable["f1"] > separable["baseline_always_negative"]["f1"]
+    assert separable["f1"] >= 0.8
+
+    control_dir = tmp_path / "control"
+    control_dir.mkdir()
+    control = train_and_evaluate(control_dir, False)
+    assert control["status"] == "evaluated"
+    assert control["f1"] <= 0.75
+
+
+def test_evaluation_insufficient_data(tmp_path):
+    dataset = {"port_scan": {"train": [({"signal": 0}, 0)] * 10
+                             + [({"signal": 1}, 1)] * 5,
+                             "test": [({"signal": 1}, 1)]}}
+    report = evaluate_models(dataset, tmp_path)
+    assert report["port_scan"]["status"] == "insufficient data"
+
+
+def test_run_evaluation_end_to_end_on_synthetic_database(tmp_path):
+    db = tmp_path / "evaluation.db"
+    initialize_database(db)
+    with connect(db) as connection:
+        store_observations(connection, "a", "if0", [
+            Observation(100_000 + index * 20_000, "10.0.0.2", 4200,
+                        "10.0.0.1", 1000 + index % 20, "TCP", 60,
+                        "outbound", 2)
+            for index in range(80)
+        ])
+    correlate_events(db, 5)
+    build_feature_vectors(db)
+    labels = tmp_path / "labels.json"
+    labels.write_text(json.dumps({"recordings": [
+        {"host_id": "a", "start_ms": 0, "end_ms": 800_000,
+         "observed_risks": ["port_scan"], "events": [{"at_ms": 500_000, "risk": "port_scan"}]},
+        {"host_id": "a", "start_ms": 1_600_000, "end_ms": 2_300_000,
+         "observed_risks": ["port_scan"], "events": [{"at_ms": 1_900_000, "risk": "port_scan"}]},
+    ]}), encoding="utf-8")
+    out = tmp_path / "out"
+    completed = subprocess.run(
+        [sys.executable, "run_evaluation.py", "--db", str(db),
+         "--labels", str(labels), "--out", str(out)],
+        check=False, capture_output=True, text=True,
+        cwd=str(Path(__file__).resolve().parents[1]),
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "| Risk | Status |" in completed.stdout
+    assert (out / "results.json").is_file()
+    assert (out / "evaluation.md").is_file()
