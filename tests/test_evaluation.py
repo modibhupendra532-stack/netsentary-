@@ -83,6 +83,15 @@ def test_evaluation_insufficient_data(tmp_path):
     assert report["port_scan"]["status"] == "insufficient data"
 
 
+def test_evaluation_missing_test_class_is_insufficient(tmp_path):
+    dataset = {"port_scan": {
+        "train": [({"signal": index % 2}, index % 2) for index in range(40)],
+        "test": [({"signal": 1}, 1)] * 10,
+    }}
+    report = evaluate_models(dataset, tmp_path)
+    assert report["port_scan"]["status"] == "insufficient data"
+
+
 def test_run_evaluation_end_to_end_on_synthetic_database(tmp_path):
     db = tmp_path / "evaluation.db"
     initialize_database(db)
@@ -113,3 +122,84 @@ def test_run_evaluation_end_to_end_on_synthetic_database(tmp_path):
     assert "| Risk | Status |" in completed.stdout
     assert (out / "results.json").is_file()
     assert (out / "evaluation.md").is_file()
+
+
+def make_real_pipeline_evaluation_db(tmp_path, control=False):
+    db = tmp_path / ("control.db" if control else "separable.db")
+    initialize_database(db)
+    starts = [100_000, 2_600_000, 5_100_000, 7_600_000]
+    positive_offsets = [1_000_000, 1_000_000, 1_000_000, 1_000_000]
+    if control:
+        rng = random.Random(314159)
+        positive_offsets = positive_offsets[:]
+        rng.shuffle(positive_offsets)
+    items = []
+    recordings = []
+    for index, (start, offset) in enumerate(zip(starts, positive_offsets)):
+        event = start + offset
+        # Negative precursor: low, stable destination-port diversity.
+        for step in range(30):
+            stamp = start + step * 20_000
+            items.append(Observation(stamp, "10.0.0.2", 4200 + step,
+                                     "10.0.0.1", 80 + step % 2, "TCP",
+                                     60, "outbound", 2))
+        # Learnable precursor: rising SYN-only destination-port diversity.
+        positive = index % 2 == 1
+        if control:
+            positive = False
+        for step in range(30):
+            stamp = event - 300_000 + step * 10_000
+            ports = 1000 + step if positive else 80 + step % 2
+            items.append(Observation(stamp, "10.0.0.2", 4200 + step,
+                                     "10.0.0.1", ports, "TCP", 60,
+                                     "outbound", 2))
+        recordings.append({
+            "host_id": "a",
+            "start_ms": start,
+            "end_ms": start + 1_700_000,
+            "observed_risks": ["port_scan"],
+            "events": ([] if not positive else [{"at_ms": event, "risk": "port_scan"}]),
+        })
+    with connect(db) as connection:
+        store_observations(connection, "a", "if0", items)
+    correlate_events(db, 5)
+    build_feature_vectors(db)
+    labels = tmp_path / ("control-recordings.json" if control else "separable-recordings.json")
+    labels.write_text(json.dumps({"recordings": recordings}), encoding="utf-8")
+    return db, labels
+
+
+@pytest.mark.parametrize("control", [False, True])
+def test_real_pipeline_separable_and_control(tmp_path, control):
+    from training.build_dataset import build_dataset
+    from training.train_models import train_models
+
+    db, labels = make_real_pipeline_evaluation_db(tmp_path, control)
+    dataset = build_dataset(db, labels)
+    port = dataset["port_scan"]
+    chronology = None
+    # Chronology is asserted from the split used to create this dataset.
+    train_recordings, test_recordings, cutoff, test_start = chronological_recording_split(
+        __import__("netsentry.forecast", fromlist=["load_recordings"]).load_recordings(labels))
+    assert len(port["train"]) >= 16
+    if control:
+        assert len(set(y for _, y in port["train"])) == 1
+    else:
+        assert len(set(y for _, y in port["train"])) == 2
+        assert len(set(y for _, y in port["test"])) == 2
+    for train_rec in train_recordings:
+        assert train_rec.end + 600_000 <= test_start
+
+    model_dir = tmp_path / ("control-models" if control else "separable-models")
+    train_models(db, labels, model_dir)
+    report = evaluate_models(dataset, model_dir, host="a")["port_scan"]
+    if not control:
+        assert report["status"] == "evaluated"
+        better = max(report["baseline_always_negative"]["f1"],
+                     report["baseline_training_positive_rate"]["f1"])
+        assert report["f1"] >= better + 0.20
+    else:
+        if report["status"] == "evaluated":
+            better = max(report["baseline_always_negative"]["f1"],
+                         report["baseline_training_positive_rate"]["f1"])
+            assert report["f1"] - better <= 0.05

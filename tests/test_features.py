@@ -388,6 +388,26 @@ def test_persisted_forecast_model_retrains_for_invalidations(path, tmp_path, mon
     assert second.hosts == 1
 
 
+def test_saved_model_host_mismatch_is_not_loaded(path, tmp_path):
+    with connect(path) as db:
+        store_observations(db, "a", "if0", [
+            replace(packet(100_000 + index * 20_000, port=1000 + index % 20, flags=2),
+                    http_method="GET" if index % 2 else None)
+            for index in range(95)
+        ])
+    correlate_events(path, 5)
+    build_feature_vectors(path)
+    model_dir = tmp_path / "models"
+    run_forecasting(path, sequence_length=16, live=True, model_dir=model_dir)
+    for metadata_path in model_dir.glob("*.json"):
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        if "host" in metadata:
+            metadata["host"] = "different-host"
+            metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    stats = run_forecasting(path, sequence_length=16, live=True, model_dir=model_dir)
+    assert stats.hosts == 1
+
+
 def test_live_and_batch_forecasting_persistence_predictions_match(path, tmp_path):
     with connect(path) as db:
         store_observations(db, "a", "if0", [

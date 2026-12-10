@@ -170,7 +170,8 @@ def _evidence(flows: list[Flow], data: dict) -> dict[str, list[str]]:
     return {risk: [name for name, observed in items.items() if observed] for risk, items in flags.items()}
 
 
-def _anchors(db: sqlite3.Connection, length: int, live: bool = False) -> dict[str, list[Anchor]]:
+def _anchors(db: sqlite3.Connection, length: int, live: bool = False,
+             latest_only: bool = False) -> dict[str, list[Anchor]]:
     """Build positional event histories in capture order, resetting after collection gaps."""
     rows = db.execute("""SELECT f.id,f.window_start_ms,f.window_end_ms,f.features_json,c.id AS cid,
         c.observed_at_ms,n.last_seen_ms,n.host_id,n.direction,n.src_ip,n.dst_ip,n.src_port,n.dst_port,
@@ -182,7 +183,10 @@ def _anchors(db: sqlite3.Connection, length: int, live: bool = False) -> dict[st
     for host, group in groupby(rows, key=lambda r: r["host_id"]):
         history: deque[Flow] = deque(maxlen=length)
         anchors = []
-        for row in group:
+        host_rows = list(group)
+        if latest_only:
+            host_rows = host_rows[-length:]
+        for row in host_rows:
             at = row["window_end_ms"]
             data = json.loads(row["features_json"])
             sequence = data["sequence"]
@@ -310,15 +314,22 @@ def rank_primary(predictions: list[Prediction]) -> None:
             prediction.details["is_primary"] = prediction is primary
 
 
-def _model_paths(model_dir: Path, model_name: str) -> tuple[Path, Path]:
-    return model_dir / f"{model_name}.joblib", model_dir / f"{model_name}.json"
+def _safe_host_name(host: str) -> str:
+    """Return a bounded filesystem-safe host component."""
+    return "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in host)[:80]
+
+
+def _model_paths(model_dir: Path, model_name: str, host: str | None = None) -> tuple[Path, Path]:
+    name = f"{model_name}_{_safe_host_name(host)}" if host is not None else model_name
+    return model_dir / f"{name}.joblib", model_dir / f"{name}.json"
 
 
 def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
                   model_name: str | None = None, model_dir: Path | None = None,
-                  labels_sha: str = "none", retrain_minutes: int = 60) -> dict:
+                  labels_sha: str = "none", retrain_minutes: int = 60,
+                  host: str | None = None, load_only: bool = False) -> dict:
     """Fit an independent forest and its encoder only on the supplied historical examples."""
-    if len(examples) < MIN_EXAMPLES or len({label for _, label in examples}) < 2:
+    if not load_only and (len(examples) < MIN_EXAMPLES or len({label for _, label in examples}) < 2):
         return {}
     from sklearn import __version__ as sklearn_version
     from sklearn.ensemble import RandomForestClassifier
@@ -334,13 +345,14 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
     needs_fit = True
     if model_dir is not None and model_name is not None:
         model_dir = Path(model_dir)
-        model_path, metadata_path = _model_paths(model_dir, model_name)
+        model_path, metadata_path = _model_paths(model_dir, model_name, host)
         try:
             if model_path.exists() and metadata_path.exists():
                 metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
                 age_ms = time.time_ns() // 1_000_000 - metadata["trained_at"]
                 valid = (
-                    metadata["labels_sha"] == labels_sha
+                    (host is None or metadata.get("host") == host)
+                    and metadata["labels_sha"] == labels_sha
                     and age_ms <= retrain_minutes * 60_000
                     and metadata["sklearn_version"] == sklearn_version
                     and metadata["schema_version"] == SCHEMA_VERSION
@@ -376,7 +388,7 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
         if model_dir is not None and model_name is not None:
             import joblib
             model_dir.mkdir(parents=True, exist_ok=True)
-            model_path, metadata_path = _model_paths(model_dir, model_name)
+            model_path, metadata_path = _model_paths(model_dir, model_name, host)
             joblib.dump(fitted, model_path)
             joblib_sha = hashlib.sha256(model_path.read_bytes()).hexdigest()
             class_counts = {}
@@ -387,6 +399,7 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
                 "trained_at": time.time_ns() // 1_000_000,
                 "number_of_examples": len(examples),
                 "class_counts": class_counts,
+                "host": host,
                 "labels_sha256": labels_sha,
                 "labels_sha": labels_sha,
                 "joblib_sha256": joblib_sha,
@@ -417,7 +430,7 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
 
 def _predict(rows: list[Anchor], recordings: list[Recording], sensitivity: dict[str, int],
              model_dir: Path | None = None, labels_sha: str = "none",
-             retrain_minutes: int = 60) -> list[Prediction]:
+             retrain_minutes: int = 60, host: str | None = None) -> list[Prediction]:
     """Train on resolved older outcomes, with a temporal gap before the inference window."""
     current = rows[-1]
     cutoff = min(current.start, current.first)
@@ -428,7 +441,7 @@ def _predict(rows: list[Anchor], recordings: list[Recording], sensitivity: dict[
                      and bisect_right(boundaries, a.first) == bisect_right(boundaries, b.at)]
     predictions = []
     dist = _distribution(next_examples, current, "next_event", model_dir,
-                         labels_sha, retrain_minutes)
+                         labels_sha, retrain_minutes, host)
     if dist:
         best = min(dist, key=lambda name: (-dist[name], name))
         predictions.append(Prediction("next_event", best, dist[best], "predicted",
@@ -450,7 +463,7 @@ def _predict(rows: list[Anchor], recordings: list[Recording], sensitivity: dict[
                 examples[risk].append((row, label))
     for risk, training in examples.items():
         dist = _distribution(training, current, f"risk_{risk}", model_dir,
-                             labels_sha, retrain_minutes)
+                             labels_sha, retrain_minutes, host)
         if not dist:
             continue
         signals = current.signals.get(risk, [])
@@ -463,6 +476,112 @@ def _predict(rows: list[Anchor], recordings: list[Recording], sensitivity: dict[
             "base_priority": policy.impact, "asset_sensitivity": asset, "priority_score": score,
             "training_examples": len(training), "positive_examples": sum(label for _, label in training),
             "horizon_end_ms": current.at + HORIZON_MS,
+        }))
+    rank_primary(predictions)
+    for prediction in predictions:
+        prediction.details.update(as_of_ms=current.at, training_cutoff_exclusive_ms=cutoff)
+    return predictions
+
+
+def _predict_saved(host: str, rows: list[Anchor], recordings: list[Recording],
+                   sensitivity: dict[str, int], model_dir: Path,
+                   labels_sha: str, retrain_minutes: int) -> list[Prediction]:
+    """Predict through valid saved models without rebuilding training examples."""
+    if not rows:
+        return []
+    current = rows[-1]
+    cutoff = min(current.start, current.first)
+    predictions = []
+    dist = _distribution([], current, "next_event", model_dir, labels_sha,
+                         retrain_minutes, host, load_only=True)
+    if dist:
+        best = min(dist, key=lambda name: (-dist[name], name))
+        predictions.append(Prediction("next_event", best, dist[best], "predicted",
+                                      {"probabilities": dist, "training_examples": 0}))
+    for rec in recordings:
+        if rec.host != host:
+            continue
+        for risk in rec.times:
+            model_name = f"risk_{risk}"
+            dist = _distribution([], current, model_name, model_dir, labels_sha,
+                                 retrain_minutes, host, load_only=True)
+            if not dist:
+                continue
+            signals = current.signals.get(risk, [])
+            asset = sensitivity.get(risk, sensitivity.get("*", 40))
+            status, score = classify(risk, dist[1], signals, asset)
+            policy = POLICIES[risk]
+            predictions.append(Prediction("horizon_risk", risk, dist[1], status, {
+                "signals": signals, "minimum_evidence": policy.minimum,
+                "minimum_probability": policy.probability,
+                "evidence_strength": min(100, 100 * len(set(signals)) / policy.families),
+                "base_priority": policy.impact, "asset_sensitivity": asset,
+                "priority_score": score, "training_examples": 0,
+                "positive_examples": 0, "horizon_end_ms": current.at + HORIZON_MS,
+            }))
+    rank_primary(predictions)
+    for prediction in predictions:
+        prediction.details.update(as_of_ms=current.at, training_cutoff_exclusive_ms=cutoff)
+    return predictions
+
+
+def _saved_model_valid(model_dir: Path, host: str, model_name: str,
+                       labels_sha: str, retrain_minutes: int) -> bool:
+    model_path, metadata_path = _model_paths(model_dir, model_name, host)
+    if not model_path.exists() or not metadata_path.exists():
+        return False
+    try:
+        from sklearn import __version__ as sklearn_version
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        if metadata.get("host") != host:
+            return False
+        age_ms = time.time_ns() // 1_000_000 - metadata["trained_at"]
+        return (
+            metadata.get("labels_sha256", metadata.get("labels_sha")) == labels_sha
+            and age_ms <= retrain_minutes * 60_000
+            and metadata["sklearn_version"] == sklearn_version
+            and metadata["schema_version"] == SCHEMA_VERSION
+            and metadata["model_version"] == MODEL_VERSION
+            and metadata.get("joblib_sha256") == hashlib.sha256(model_path.read_bytes()).hexdigest()
+        )
+    except (OSError, KeyError, TypeError, ValueError, EOFError):
+        return False
+
+
+def _predict_saved(host: str, rows: list[Anchor], recordings: list[Recording],
+                   sensitivity: dict[str, int], model_dir: Path,
+                   labels_sha: str, retrain_minutes: int) -> list[Prediction]:
+    """Load and predict from valid host models without rebuilding training history."""
+    if not rows:
+        return []
+    current = rows[-1]
+    cutoff = min(current.start, current.first)
+    predictions = []
+    dist = _distribution([], current, "next_event", model_dir, labels_sha,
+                         retrain_minutes, host, load_only=True)
+    if dist:
+        best = min(dist, key=lambda name: (-dist[name], name))
+        predictions.append(Prediction("next_event", best, dist[best], "predicted",
+                                      {"probabilities": dist, "training_examples": 0}))
+    host_recordings = [rec for rec in recordings if rec.host == host]
+    risks = sorted({risk for rec in host_recordings for risk in rec.times})
+    for risk in risks:
+        model_name = f"risk_{risk}"
+        dist = _distribution([], current, model_name, model_dir, labels_sha,
+                             retrain_minutes, host, load_only=True)
+        if not dist:
+            continue
+        signals = current.signals.get(risk, [])
+        asset = sensitivity.get(risk, sensitivity.get("*", 40))
+        status, score = classify(risk, dist[1], signals, asset)
+        policy = POLICIES[risk]
+        predictions.append(Prediction("horizon_risk", risk, dist[1], status, {
+            "signals": signals, "minimum_evidence": policy.minimum,
+            "minimum_probability": policy.probability,
+            "evidence_strength": min(100, 100 * len(set(signals)) / policy.families),
+            "base_priority": policy.impact, "asset_sensitivity": asset,
+            "priority_score": score, "training_examples": 0,
+            "positive_examples": 0, "horizon_end_ms": current.at + HORIZON_MS,
         }))
     rank_primary(predictions)
     for prediction in predictions:
@@ -547,13 +666,33 @@ def run_forecasting(database_path: Path | str, *, sequence_length: int = 20, hor
             with db:
                 db.execute("BEGIN")
                 revision = db.execute("PRAGMA data_version").fetchone()[0]
-                hosts = _anchors(db, sequence_length, live=live)
+                hosts = _anchors(db, sequence_length, live=live, latest_only=live)
             results = []
             for host, rows in hosts.items():
                 if rows:
                     history = [rec for rec in recordings if rec.host == host]
-                    predictions = _predict(rows, history, assets.get(host, {}),
-                                           model_dir, labels_sha, retrain_minutes)
+                    if live:
+                        needed = ["next_event"] + [
+                            f"risk_{risk}" for rec in history for risk in rec.times
+                        ]
+                        needed = list(dict.fromkeys(needed))
+                        all_valid = all(
+                            _saved_model_valid(model_dir, host, name, labels_sha, retrain_minutes)
+                            for name in needed
+                        )
+                        if all_valid:
+                            predictions = _predict_saved(host, rows, history,
+                                                         assets.get(host, {}),
+                                                         model_dir, labels_sha,
+                                                         retrain_minutes)
+                        else:
+                            full_hosts = _anchors(db, sequence_length, live=True)
+                            rows = full_hosts.get(host, [])
+                            predictions = _predict(rows, history, assets.get(host, {}),
+                                                   model_dir, labels_sha, retrain_minutes, host)
+                    else:
+                        predictions = _predict(rows, history, assets.get(host, {}),
+                                               model_dir, labels_sha, retrain_minutes, host)
                     results.append((rows[-1], predictions, bool(history)))
             stats = ForecastStats(hosts=len(hosts))
             with write_transaction(db):

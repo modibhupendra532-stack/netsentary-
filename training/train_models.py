@@ -27,6 +27,14 @@ def train_models(database_path, labels_path, model_dir,
     model_dir = Path(model_dir)
     model_dir.mkdir(parents=True, exist_ok=True)
     trained = {}
+    host = "offline"
+    try:
+        labels_raw = json.loads(labels.read_text(encoding="utf-8-sig"))
+        hosts = sorted({item["host_id"] for item in labels_raw.get("recordings", [])})
+        if len(hosts) == 1:
+            host = hosts[0]
+    except Exception:
+        host = "offline"
     for risk, split in dataset.items():
         examples = split["train"]
         labels_values = [label for _, label in examples]
@@ -38,8 +46,9 @@ def train_models(database_path, labels_path, model_dir,
         model = RandomForestClassifier(n_estimators=96, min_samples_leaf=2,
                                        random_state=42, n_jobs=1)
         model.fit(inputs, labels_values)
-        joblib_path = model_dir / f"risk_{risk}.joblib"
-        metadata_path = model_dir / f"risk_{risk}.json"
+        safe_host = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in host)[:80]
+        joblib_path = model_dir / f"risk_{safe_host}_{risk}.joblib"
+        metadata_path = model_dir / f"risk_{safe_host}_{risk}.json"
         joblib.dump((encoder, model), joblib_path)
         counts = {str(label): labels_values.count(label) for label in set(labels_values)}
         metadata = {
@@ -52,6 +61,8 @@ def train_models(database_path, labels_path, model_dir,
             "sklearn_version": sklearn_version,
             "schema_version": SCHEMA_VERSION,
             "model_version": MODEL_VERSION,
+            "host": host,
+            "host": host,
         }
         metadata_path.write_text(json.dumps(metadata, sort_keys=True), encoding="utf-8")
         trained[risk] = "trained"

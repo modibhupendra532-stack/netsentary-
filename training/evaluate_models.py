@@ -10,7 +10,7 @@ import joblib
 from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_score
 
 
-def evaluate_models(dataset, model_dir=None) -> dict:
+def evaluate_models(dataset, model_dir=None, host: str | None = None) -> dict:
     """Report per-risk model and baseline metrics or insufficient-data status."""
     results = {}
     model_dir = Path(model_dir) if model_dir is not None else None
@@ -27,14 +27,32 @@ def evaluate_models(dataset, model_dir=None) -> dict:
             results[risk] = {"status": "insufficient data",
                              "support": 0}
             continue
+        if len(set(y_test)) < 2:
+            results[risk] = {"status": "insufficient data",
+                             "support": len(test)}
+            continue
 
         model = None
         feature_importances = None
         if model_dir is not None:
-            path = model_dir / f"risk_{risk}.joblib"
+            candidates = []
+            if host is not None:
+                safe_host = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in host)[:80]
+                candidates.append(model_dir / f"risk_{safe_host}_{risk}.joblib")
+            candidates.append(model_dir / f"risk_{risk}.joblib")
+            path = next((candidate for candidate in candidates if candidate.exists()), candidates[-1])
             if path.exists():
                 try:
-                    encoder, model = joblib.load(path)
+                    metadata_path = path.with_suffix(".json")
+                    if host is not None and metadata_path.exists():
+                        import json
+                        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                        if metadata.get("host") != host:
+                            model = None
+                        else:
+                            encoder, model = joblib.load(path)
+                    else:
+                        encoder, model = joblib.load(path)
                 except Exception:
                     model = None
         if model is None:
