@@ -44,6 +44,19 @@ def tcp_scan(db, ports):
 def test_shipped_config_loads_and_matches_defaults():
     settings = load_settings()
     assert tuning.merged(settings.detection.thresholds) == tuning.DEFAULTS
+    assert settings.risk.weights == {"rule": 40.0, "anomaly": 30.0, "forecast": 30.0}
+
+
+@pytest.mark.parametrize("weights", [
+    {"bogus": 1},
+    {"rule": -1},
+    {"rule": True},
+    {"rule": 0, "anomaly": 0, "forecast": 0},
+])
+def test_invalid_risk_weights_are_rejected(weights, tmp_path):
+    from netsentry.settings import RiskSettings
+    with pytest.raises(SettingsError):
+        RiskSettings(weights)
 
 
 @pytest.mark.parametrize("bad", [{"nope": {"min_ports": 5}}, {"port_scan": {"nope": 5}},

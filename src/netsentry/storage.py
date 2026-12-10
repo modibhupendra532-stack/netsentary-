@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 from .database import write_transaction
+from .severity import severity_for
 
 LOG = logging.getLogger(__name__)
 SLOW_BATCH_SECONDS = 1.0
@@ -210,7 +211,7 @@ def reconcile_detection_alerts(db: sqlite3.Connection, desired: dict[tuple[int, 
     inserted = updated = unchanged = withdrawn = 0
     for key, alert in desired.items():
         payload = json.dumps(alert.evidence, allow_nan=False, sort_keys=True, separators=(",", ":"))
-        severity = "high" if alert.score >= 70 else "medium"
+        severity = severity_for(alert.score)
         values = (alert.title, alert.explanation, alert.score, severity, payload)
         old = existing.pop(key, None)
         if old is None:

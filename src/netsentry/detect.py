@@ -15,6 +15,7 @@ from typing import Any
 from .database import connect, write_transaction
 from . import tuning
 from .features import SCHEMA_VERSION
+from .severity import severity_for
 from .storage import DetectionAlert, reconcile_detection_alerts, split_risk_evidence
 
 
@@ -810,7 +811,7 @@ def run_live_detection(database_path: Path | str, since_ms: int) -> int:
                                                    separators=(",", ":"))
                         db.execute("""UPDATE alerts SET risk_score=?,severity=?,explanation=?,evidence_json=?
                                       WHERE id=?""",
-                                   (stronger.score, "high" if stronger.score >= 70 else "medium",
+                                   (stronger.score, severity_for(stronger.score),
                                     stronger.explanation, evidence_json, repeat["id"]))
                         cached = dict(repeat)
                         cached["risk_score"] = stronger.score

@@ -223,6 +223,8 @@ def test_risk_weighting_and_missing_inputs():
     assert calculate_risk(80, .70, .90) == pytest.approx(80)
     assert calculate_risk(72, None, None) == 72
     assert calculate_risk(0, None, .70) == 30
+    assert calculate_risk(100, 0, 0, {"rule": 10, "anomaly": 90, "forecast": 0}) == pytest.approx(10)
+    assert calculate_risk(100, 1, 0, {"rule": 0, "anomaly": 100, "forecast": 0}) == pytest.approx(100)
     assert calculate_risk(None, None, None) is None
     for value in (float("nan"), float("inf"), -1, 1.01):
         with pytest.raises(ValueError):

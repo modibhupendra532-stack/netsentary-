@@ -104,11 +104,31 @@ Live feature passes read the configured network window and seed baselines/sequen
 
 Run `python run_netsentry.py --detect` on saved vectors, or add `--features` to refresh them first. During capture, detection runs after the queues drain. `detection.enabled` opts in at startup. The independent `rules_enabled` and `anomaly_model_enabled` switches select the engines.
 
-Five rules check port probing, periodic external connections, DNS tunneling indicators, unusually large external uploads and internal administrative fan-out. Evidence records feature and flow IDs, measurements and thresholds. PID and process creation time distinguish process identities. Legitimate administration, backups and scheduled connections can resemble these patterns.
+Evidence records feature and flow IDs, measurements and thresholds. PID and process creation time distinguish process identities. Legitimate administration, backups and scheduled connections can resemble these patterns.
+
+| Rule | Required direction | Meaning |
+|---|---|---|
+| `port_scan` | inbound or outbound | Short SYN flows reach many ports on one peer. |
+| `udp_scan` | inbound or outbound | Small UDP datagrams reach many ports on one peer. |
+| `brute_force` | inbound or outbound | Many connections hit one login service on one peer. |
+| `c2_beaconing` | outbound | One process opens small external connections at regular intervals. |
+| `dns_tunneling` | outbound | Many distinct, long DNS labels share one parent domain. |
+| `data_exfiltration` | outbound | External upload volume exceeds the host baseline and return traffic. |
+| `lateral_movement` | outbound or reverse-confirmed inbound | Administrative traffic reaches several internal peers under one process. |
 
 Isolation Forest uses at least 64 prior eligible vectors per host. Training and calibration precede the scored window. A model alert needs two disjoint outlying windows with substantial increases in multiple measurements. Cold-start or incomplete vectors can remain unscored. The learned baseline can contain previously undetected abnormal activity.
 
 Replay preserves alert IDs and groups repeat findings by scope over five minutes. Superseded detector alerts retain their evidence with a withdrawn status. To inspect active detection alerts, filter `alerts` by `json_extract(evidence_json,'$[0].source')='netsentry.detect.v1'` and `json_extract(evidence_json,'$[0].state')='active'`.
+
+## Known limitations
+
+- NetSentry is lab-validated only; it is not a substitute for a managed security service.
+- Forecasting requires labelled recordings and is experimental.
+- Capture and prevention require Windows administrator context where applicable, plus Npcap for Scapy capture.
+- Docker only initializes the SQLite database.
+- It is designed for one monitored endpoint.
+- The local API is unauthenticated.
+- SQLite storage is not encrypted.
 
 ## Configuration
 

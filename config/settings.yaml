@@ -87,6 +87,12 @@ forecasting:
   asset_sensitivity: {}
   live_interval_seconds: 30   # How often --live refreshes forecasts
 
+risk:
+  weights:
+    rule: 40
+    anomaly: 30
+    forecast: 30   # How often --live refreshes forecasts
+
 prevention:
   mode: monitor-only
   require_approval: true

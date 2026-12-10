@@ -10,10 +10,12 @@ from time import time_ns
 
 from .database import connect, write_transaction
 from .forecast import MODEL_VERSION, POLICIES, classify
+from .settings import load_settings
+from .severity import severity_for
 from .storage import RISK_SOURCE, split_risk_evidence
 
 LOG = logging.getLogger(__name__)
-WEIGHTS = {"rule": 40, "anomaly": 30, "forecast": 30}
+DEFAULT_WEIGHTS = {"rule": 40.0, "anomaly": 30.0, "forecast": 30.0}
 
 
 class RiskError(RuntimeError):
@@ -37,27 +39,19 @@ def _number(value: float, maximum: int) -> float:
     return float(value)
 
 
-def severity_for(score: float) -> str:
-    """Map the stored 0-100 score to the configured project severity bands."""
-    score = _number(score, 100)
-    if score >= 90:
-        return "critical"
-    if score >= 70:
-        return "high"
-    return "medium" if score >= 40 else "low"
-
-
 def calculate_risk(rule_score: float | None, anomaly_score: float | None,
-                   forecast_probability: float | None) -> float | None:
+                   forecast_probability: float | None,
+                   weights: dict[str, float] | None = None) -> float | None:
     """Combine rule points (0-100) and model values (0-1), weighting only measured inputs."""
+    weights = DEFAULT_WEIGHTS if weights is None else weights
     values = {"rule": rule_score, "anomaly": anomaly_score, "forecast": forecast_probability}
     total = weight = 0.0
     for source, value in values.items():
         if value is not None:
             maximum = 100 if source == "rule" else 1
             points = _number(value, maximum) * (100 / maximum)
-            weight += WEIGHTS[source]
-            total += WEIGHTS[source] * points
+            weight += weights[source]
+            total += weights[source] * points
     return round(total / weight, 6) if weight else None
 
 
@@ -126,7 +120,8 @@ def _detection_signal(row: sqlite3.Row, evidence: list[dict], raw: dict) -> tupl
 
 
 def _store_anchor(db: sqlite3.Connection, fid: int, alerts: list[sqlite3.Row],
-                  forecast: Signal | None, standalone: sqlite3.Row | None, stats: RiskStats) -> None:
+                  forecast: Signal | None, standalone: sqlite3.Row | None, stats: RiskStats,
+                  weights: dict[str, float]) -> None:
     """Update original detection alerts, or maintain a single forecast-only alert at this anchor."""
     sources: dict[str, Signal] = {}
     targets = []
@@ -141,14 +136,15 @@ def _store_anchor(db: sqlite3.Connection, fid: int, alerts: list[sqlite3.Row],
         sources["forecast"] = forecast
     if sources:
         values = {key: signal.value for key, signal in sources.items()}
-        score = calculate_risk(values.get("rule"), values.get("anomaly"), values.get("forecast"))
+        score = calculate_risk(values.get("rule"), values.get("anomaly"),
+                               values.get("forecast"), weights)
         assert score is not None
         severity = severity_for(score)
-        total_weight = sum(WEIGHTS[key] for key in sources)
+        total_weight = sum(weights[key] for key in sources)
         components = {key: {"id": s.id, "name": s.name, "value": s.value,
-                            "effective_weight": WEIGHTS[key] / total_weight} for key, s in sources.items()}
-        reasons = " ".join(sources[key].reason for key in WEIGHTS if key in sources)
-        parts = ", ".join(f"{key} {WEIGHTS[key] / total_weight:.1%}" for key in WEIGHTS if key in sources)
+                            "effective_weight": weights[key] / total_weight} for key, s in sources.items()}
+        reasons = " ".join(sources[key].reason for key in weights if key in sources)
+        parts = ", ".join(f"{key} {weights[key] / total_weight:.1%}" for key in weights if key in sources)
         explanation = f"{reasons} Applied weights ({parts}) give {score:g}/100 ({severity})."
         header = {"source": RISK_SOURCE, "state": "active", "components": components}
         primary = forecast.id if forecast else None
@@ -185,9 +181,10 @@ def _store_anchor(db: sqlite3.Connection, fid: int, alerts: list[sqlite3.Row],
             stats.withdrawn += 1
 
 
-def run_risk_scoring(database_path: str | Path) -> RiskStats:
+def run_risk_scoring(database_path: str | Path, weights: dict[str, float] | None = None) -> RiskStats:
     """Atomically score saved detections and forecasts, preserving alert IDs on replay."""
     try:
+        weights = load_settings().risk.weights if weights is None else weights
         with connect(database_path) as db, write_transaction(db):
             db.execute("BEGIN IMMEDIATE")
             alerts, primary = _detections(db), _primary_forecasts(db)
@@ -195,7 +192,8 @@ def run_risk_scoring(database_path: str | Path) -> RiskStats:
                 "SELECT * FROM alerts WHERE json_extract(evidence_json,'$[0].source')=?", (RISK_SOURCE,))}
             stats = RiskStats()
             for fid in sorted(alerts.keys() | primary.keys() | standalone.keys()):
-                _store_anchor(db, fid, alerts.get(fid, []), primary.get(fid), standalone.get(fid), stats)
+                _store_anchor(db, fid, alerts.get(fid, []), primary.get(fid),
+                              standalone.get(fid), stats, weights)
             return stats
     except RiskError:
         LOG.error("Inconsistent persisted risk inputs")

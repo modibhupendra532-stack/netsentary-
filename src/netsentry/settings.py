@@ -1,6 +1,7 @@
 """Load and validate NetSentry's typed YAML configuration."""
 
 import os
+import math
 from ipaddress import ip_address
 from dataclasses import MISSING, dataclass, field, fields
 from pathlib import Path
@@ -72,6 +73,26 @@ class DetectionSettings:
 
 
 @dataclass(frozen=True)
+class RiskSettings:
+    weights: dict[str, float] = field(default_factory=lambda: {
+        "rule": 40.0, "anomaly": 30.0, "forecast": 30.0,
+    })
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.weights, dict):
+            raise SettingsError("risk.weights must be an object")
+        allowed = {"rule", "anomaly", "forecast"}
+        unknown = set(self.weights) - allowed
+        if unknown:
+            raise SettingsError("Unknown risk weight(s): " + ", ".join(sorted(unknown)))
+        for value in self.weights.values():
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise SettingsError("Risk weights must be non-negative numbers")
+        if sum(self.weights.values()) <= 0:
+            raise SettingsError("Risk weights must have a positive sum")
+
+
+@dataclass(frozen=True)
 class ForecastSettings:
     enabled: bool
     sequence_length: int
@@ -135,6 +156,7 @@ class Settings:
     correlation: CorrelationSettings
     detection: DetectionSettings
     forecasting: ForecastSettings
+    risk: RiskSettings
     prevention: PreventionSettings
     dashboard: DashboardSettings
     logging: LoggingSettings
@@ -190,6 +212,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
     try:
         if not isinstance(document, dict):
             raise SettingsError("top level must be a mapping")
+        document.setdefault("risk", {})
         sections = {field.name: _section(document, field.name, field.type, config_file.parent)
                     for field in fields(Settings)}
         unknown = document.keys() - sections.keys()
