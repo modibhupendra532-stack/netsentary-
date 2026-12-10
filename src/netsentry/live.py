@@ -63,7 +63,9 @@ def follow_forecasts(path: Path, forecasting, labels: Path | None, stop: Event) 
         try:
             stats = run_forecasting(path, sequence_length=forecasting.sequence_length,
                                     horizon_seconds=forecasting.horizon_seconds, labels=labels,
-                                    asset_sensitivity=forecasting.asset_sensitivity, live=True)
+                                    asset_sensitivity=forecasting.asset_sensitivity, live=True,
+                                    model_dir=getattr(forecasting, "model_dir", None),
+                                    retrain_minutes=getattr(forecasting, "retrain_minutes", None))
             run_risk_scoring(path)
             LOG.info("Live forecast: hosts=%d next_events=%d horizon_risks=%d active=%d", stats.hosts,
                      stats.next_events, stats.horizon_risks, stats.active)

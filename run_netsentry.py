@@ -98,7 +98,9 @@ def _finish(settings: Settings, *, reconcile: bool, features: bool, detect: bool
         try:
             stats = run_forecasting(settings.database.path, sequence_length=config.sequence_length,
                                     horizon_seconds=config.horizon_seconds, labels=labels,
-                                    asset_sensitivity=config.asset_sensitivity)
+                                    asset_sensitivity=config.asset_sensitivity,
+                                    model_dir=config.model_dir,
+                                    retrain_minutes=config.retrain_minutes)
         except ForecastError as exc:
             print(f"Forecasting failed: {exc}", file=sys.stderr)
             return 1

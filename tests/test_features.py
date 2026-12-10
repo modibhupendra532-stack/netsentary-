@@ -305,6 +305,105 @@ def test_forecast_reuses_fitted_model_for_unchanged_training(monkeypatch):
     assert second == first
 
 
+def test_persisted_forecast_model_reloads_without_retraining(path, tmp_path, monkeypatch):
+    from sklearn.ensemble import RandomForestClassifier
+
+    with connect(path) as db:
+        store_observations(db, "a", "if0", [
+            replace(packet(100_000 + index * 20_000, port=1000 + index % 20, flags=2),
+                    http_method="GET" if index % 2 else None)
+            for index in range(95)
+        ])
+    correlate_events(path, 5)
+    build_feature_vectors(path)
+    original_fit = RandomForestClassifier.fit
+    calls = 0
+
+    def counted_fit(model, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original_fit(model, *args, **kwargs)
+
+    monkeypatch.setattr(RandomForestClassifier, "fit", counted_fit)
+    model_dir = tmp_path / "models"
+    first = run_forecasting(path, sequence_length=16, model_dir=model_dir)
+    second = run_forecasting(path, sequence_length=16, model_dir=model_dir)
+
+    assert first.inserted >= 1
+    assert calls == 1
+    assert second.unchanged >= 1
+
+
+@pytest.mark.parametrize("trigger", ["labels", "expired", "corrupt", "version"])
+def test_persisted_forecast_model_retrains_for_invalidations(path, tmp_path, monkeypatch, trigger):
+    from sklearn.ensemble import RandomForestClassifier
+
+    with connect(path) as db:
+        store_observations(db, "a", "if0", [
+            replace(packet(100_000 + index * 20_000, port=1000 + index % 20, flags=2),
+                    http_method="GET" if index % 2 else None)
+            for index in range(95)
+        ])
+    correlate_events(path, 5)
+    build_feature_vectors(path)
+    model_dir = tmp_path / "models"
+    first_fit = RandomForestClassifier.fit
+    calls = 0
+
+    def counted_fit(model, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return first_fit(model, *args, **kwargs)
+
+    monkeypatch.setattr(RandomForestClassifier, "fit", counted_fit)
+    labels = tmp_path / "labels.json"
+    if trigger == "labels":
+        labels.write_text(json.dumps({"recordings": []}), encoding="utf-8")
+    first = run_forecasting(path, sequence_length=16, model_dir=model_dir,
+                            labels=labels if trigger == "labels" else None)
+    assert calls == 1
+
+    if trigger == "labels":
+        labels.write_text(json.dumps({"recordings": [{
+            "host_id": "a", "start_ms": 0, "end_ms": 200_000,
+            "observed_risks": ["port_scan"], "events": [],
+        }]}), encoding="utf-8")
+    elif trigger == "expired":
+        metadata = next(model_dir.glob("*.json"))
+        data = json.loads(metadata.read_text(encoding="utf-8"))
+        data["trained_at"] = 0
+        metadata.write_text(json.dumps(data), encoding="utf-8")
+    elif trigger == "corrupt":
+        next(model_dir.glob("*.joblib")).write_bytes(b"not-a-joblib-model")
+    else:
+        metadata = next(model_dir.glob("*.json"))
+        data = json.loads(metadata.read_text(encoding="utf-8"))
+        data["sklearn_version"] = "0.0-invalid"
+        metadata.write_text(json.dumps(data), encoding="utf-8")
+
+    second = run_forecasting(path, sequence_length=16, model_dir=model_dir,
+                             retrain_minutes=1 if trigger == "expired" else 60,
+                             labels=labels if trigger == "labels" else None)
+    assert calls == 2
+    assert second.hosts == 1
+
+
+def test_live_and_batch_forecasting_persistence_predictions_match(path, tmp_path):
+    with connect(path) as db:
+        store_observations(db, "a", "if0", [
+            replace(packet(100_000 + index * 20_000, port=1000 + index % 20, flags=2),
+                    http_method="GET" if index % 2 else None)
+            for index in range(95)
+        ])
+    correlate_events(path, 5)
+    build_feature_vectors(path)
+    model_dir = tmp_path / "models"
+    live = run_forecasting(path, sequence_length=16, live=True, model_dir=model_dir)
+    batch = run_forecasting(path, sequence_length=16, live=False, model_dir=model_dir)
+    assert live.hosts == batch.hosts == 1
+    assert live.updated == batch.updated
+
+
 def test_forecast_horizon_edges_and_annotation_coverage(tmp_path):
     recording = Recording("a", 100, 1_000_100, {"port_scan": (100, 600_101), "dns_tunneling": ()})
     assert recording.target("port_scan", 100) == 0

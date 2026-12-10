@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import sqlite3
+import time
 from bisect import bisect_right
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
@@ -272,10 +273,17 @@ def rank_primary(predictions: list[Prediction]) -> None:
             prediction.details["is_primary"] = prediction is primary
 
 
-def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor) -> dict:
+def _model_paths(model_dir: Path, model_name: str) -> tuple[Path, Path]:
+    return model_dir / f"{model_name}.joblib", model_dir / f"{model_name}.json"
+
+
+def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
+                  model_name: str | None = None, model_dir: Path | None = None,
+                  labels_sha: str = "none", retrain_minutes: int = 60) -> dict:
     """Fit an independent forest and its encoder only on the supplied historical examples."""
     if len(examples) < MIN_EXAMPLES or len({label for _, label in examples}) < 2:
         return {}
+    from sklearn import __version__ as sklearn_version
     from sklearn.ensemble import RandomForestClassifier
     from sklearn.feature_extraction import DictVectorizer
     digest = hashlib.sha256()
@@ -285,31 +293,94 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor) -> d
         digest.update(len(encoded).to_bytes(8, "big"))
         digest.update(encoded)
     signature = digest.hexdigest()
-    with _FIT_CACHE_LOCK:
-        fitted = _FIT_CACHE.get(signature)
-        if fitted is not None:
-            _FIT_CACHE.move_to_end(signature)
+    fitted = None
+    needs_fit = True
+    if model_dir is not None and model_name is not None:
+        model_dir = Path(model_dir)
+        model_path, metadata_path = _model_paths(model_dir, model_name)
+        try:
+            if model_path.exists() and metadata_path.exists():
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                age_ms = time.time_ns() // 1_000_000 - metadata["trained_at"]
+                valid = (
+                    metadata["labels_sha"] == labels_sha
+                    and age_ms <= retrain_minutes * 60_000
+                    and metadata["sklearn_version"] == sklearn_version
+                    and metadata["schema_version"] == SCHEMA_VERSION
+                    and metadata["model_version"] == MODEL_VERSION
+                    and metadata.get("joblib_sha256") == hashlib.sha256(model_path.read_bytes()).hexdigest()
+                )
+                if valid:
+                    with _FIT_CACHE_LOCK:
+                        fitted = _FIT_CACHE.get(signature)
+                        if fitted is not None:
+                            _FIT_CACHE.move_to_end(signature)
+                    if fitted is None:
+                        import joblib
+                        fitted = joblib.load(model_path)
+                    needs_fit = False
+        except Exception as exc:
+            LOG.warning("Could not load saved forecast model %s (%s); retraining",
+                        model_name, type(exc).__name__)
+            fitted = None
+            needs_fit = True
+    else:
+        with _FIT_CACHE_LOCK:
+            fitted = _FIT_CACHE.get(signature)
+            if fitted is not None:
+                _FIT_CACHE.move_to_end(signature)
+                needs_fit = False
     if fitted is None:
         encoder = DictVectorizer()
         inputs = encoder.fit_transform([row.inputs for row, _ in examples])
         model = RandomForestClassifier(n_estimators=96, min_samples_leaf=2, random_state=42, n_jobs=1)
         model.fit(inputs, [label for _, label in examples])
         fitted = (encoder, model)
-        with _FIT_CACHE_LOCK:
-            existing = _FIT_CACHE.get(signature)
-            if existing is not None:
-                fitted = existing
-                _FIT_CACHE.move_to_end(signature)
-            else:
+        if model_dir is not None and model_name is not None:
+            import joblib
+            model_dir.mkdir(parents=True, exist_ok=True)
+            model_path, metadata_path = _model_paths(model_dir, model_name)
+            joblib.dump(fitted, model_path)
+            joblib_sha = hashlib.sha256(model_path.read_bytes()).hexdigest()
+            class_counts = {}
+            for _, label in examples:
+                name = str(label)
+                class_counts[name] = class_counts.get(name, 0) + 1
+            metadata = {
+                "trained_at": time.time_ns() // 1_000_000,
+                "number_of_examples": len(examples),
+                "class_counts": class_counts,
+                "labels_sha256": labels_sha,
+                "labels_sha": labels_sha,
+                "joblib_sha256": joblib_sha,
+                "sklearn_version": sklearn_version,
+                "schema_version": SCHEMA_VERSION,
+                "model_version": MODEL_VERSION,
+            }
+            metadata_path.write_text(json.dumps(metadata, sort_keys=True), encoding="utf-8")
+            with _FIT_CACHE_LOCK:
                 _FIT_CACHE[signature] = fitted
+                _FIT_CACHE.move_to_end(signature)
                 if len(_FIT_CACHE) > _FIT_CACHE_SIZE:
                     _FIT_CACHE.popitem(last=False)
+        else:
+            with _FIT_CACHE_LOCK:
+                existing = _FIT_CACHE.get(signature)
+                if existing is not None:
+                    fitted = existing
+                    _FIT_CACHE.move_to_end(signature)
+                else:
+                    _FIT_CACHE[signature] = fitted
+                    if len(_FIT_CACHE) > _FIT_CACHE_SIZE:
+                        _FIT_CACHE.popitem(last=False)
     encoder, model = fitted
     probabilities = model.predict_proba(encoder.transform([anchor.inputs]))[0]
     return {label.item(): float(value) for label, value in zip(model.classes_, probabilities)}
 
 
-def _predict(rows: list[Anchor], recordings: list[Recording], sensitivity: dict[str, int]) -> list[Prediction]:
+def _predict(rows: list[Anchor], recordings: list[Recording], sensitivity: dict[str, int],
+             model_dir: Path | None = None, labels_sha: str = "none",
+             retrain_minutes: int = 60) -> list[Prediction]:
     """Train on resolved older outcomes, with a temporal gap before the inference window."""
     current = rows[-1]
     cutoff = min(current.start, current.first)
@@ -319,7 +390,8 @@ def _predict(rows: list[Anchor], recordings: list[Recording], sensitivity: dict[
                      if b.at < cutoff and b.at - a.at <= HORIZON_MS
                      and bisect_right(boundaries, a.first) == bisect_right(boundaries, b.at)]
     predictions = []
-    dist = _distribution(next_examples, current)
+    dist = _distribution(next_examples, current, "next_event", model_dir,
+                         labels_sha, retrain_minutes)
     if dist:
         best = min(dist, key=lambda name: (-dist[name], name))
         predictions.append(Prediction("next_event", best, dist[best], "predicted",
@@ -340,7 +412,8 @@ def _predict(rows: list[Anchor], recordings: list[Recording], sensitivity: dict[
             if label is not None:
                 examples[risk].append((row, label))
     for risk, training in examples.items():
-        dist = _distribution(training, current)
+        dist = _distribution(training, current, f"risk_{risk}", model_dir,
+                             labels_sha, retrain_minutes)
         if not dist:
             continue
         signals = current.signals.get(risk, [])
@@ -410,7 +483,8 @@ def _persist(db: sqlite3.Connection, anchor: Anchor, predictions: list[Predictio
 
 def run_forecasting(database_path: Path | str, *, sequence_length: int = 20, horizon_seconds: int = 600,
                     labels: Path | None = None, asset_sensitivity: dict[str, dict[str, int]] | None = None,
-                    live: bool = False) -> ForecastStats:
+                    live: bool = False, model_dir: Path | str | None = None,
+                    retrain_minutes: int | None = None) -> ForecastStats:
     """Forecast once per latest complete host sequence. Unlabeled risks abstain.
 
     A live run happens while collectors keep writing, so it does not require a stable snapshot.
@@ -420,6 +494,17 @@ def run_forecasting(database_path: Path | str, *, sequence_length: int = 20, hor
         raise ForecastError("Forecasting requires a positive sequence length and a 600-second horizon.")
     recordings = load_recordings(labels) if labels is not None else []
     assets = asset_sensitivity or {}
+    if model_dir is None or retrain_minutes is None:
+        from .settings import load_settings
+        forecast_settings = load_settings().forecasting
+        model_dir = forecast_settings.model_dir if model_dir is None else model_dir
+        retrain_minutes = forecast_settings.retrain_minutes if retrain_minutes is None else retrain_minutes
+    model_dir = Path(model_dir)
+    if not model_dir.is_absolute():
+        model_dir = model_dir.resolve()
+    labels_sha = "none"
+    if labels is not None:
+        labels_sha = hashlib.sha256(labels.read_bytes()).hexdigest()
     try:
         with connect(database_path) as db:
             with db:
@@ -430,7 +515,8 @@ def run_forecasting(database_path: Path | str, *, sequence_length: int = 20, hor
             for host, rows in hosts.items():
                 if rows:
                     history = [rec for rec in recordings if rec.host == host]
-                    predictions = _predict(rows, history, assets.get(host, {}))
+                    predictions = _predict(rows, history, assets.get(host, {}),
+                                           model_dir, labels_sha, retrain_minutes)
                     results.append((rows[-1], predictions, bool(history)))
             stats = ForecastStats(hosts=len(hosts))
             with write_transaction(db):
