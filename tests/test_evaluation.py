@@ -127,9 +127,11 @@ def test_run_evaluation_end_to_end_on_synthetic_database(tmp_path):
 def make_real_pipeline_evaluation_db(tmp_path, control=False):
     db = tmp_path / ("control.db" if control else "separable.db")
     initialize_database(db)
-    starts = [100_000 + index * 2_500_000 for index in range(24)]
+    starts = [100_000 + index * 3_500_000 for index in range(24)]
     rng = random.Random(314159)
-    labels_by_recording = [rng.choice((0, 1)) for _ in starts]
+    labels_by_recording = [index % 2 for index in range(len(starts))]
+    if control:
+        rng.shuffle(labels_by_recording)
     if control:
         assert 3 <= sum(labels_by_recording[:12]) <= 9
         assert 3 <= sum(labels_by_recording[12:]) <= 9
@@ -144,21 +146,21 @@ def make_real_pipeline_evaluation_db(tmp_path, control=False):
                                      "10.0.0.1", 80 + step % 2, "TCP",
                                      60, "outbound", 2))
         # Learnable precursor: rising SYN-only destination-port diversity.
-        positive = True
-        for step in range(30):
-            stamp = event - 300_000 + step * 10_000
-            ports = 1000 + step if positive else 80 + step % 2
-            items.append(Observation(stamp, "10.0.0.2", 4200 + step,
-                                     "10.0.0.1", ports, "TCP", 60,
-                                     "outbound", 2))
+        positive = True if control else index % 2 == 1
+        for minute in range(10):
+            for step in range(30):
+                stamp = event - 600_000 + minute * 60_000 + step * 1_000
+                ports = 10_000 + minute * 100 + step if positive else 80 + step % 2
+                items.append(Observation(stamp, "10.0.0.2", 4200 + step,
+                                         "10.0.0.1", ports, "TCP", 60,
+                                         "outbound", 2))
         recordings.append({
             "host_id": "a",
             "start_ms": start,
-            "end_ms": start + 1_700_000,
+            "end_ms": start + 2_500_000,
             "observed_risks": ["port_scan"],
             "events": ([{"at_ms": event, "risk": "port_scan"}]
-                       if (labels_by_recording[index] == 1 if control else index % 2 == 1)
-                       else []),
+                       if labels_by_recording[index] == 1 else []),
         })
     with connect(db) as connection:
         store_observations(connection, "a", "if0", items)
@@ -199,11 +201,20 @@ def test_real_pipeline_separable_and_control(tmp_path, control):
     report = evaluate_models(dataset, model_dir, host="a")["port_scan"]
     if not control:
         assert report["status"] == "evaluated"
+        assert report["precision"] >= 0.8
+        assert report["recall"] >= 0.8
         better = max(report["baseline_always_negative"]["f1"],
-                     report["baseline_training_positive_rate"]["f1"])
+                     report["baseline_training_positive_rate"]["f1"],
+                     report["baseline_always_positive"]["f1"])
         assert report["f1"] >= better + 0.20
+        assert report["beats_all_baselines"]
     else:
         assert report["status"] == "evaluated"
+        test_positive_rate = sum(y for _, y in port["test"]) / len(port["test"])
+        assert 0.2 <= test_positive_rate <= 0.8
+        assert report["precision"] <= test_positive_rate + 0.15
         better = max(report["baseline_always_negative"]["f1"],
-                     report["baseline_training_positive_rate"]["f1"])
+                     report["baseline_training_positive_rate"]["f1"],
+                     report["baseline_always_positive"]["f1"])
+        assert better > 0
         assert report["f1"] <= better + 0.10

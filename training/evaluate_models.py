@@ -77,6 +77,7 @@ def evaluate_models(dataset, model_dir=None, host: str | None = None) -> dict:
         negative = [0 for _ in y_test]
         positive_rate = sum(y_train) / len(y_train)
         positive = [int(positive_rate >= 0.5) for _ in y_test]
+        always_positive = [1 for _ in y_test]
         baseline_negative = {
             "precision": precision_score(y_test, negative, zero_division=0),
             "recall": recall_score(y_test, negative, zero_division=0),
@@ -86,6 +87,11 @@ def evaluate_models(dataset, model_dir=None, host: str | None = None) -> dict:
             "precision": precision_score(y_test, positive, zero_division=0),
             "recall": recall_score(y_test, positive, zero_division=0),
             "f1": f1_score(y_test, positive, zero_division=0),
+        }
+        baseline_always_positive = {
+            "precision": precision_score(y_test, always_positive, zero_division=0),
+            "recall": recall_score(y_test, always_positive, zero_division=0),
+            "f1": f1_score(y_test, always_positive, zero_division=0),
         }
         importances = getattr(model, "feature_importances_", None)
         feature_importances = ([
@@ -106,9 +112,15 @@ def evaluate_models(dataset, model_dir=None, host: str | None = None) -> dict:
             "feature_importances": feature_importances,
             "baseline_always_negative": baseline_negative,
             "baseline_training_positive_rate": baseline_positive,
+            "baseline_always_positive": baseline_always_positive,
             "positive_training_rate": positive_rate,
         }
         model_f1 = f1
         results[risk]["beats_always_negative"] = model_f1 > baseline_negative["f1"]
         results[risk]["beats_training_positive_rate"] = model_f1 > baseline_positive["f1"]
+        results[risk]["beats_always_positive"] = model_f1 > baseline_always_positive["f1"]
+        results[risk]["beats_all_baselines"] = all(
+            model_f1 > baseline["f1"]
+            for baseline in (baseline_negative, baseline_positive, baseline_always_positive)
+        )
     return results

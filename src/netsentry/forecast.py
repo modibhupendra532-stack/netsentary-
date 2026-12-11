@@ -333,6 +333,7 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
                   labels_sha: str = "none", retrain_minutes: int = 60,
                   host: str | None = None, load_only: bool = False) -> dict:
     """Fit an independent forest and its encoder only on the supplied historical examples."""
+    from sklearn import __version__ as sklearn_version
     if not load_only and (len(examples) < MIN_EXAMPLES or len({label for _, label in examples}) < 2):
         if model_dir is not None and model_name is not None and host is not None:
             model_dir.mkdir(parents=True, exist_ok=True)
@@ -342,13 +343,12 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
                 "untrainable": True,
                 "host": host,
                 "labels_sha256": labels_sha,
-                "sklearn_version": __import__("sklearn").__version__,
+                "sklearn_version": sklearn_version,
                 "schema_version": SCHEMA_VERSION,
                 "model_version": MODEL_VERSION,
             }
             metadata_path.write_text(json.dumps(metadata, sort_keys=True), encoding="utf-8")
         return {}
-    from sklearn import __version__ as sklearn_version
     from sklearn.ensemble import RandomForestClassifier
     from sklearn.feature_extraction import DictVectorizer
     if load_only:
