@@ -62,7 +62,6 @@ def train_models(database_path, labels_path, model_dir,
             "schema_version": SCHEMA_VERSION,
             "model_version": MODEL_VERSION,
             "host": host,
-            "host": host,
         }
         metadata_path.write_text(json.dumps(metadata, sort_keys=True), encoding="utf-8")
         trained[risk] = "trained"

@@ -320,7 +320,11 @@ def _safe_host_name(host: str) -> str:
 
 
 def _model_paths(model_dir: Path, model_name: str, host: str | None = None) -> tuple[Path, Path]:
-    name = f"{model_name}_{_safe_host_name(host)}" if host is not None else model_name
+    safe_host = _safe_host_name(host) if host is not None else None
+    if safe_host and model_name.startswith("risk_"):
+        name = f"risk_{safe_host}_{model_name.removeprefix('risk_')}"
+    else:
+        name = f"{model_name}_{safe_host}" if safe_host else model_name
     return model_dir / f"{name}.joblib", model_dir / f"{name}.json"
 
 
@@ -330,10 +334,43 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
                   host: str | None = None, load_only: bool = False) -> dict:
     """Fit an independent forest and its encoder only on the supplied historical examples."""
     if not load_only and (len(examples) < MIN_EXAMPLES or len({label for _, label in examples}) < 2):
+        if model_dir is not None and model_name is not None and host is not None:
+            model_dir.mkdir(parents=True, exist_ok=True)
+            _, metadata_path = _model_paths(model_dir, model_name, host)
+            metadata = {
+                "trained_at": time.time_ns() // 1_000_000,
+                "untrainable": True,
+                "host": host,
+                "labels_sha256": labels_sha,
+                "sklearn_version": __import__("sklearn").__version__,
+                "schema_version": SCHEMA_VERSION,
+                "model_version": MODEL_VERSION,
+            }
+            metadata_path.write_text(json.dumps(metadata, sort_keys=True), encoding="utf-8")
         return {}
     from sklearn import __version__ as sklearn_version
     from sklearn.ensemble import RandomForestClassifier
     from sklearn.feature_extraction import DictVectorizer
+    if load_only:
+        state = _saved_model_state(model_dir, host, model_name, labels_sha, retrain_minutes)
+        if state != "valid":
+            return {}
+        model_path, _ = _model_paths(model_dir, model_name, host)
+        cache_key = f"saved:{host}:{model_name}:{model_path.stat().st_mtime_ns}"
+        with _FIT_CACHE_LOCK:
+            fitted = _FIT_CACHE.get(cache_key)
+            if fitted is not None:
+                _FIT_CACHE.move_to_end(cache_key)
+        if fitted is None:
+            import joblib
+            fitted = joblib.load(model_path)
+            with _FIT_CACHE_LOCK:
+                _FIT_CACHE[cache_key] = fitted
+                if len(_FIT_CACHE) > _FIT_CACHE_SIZE:
+                    _FIT_CACHE.popitem(last=False)
+        encoder, model = fitted
+        probabilities = model.predict_proba(encoder.transform([anchor.inputs]))[0]
+        return {label.item(): float(value) for label, value in zip(model.classes_, probabilities)}
     digest = hashlib.sha256()
     for row, label in examples:
         encoded = json.dumps((row.inputs, label), sort_keys=True, allow_nan=False,
@@ -483,69 +520,41 @@ def _predict(rows: list[Anchor], recordings: list[Recording], sensitivity: dict[
     return predictions
 
 
-def _predict_saved(host: str, rows: list[Anchor], recordings: list[Recording],
-                   sensitivity: dict[str, int], model_dir: Path,
-                   labels_sha: str, retrain_minutes: int) -> list[Prediction]:
-    """Predict through valid saved models without rebuilding training examples."""
-    if not rows:
-        return []
-    current = rows[-1]
-    cutoff = min(current.start, current.first)
-    predictions = []
-    dist = _distribution([], current, "next_event", model_dir, labels_sha,
-                         retrain_minutes, host, load_only=True)
-    if dist:
-        best = min(dist, key=lambda name: (-dist[name], name))
-        predictions.append(Prediction("next_event", best, dist[best], "predicted",
-                                      {"probabilities": dist, "training_examples": 0}))
-    for rec in recordings:
-        if rec.host != host:
-            continue
-        for risk in rec.times:
-            model_name = f"risk_{risk}"
-            dist = _distribution([], current, model_name, model_dir, labels_sha,
-                                 retrain_minutes, host, load_only=True)
-            if not dist:
-                continue
-            signals = current.signals.get(risk, [])
-            asset = sensitivity.get(risk, sensitivity.get("*", 40))
-            status, score = classify(risk, dist[1], signals, asset)
-            policy = POLICIES[risk]
-            predictions.append(Prediction("horizon_risk", risk, dist[1], status, {
-                "signals": signals, "minimum_evidence": policy.minimum,
-                "minimum_probability": policy.probability,
-                "evidence_strength": min(100, 100 * len(set(signals)) / policy.families),
-                "base_priority": policy.impact, "asset_sensitivity": asset,
-                "priority_score": score, "training_examples": 0,
-                "positive_examples": 0, "horizon_end_ms": current.at + HORIZON_MS,
-            }))
-    rank_primary(predictions)
-    for prediction in predictions:
-        prediction.details.update(as_of_ms=current.at, training_cutoff_exclusive_ms=cutoff)
-    return predictions
-
-
-def _saved_model_valid(model_dir: Path, host: str, model_name: str,
-                       labels_sha: str, retrain_minutes: int) -> bool:
+def _saved_model_state(model_dir: Path, host: str, model_name: str,
+                       labels_sha: str, retrain_minutes: int) -> str:
     model_path, metadata_path = _model_paths(model_dir, model_name, host)
-    if not model_path.exists() or not metadata_path.exists():
-        return False
+    if not metadata_path.exists():
+        return "missing"
     try:
         from sklearn import __version__ as sklearn_version
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
         if metadata.get("host") != host:
-            return False
+            return "missing"
         age_ms = time.time_ns() // 1_000_000 - metadata["trained_at"]
-        return (
+        valid = (
             metadata.get("labels_sha256", metadata.get("labels_sha")) == labels_sha
             and age_ms <= retrain_minutes * 60_000
             and metadata["sklearn_version"] == sklearn_version
             and metadata["schema_version"] == SCHEMA_VERSION
             and metadata["model_version"] == MODEL_VERSION
-            and metadata.get("joblib_sha256") == hashlib.sha256(model_path.read_bytes()).hexdigest()
         )
+        if not valid:
+            return "missing"
+        if metadata.get("untrainable"):
+            return "untrainable"
+        if not model_path.exists():
+            return "missing"
+        if metadata.get("joblib_sha256") != hashlib.sha256(model_path.read_bytes()).hexdigest():
+            return "missing"
+        return "valid"
     except (OSError, KeyError, TypeError, ValueError, EOFError):
-        return False
+        return "missing"
+
+
+def _saved_model_valid(model_dir: Path, host: str, model_name: str,
+                       labels_sha: str, retrain_minutes: int) -> bool:
+    return _saved_model_state(model_dir, host, model_name,
+                              labels_sha, retrain_minutes) in ("valid", "untrainable")
 
 
 def _predict_saved(host: str, rows: list[Anchor], recordings: list[Recording],

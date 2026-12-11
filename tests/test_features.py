@@ -389,6 +389,8 @@ def test_persisted_forecast_model_retrains_for_invalidations(path, tmp_path, mon
 
 
 def test_saved_model_host_mismatch_is_not_loaded(path, tmp_path):
+    import time
+
     with connect(path) as db:
         store_observations(db, "a", "if0", [
             replace(packet(100_000 + index * 20_000, port=1000 + index % 20, flags=2),
@@ -399,13 +401,21 @@ def test_saved_model_host_mismatch_is_not_loaded(path, tmp_path):
     build_feature_vectors(path)
     model_dir = tmp_path / "models"
     run_forecasting(path, sequence_length=16, live=True, model_dir=model_dir)
+    tampered = []
     for metadata_path in model_dir.glob("*.json"):
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
         if "host" in metadata:
+            tampered.append((metadata_path, metadata["trained_at"]))
             metadata["host"] = "different-host"
             metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    assert tampered
+    time.sleep(.002)
     stats = run_forecasting(path, sequence_length=16, live=True, model_dir=model_dir)
     assert stats.hosts == 1
+    for metadata_path, previous_trained_at in tampered:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        assert metadata["host"] == "a"
+        assert metadata["trained_at"] > previous_trained_at
 
 
 def test_live_and_batch_forecasting_persistence_predictions_match(path, tmp_path):
@@ -422,6 +432,89 @@ def test_live_and_batch_forecasting_persistence_predictions_match(path, tmp_path
     batch = run_forecasting(path, sequence_length=16, live=False, model_dir=model_dir)
     assert live.hosts == batch.hosts == 1
     assert live.updated == batch.updated
+
+
+def test_live_forecast_uses_fast_path_with_valid_models(path, tmp_path, monkeypatch):
+    from netsentry import forecast
+
+    with connect(path) as db:
+        store_observations(db, "a", "if0", [
+            replace(packet(100_000 + index * 20_000, port=1000 + index % 20, flags=2),
+                    http_method="GET" if index % 2 else None)
+            for index in range(95)
+        ])
+    correlate_events(path, 5)
+    build_feature_vectors(path)
+    model_dir = tmp_path / "models"
+    run_forecasting(path, sequence_length=16, live=True, model_dir=model_dir)
+
+    full_rebuilds = 0
+    original_anchors = forecast._anchors
+
+    def counted_anchors(*args, **kwargs):
+        nonlocal full_rebuilds
+        if kwargs.get("latest_only") is False:
+            full_rebuilds += 1
+        return original_anchors(*args, **kwargs)
+
+    def fail_predict(*args, **kwargs):
+        raise AssertionError("valid-model fast path rebuilt training examples")
+
+    monkeypatch.setattr(forecast, "_anchors", counted_anchors)
+    monkeypatch.setattr(forecast, "_predict", fail_predict)
+    stats = run_forecasting(path, sequence_length=16, live=True, model_dir=model_dir)
+
+    assert full_rebuilds == 0
+    assert stats.next_events >= 1
+    with connect(path) as db:
+        assert db.execute("SELECT COUNT(*) FROM forecasts").fetchone()[0] >= 1
+
+
+def test_live_forecast_untrainable_marker_uses_fast_path(path, tmp_path, monkeypatch):
+    from netsentry import forecast
+
+    _insert_forecast_history(path)
+    labels = tmp_path / "port-only.json"
+    labels.write_text(json.dumps({"recordings": [
+        {
+            "host_id": "a",
+            "start_ms": 1_000_000 + index * 2_000_000,
+            "end_ms": 2_700_000 + index * 2_000_000,
+            "observed_risks": ["port_scan"],
+            "events": [{
+                "at_ms": 1_500_000 + index * 2_000_000,
+                "risk": "port_scan",
+            }],
+        }
+        for index in range(4)
+    ]}), encoding="utf-8")
+    model_dir = tmp_path / "models"
+    run_forecasting(path, sequence_length=2, live=True, labels=labels,
+                    model_dir=model_dir)
+    marker_path = model_dir / "risk_a_port_scan.json"
+    marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert marker["untrainable"] is True
+    assert marker["host"] == "a"
+
+    full_rebuilds = 0
+    original_anchors = forecast._anchors
+
+    def counted_anchors(*args, **kwargs):
+        nonlocal full_rebuilds
+        if kwargs.get("latest_only") is False:
+            full_rebuilds += 1
+        return original_anchors(*args, **kwargs)
+
+    def fail_predict(*args, **kwargs):
+        raise AssertionError("valid untrainable marker rebuilt training examples")
+
+    monkeypatch.setattr(forecast, "_anchors", counted_anchors)
+    monkeypatch.setattr(forecast, "_predict", fail_predict)
+    stats = run_forecasting(path, sequence_length=2, live=True, labels=labels,
+                            model_dir=model_dir)
+
+    assert full_rebuilds == 0
+    assert stats.hosts == 1
 
 
 def test_forecast_horizon_edges_and_annotation_coverage(tmp_path):
