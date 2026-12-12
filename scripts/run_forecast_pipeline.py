@@ -12,7 +12,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
-from netsentry.forecast import POLICIES, chronological_recording_split, load_recordings
+from netsentry.correlate import correlate_events
+from netsentry.detect import run_detection
+from netsentry.features import build_feature_vectors
+from netsentry.forecast import chronological_recording_split, load_recordings
+from netsentry.settings import load_settings
+from netsentry import tuning
 from training.make_recordings import (DEFAULT_SCENARIO_MAP, RecordingConversionError,
                                       _field, _read_object, convert_recordings)
 from training.run_evaluation import DEFAULT_HORIZONS, evaluate_horizons, parse_horizons
@@ -98,12 +103,20 @@ def run_pipeline(database_path: Path, metadata_dir: Path, ground_truth_dir: Path
                  duration_field: str = "duration_s",
                  success_value: str = "success",
                  scenario_map_path: Path | None = None,
-                 recall_target: float | None = None) -> Path:
+                 recall_target: float | None = None,
+                 config_path: Path | None = None) -> Path:
     """Run conversion and chronological model evaluation against an isolated DB copy."""
     out_dir.mkdir(parents=True, exist_ok=True)
     copied_db = out_dir / "telemetry-copy.db"
     labels_path = out_dir / "recordings.json"
     _copy_database(database_path, copied_db)
+    settings = load_settings(config_path)
+    tuning.configure(settings.detection.thresholds)
+    correlation_seconds = settings.correlation.window_seconds
+    correlate_events(copied_db, correlation_seconds)
+    build_feature_vectors(copied_db, correlation_seconds=correlation_seconds)
+    run_detection(copied_db, rules=settings.detection.rules_enabled,
+                  anomaly=settings.detection.anomaly_model_enabled)
     convert_recordings(
         metadata_dir, ground_truth_dir, host_id,
         clock_offset_s=clock_offset_s,
@@ -162,6 +175,8 @@ def main() -> int:
     parser.add_argument("--duration-field", default="duration_s")
     parser.add_argument("--success-value", default="success")
     parser.add_argument("--scenario-map", type=Path)
+    parser.add_argument("--config", type=Path,
+                        help="NetSentry configuration for correlation window and detection thresholds")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--horizons", type=parse_horizons, default=parse_horizons(DEFAULT_HORIZONS))
     parser.add_argument("--recall-target", type=float,
@@ -175,7 +190,7 @@ def main() -> int:
             time_field=args.time_field, scenario_field=args.scenario_field,
             outcome_field=args.outcome_field, duration_field=args.duration_field,
             success_value=args.success_value, scenario_map_path=args.scenario_map,
-            recall_target=args.recall_target,
+            recall_target=args.recall_target, config_path=args.config,
         )
     except (OSError, sqlite3.Error, RecordingConversionError, ValueError) as exc:
         parser.error(str(exc))

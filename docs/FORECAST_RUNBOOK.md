@@ -34,7 +34,7 @@ The converter defaults to `created_at`, `scenario`, `outcome`, and `duration_s`.
 
 ## Run the offline pipeline
 
-Use the database path from your configuration and the folders containing your real, paired run files. The script first creates a consistent SQLite copy under the output folder; all training and evaluation use the copy and converted labels. Horizon-qualified models are written only under the output folder.
+Use the database path from your configuration and the folders containing your real, paired run files. The script first creates a consistent SQLite copy under the output folder; it rebuilds correlations/features and replays detection on that copy before training and evaluation. Use `--config` if your detector thresholds or correlation window differ from the project defaults. All training and evaluation use the copy and converted labels. Horizon-qualified models are written only under the output folder.
 
 ```powershell
 $MetadataDir = "C:\lab\run-metadata"
