@@ -12,7 +12,8 @@ from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_
 
 def evaluate_models(dataset, model_dir=None, host: str | None = None,
                     horizon_seconds: int | None = None,
-                    with_rule_state: bool = False) -> dict:
+                    with_rule_state: bool = False,
+                    include_predictions: bool = False) -> dict:
     """Report per-risk model and baseline metrics or insufficient-data status."""
     results = {}
     model_dir = Path(model_dir) if model_dir is not None else None
@@ -71,6 +72,7 @@ def evaluate_models(dataset, model_dir=None, host: str | None = None,
             continue
 
         X_test = [features for features, _ in test]
+        X_train = [features for features, _ in train]
         y_pred = model.predict(encoder.transform(X_test))
         y_pred = [int(value) for value in y_pred]
         cm = confusion_matrix(y_test, y_pred, labels=[0, 1]).tolist()
@@ -125,6 +127,15 @@ def evaluate_models(dataset, model_dir=None, host: str | None = None,
             "baseline_always_positive": baseline_always_positive,
             "positive_training_rate": positive_rate,
         }
+        if include_predictions:
+            class_labels = list(model.classes_)
+            positive_index = class_labels.index(1)
+            results[risk]["train_probabilities"] = [
+                float(row[positive_index]) for row in model.predict_proba(encoder.transform(X_train))
+            ]
+            results[risk]["test_probabilities"] = [
+                float(row[positive_index]) for row in model.predict_proba(encoder.transform(X_test))
+            ]
         model_f1 = f1
         results[risk]["beats_always_negative"] = model_f1 > baseline_negative["f1"]
         results[risk]["beats_training_positive_rate"] = model_f1 > baseline_positive["f1"]

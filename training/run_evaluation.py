@@ -10,9 +10,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
-from netsentry.forecast import POLICIES, load_recordings
+from netsentry.forecast import (POLICIES, chronological_recording_split,
+                               load_recordings)
 from training.build_dataset import build_dataset
 from training.evaluate_models import evaluate_models
+from training.lead_time import choose_threshold, recording_lead_time_metrics
 from training.rule_state import persistence_predictions, rule_alert_times
 from training.train_models import train_models
 
@@ -22,7 +24,8 @@ TABLE_FIELDS = (
     "host", "risk", "horizon_s", "rule_state", "train_pos", "test_pos",
     "precision", "recall", "f1",
     "f1_always_negative", "f1_training_rate", "f1_always_positive", "f1_persistence",
-    "verdict",
+    "threshold", "n_events", "warned_early", "warned_late", "missed",
+    "median_lead_time_s", "false_warnings_per_hour", "verdict",
 )
 
 
@@ -55,7 +58,8 @@ def _insufficient_reason(split: dict) -> str:
 
 def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
                       out_dir: Path | str, horizons: list[int],
-                      with_rule_state: bool = False) -> list[dict]:
+                      with_rule_state: bool = False,
+                      recall_target: float | None = None) -> list[dict]:
     """Train and evaluate risk models independently by host and horizon."""
     recordings = load_recordings(Path(labels_path))
     hosts = sorted({recording.host for recording in recordings})
@@ -67,11 +71,16 @@ def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
     alert_times = {host: rule_alert_times(database_path, host) for host in hosts}
     rows = []
     rule_state_modes = (False, True) if with_rule_state else (False,)
+    if recall_target is not None and not 0 <= recall_target <= 1:
+        raise ValueError("recall_target must be between 0 and 1")
 
     for horizon_seconds in horizons:
         if type(horizon_seconds) is not int or horizon_seconds <= 0:
             raise ValueError("Every horizon must be a positive integer number of seconds")
         for host in hosts:
+            host_recordings = [recording for recording in recordings if recording.host == host]
+            _, test_recordings, _, _ = chronological_recording_split(
+                host_recordings, horizon_seconds * 1000)
             for use_rule_state in rule_state_modes:
                 dataset = build_dataset(
                     database_path, labels_path, horizon_seconds=horizon_seconds,
@@ -81,7 +90,7 @@ def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
                     host_id=host, with_rule_state=use_rule_state)
                 reports = evaluate_models(
                     dataset, model_dir, host=host, horizon_seconds=horizon_seconds,
-                    with_rule_state=use_rule_state)
+                    with_rule_state=use_rule_state, include_predictions=True)
                 for risk in POLICIES:
                     split = dataset[risk]
                     report = reports[risk]
@@ -101,6 +110,13 @@ def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
                         "f1_training_rate": None,
                         "f1_always_positive": None,
                         "f1_persistence": None,
+                        "threshold": None,
+                        "n_events": None,
+                        "warned_early": None,
+                        "warned_late": None,
+                        "missed": None,
+                        "median_lead_time_s": None,
+                        "false_warnings_per_hour": None,
                         "verdict": "insufficient data",
                         "status": report["status"],
                         "support": len(split["test"]),
@@ -114,6 +130,16 @@ def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
                         from sklearn.metrics import f1_score
 
                         persistence_f1 = f1_score(y_test, persistence, zero_division=0)
+                        train_probabilities = report["train_probabilities"]
+                        threshold = choose_threshold(
+                            [label for _, label in split["train"]], train_probabilities,
+                            recall_target)
+                        lead_metrics = (
+                            recording_lead_time_metrics(
+                                test_recordings, risk, split["test_timestamps"],
+                                report["test_probabilities"], alert_times[host][risk], threshold)
+                            if threshold is not None else {}
+                        )
                         row.update({
                             "precision": report["precision"],
                             "recall": report["recall"],
@@ -122,8 +148,10 @@ def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
                             "f1_training_rate": report["baseline_training_positive_rate"]["f1"],
                             "f1_always_positive": report["baseline_always_positive"]["f1"],
                             "f1_persistence": persistence_f1,
+                            "threshold": threshold,
                             "reason": None,
                         })
+                        row.update(lead_metrics)
                         baseline_f1s = (
                             row["f1_always_negative"], row["f1_training_rate"],
                             row["f1_always_positive"], persistence_f1,
@@ -173,8 +201,11 @@ def main() -> int:
                         help=f"comma-separated horizons in seconds (default: {DEFAULT_HORIZONS})")
     parser.add_argument("--with-rule-state", action="store_true",
                         help="also report the ablation with causal rule-alert features")
+    parser.add_argument("--recall-target", type=float,
+                        help="choose the highest-precision training threshold meeting this recall (0-1)")
     args = parser.parse_args()
-    evaluate_horizons(args.db, args.labels, args.out, args.horizons, args.with_rule_state)
+    evaluate_horizons(args.db, args.labels, args.out, args.horizons, args.with_rule_state,
+                      args.recall_target)
     return 0
 
 
