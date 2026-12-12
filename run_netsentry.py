@@ -240,7 +240,8 @@ def _run_analyze(settings: Settings, *, forecast: bool, labels: Path | None) -> 
     previous_int = signal.signal(signal.SIGINT, lambda *_: stop.set())
     workers = {}
     try:
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="netsentry-analysis") as pool:
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="netsentry-analysis") as pool:
+            workers["retention"] = pool.submit(follow_retention, path, stop)
             workers["alerts"] = pool.submit(follow_alerts, path, interval, stop)
             if forecast:
                 workers["forecasts"] = pool.submit(
@@ -253,7 +254,9 @@ def _run_analyze(settings: Settings, *, forecast: bool, labels: Path | None) -> 
                         except Exception:
                             logging.exception("Live %s loop stopped unexpectedly; restarting", name)
                         if not stop.is_set():
-                            if name == "alerts":
+                            if name == "retention":
+                                workers[name] = pool.submit(follow_retention, path, stop)
+                            elif name == "alerts":
                                 workers[name] = pool.submit(follow_alerts, path, interval, stop)
                             else:
                                 workers[name] = pool.submit(
