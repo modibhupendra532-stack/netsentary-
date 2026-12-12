@@ -333,11 +333,59 @@ def _model_paths(model_dir: Path, model_name: str, host: str | None = None) -> t
     return model_dir / f"{name}.joblib", model_dir / f"{name}.json"
 
 
+def _top_features(encoder, anchor: Anchor, model_metadata: dict) -> list[dict]:
+    """Rank top three features by importance times absolute deviation from training median."""
+    entries = model_metadata.get("explainability", [])
+    if not entries:
+        return []
+    names = list(encoder.get_feature_names_out())
+    values = encoder.transform([anchor.inputs]).toarray()[0]
+    current = dict(zip(names, values))
+    ranked = []
+    for entry in entries:
+        name = entry["feature"]
+        value = float(current.get(name, 0.0))
+        median_value = float(entry["training_median"])
+        importance = float(entry["importance"])
+        contribution = importance * abs(value - median_value)
+        ranked.append({
+            "feature": name,
+            "importance": importance,
+            "training_median": median_value,
+            "current_value": value,
+            "contribution": contribution,
+        })
+    ranked.sort(key=lambda item: (-item["contribution"], item["feature"]))
+    return ranked[:3]
+
+
+def _explainability_metadata(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
+                             encoder, model) -> dict:
+    """Compute training medians and impurity importances for future saved-model explanations."""
+    import numpy as np
+
+    matrix = encoder.transform([row.inputs for row, _ in examples]).tocsr()
+    names = list(encoder.get_feature_names_out())
+    importances = getattr(model, "feature_importances_", None)
+    if importances is None:
+        return {"explainability": []}
+    entries = []
+    for index, name in enumerate(names):
+        median_value = float(np.median(matrix.getcol(index).toarray().ravel()))
+        entries.append({
+            "feature": name,
+            "importance": float(importances[index]),
+            "training_median": median_value,
+        })
+    return {"explainability": entries}
+
+
 def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
                   model_name: str | None = None, model_dir: Path | None = None,
                   labels_sha: str = "none", retrain_minutes: int = 60,
-                  host: str | None = None, load_only: bool = False) -> dict:
-    """Fit an independent forest and its encoder only on the supplied historical examples."""
+                  host: str | None = None, load_only: bool = False,
+                  explanation_out: list | None = None) -> dict:
+    """Fit on historical examples and attach top features ranked by importance times deviation from the training median."""
     from sklearn import __version__ as sklearn_version
     if not load_only and (len(examples) < MIN_EXAMPLES or len({label for _, label in examples}) < 2):
         if model_dir is not None and model_name is not None and host is not None:
@@ -360,7 +408,8 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
         state = _saved_model_state(model_dir, host, model_name, labels_sha, retrain_minutes)
         if state != "valid":
             return {}
-        model_path, _ = _model_paths(model_dir, model_name, host)
+        model_path, metadata_path = _model_paths(model_dir, model_name, host)
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
         cache_key = f"saved:{host}:{model_name}:{model_path.stat().st_mtime_ns}"
         with _FIT_CACHE_LOCK:
             fitted = _FIT_CACHE.get(cache_key)
@@ -374,6 +423,8 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
                 if len(_FIT_CACHE) > _FIT_CACHE_SIZE:
                     _FIT_CACHE.popitem(last=False)
         encoder, model = fitted
+        if explanation_out is not None:
+            explanation_out.append(_top_features(encoder, anchor, metadata))
         probabilities = model.predict_proba(encoder.transform([anchor.inputs]))[0]
         return {label.item(): float(value) for label, value in zip(model.classes_, probabilities)}
     digest = hashlib.sha256()
@@ -384,6 +435,7 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
         digest.update(encoded)
     signature = digest.hexdigest()
     fitted = None
+    metadata = None
     needs_fit = True
     if model_dir is not None and model_name is not None:
         model_dir = Path(model_dir)
@@ -399,6 +451,7 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
                     and metadata["sklearn_version"] == sklearn_version
                     and metadata["schema_version"] == SCHEMA_VERSION
                     and metadata["model_version"] == MODEL_VERSION
+                    and isinstance(metadata.get("explainability"), list)
                     and metadata.get("joblib_sha256") == hashlib.sha256(model_path.read_bytes()).hexdigest()
                 )
                 if valid:
@@ -427,6 +480,7 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
         model = RandomForestClassifier(n_estimators=96, min_samples_leaf=2, random_state=42, n_jobs=1)
         model.fit(inputs, [label for _, label in examples])
         fitted = (encoder, model)
+        explainability = _explainability_metadata(examples, anchor, encoder, model)
         if model_dir is not None and model_name is not None:
             import joblib
             model_dir.mkdir(parents=True, exist_ok=True)
@@ -448,6 +502,7 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
                 "sklearn_version": sklearn_version,
                 "schema_version": SCHEMA_VERSION,
                 "model_version": MODEL_VERSION,
+                **explainability,
             }
             metadata_path.write_text(json.dumps(metadata, sort_keys=True), encoding="utf-8")
             with _FIT_CACHE_LOCK:
@@ -466,6 +521,18 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
                     if len(_FIT_CACHE) > _FIT_CACHE_SIZE:
                         _FIT_CACHE.popitem(last=False)
     encoder, model = fitted
+    if metadata is None or not isinstance(metadata.get("explainability"), list):
+        explainability = _explainability_metadata(examples, anchor, encoder, model)
+        metadata = explainability
+        if model_dir is not None and model_name is not None:
+            _, metadata_path = _model_paths(Path(model_dir), model_name, host)
+            if metadata_path.exists():
+                saved_metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                saved_metadata.update(explainability)
+                metadata_path.write_text(json.dumps(saved_metadata, sort_keys=True), encoding="utf-8")
+                metadata = saved_metadata
+    if explanation_out is not None:
+        explanation_out.append(_top_features(encoder, anchor, metadata))
     probabilities = model.predict_proba(encoder.transform([anchor.inputs]))[0]
     return {label.item(): float(value) for label, value in zip(model.classes_, probabilities)}
 
@@ -482,12 +549,15 @@ def _predict(rows: list[Anchor], recordings: list[Recording], sensitivity: dict[
                      if b.at < cutoff and b.at - a.at <= HORIZON_MS
                      and bisect_right(boundaries, a.first) == bisect_right(boundaries, b.at)]
     predictions = []
+    next_explanation = []
     dist = _distribution(next_examples, current, "next_event", model_dir,
-                         labels_sha, retrain_minutes, host)
+                         labels_sha, retrain_minutes, host,
+                         explanation_out=next_explanation)
     if dist:
         best = min(dist, key=lambda name: (-dist[name], name))
         predictions.append(Prediction("next_event", best, dist[best], "predicted",
-                                      {"probabilities": dist, "training_examples": len(next_examples)}))
+                                      {"probabilities": dist, "training_examples": len(next_examples),
+                                       "top_features": next_explanation[0] if next_explanation else []}))
     completed = [rec for rec in recordings if rec.end < cutoff]
     examples: dict[str, list] = {risk: [] for risk in POLICIES}
     index = 0
@@ -504,8 +574,10 @@ def _predict(rows: list[Anchor], recordings: list[Recording], sensitivity: dict[
             if label is not None:
                 examples[risk].append((row, label))
     for risk, training in examples.items():
+        risk_explanation = []
         dist = _distribution(training, current, f"risk_{risk}", model_dir,
-                             labels_sha, retrain_minutes, host)
+                             labels_sha, retrain_minutes, host,
+                             explanation_out=risk_explanation)
         if not dist:
             continue
         signals = current.signals.get(risk, [])
@@ -518,6 +590,7 @@ def _predict(rows: list[Anchor], recordings: list[Recording], sensitivity: dict[
             "base_priority": policy.impact, "asset_sensitivity": asset, "priority_score": score,
             "training_examples": len(training), "positive_examples": sum(label for _, label in training),
             "horizon_end_ms": current.at + HORIZON_MS,
+            "top_features": risk_explanation[0] if risk_explanation else [],
         }))
     rank_primary(predictions)
     for prediction in predictions:
@@ -547,6 +620,8 @@ def _saved_model_state(model_dir: Path, host: str, model_name: str,
             return "missing"
         if metadata.get("untrainable"):
             return "untrainable"
+        if not isinstance(metadata.get("explainability"), list):
+            return "missing"
         if not model_path.exists():
             return "missing"
         if metadata.get("joblib_sha256") != hashlib.sha256(model_path.read_bytes()).hexdigest():
@@ -571,18 +646,23 @@ def _predict_saved(host: str, rows: list[Anchor], recordings: list[Recording],
     current = rows[-1]
     cutoff = min(current.start, current.first)
     predictions = []
+    next_explanation = []
     dist = _distribution([], current, "next_event", model_dir, labels_sha,
-                         retrain_minutes, host, load_only=True)
+                         retrain_minutes, host, load_only=True,
+                         explanation_out=next_explanation)
     if dist:
         best = min(dist, key=lambda name: (-dist[name], name))
         predictions.append(Prediction("next_event", best, dist[best], "predicted",
-                                      {"probabilities": dist, "training_examples": 0}))
+                                      {"probabilities": dist, "training_examples": 0,
+                                       "top_features": next_explanation[0] if next_explanation else []}))
     host_recordings = [rec for rec in recordings if rec.host == host]
     risks = sorted({risk for rec in host_recordings for risk in rec.times})
     for risk in risks:
         model_name = f"risk_{risk}"
+        risk_explanation = []
         dist = _distribution([], current, model_name, model_dir, labels_sha,
-                             retrain_minutes, host, load_only=True)
+                             retrain_minutes, host, load_only=True,
+                             explanation_out=risk_explanation)
         if not dist:
             continue
         signals = current.signals.get(risk, [])
@@ -596,6 +676,7 @@ def _predict_saved(host: str, rows: list[Anchor], recordings: list[Recording],
             "base_priority": policy.impact, "asset_sensitivity": asset,
             "priority_score": score, "training_examples": 0,
             "positive_examples": 0, "horizon_end_ms": current.at + HORIZON_MS,
+            "top_features": risk_explanation[0] if risk_explanation else [],
         }))
     rank_primary(predictions)
     for prediction in predictions:
