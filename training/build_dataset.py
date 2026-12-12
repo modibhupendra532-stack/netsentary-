@@ -11,11 +11,13 @@ from netsentry.database import connect
 from netsentry.forecast import (POLICIES, _anchors,
                                 chronological_recording_split, labelled_training_examples,
                                 load_recordings)
+from training.rule_state import rule_alert_times, rule_state_features
 
 
 def build_dataset(database_path: str | Path, labels_path: str | Path,
                   sequence_length: int = 20, horizon_seconds: int = 600,
-                  host_id: str | None = None) -> dict[str, dict[str, list]]:
+                  host_id: str | None = None,
+                  with_rule_state: bool = False) -> dict[str, dict[str, list]]:
     """Build timestamped, chronological per-risk examples for an explicit label horizon."""
     if type(horizon_seconds) is not int or horizon_seconds <= 0:
         raise ValueError("horizon_seconds must be a positive integer")
@@ -30,6 +32,9 @@ def build_dataset(database_path: str | Path, labels_path: str | Path,
     with connect(database_path) as db:
         hosts = _anchors(db, sequence_length)
 
+    alert_times = ({host: rule_alert_times(database_path, host)
+                    for host in sorted({recording.host for recording in recordings})}
+                   if with_rule_state else {})
     dataset = {risk: {"train": [], "test": [], "train_timestamps": [],
                       "test_timestamps": []} for risk in POLICIES}
     for host, rows in hosts.items():
@@ -49,10 +54,18 @@ def build_dataset(database_path: str | Path, labels_path: str | Path,
         for risk in POLICIES:
             examples = labelled_training_examples(
                 train_rows, train_recordings, risk, host, horizon_ms)
-            dataset[risk]["train"].extend((row.inputs, label) for row, label in examples)
+            dataset[risk]["train"].extend((
+                rule_state_features(row.inputs, row.at, alert_times[host], horizon_ms)
+                if with_rule_state else row.inputs,
+                label,
+            ) for row, label in examples)
             dataset[risk]["train_timestamps"].extend(row.at for row, _ in examples)
             examples = labelled_training_examples(
                 test_rows, test_recordings, risk, host, horizon_ms)
-            dataset[risk]["test"].extend((row.inputs, label) for row, label in examples)
+            dataset[risk]["test"].extend((
+                rule_state_features(row.inputs, row.at, alert_times[host], horizon_ms)
+                if with_rule_state else row.inputs,
+                label,
+            ) for row, label in examples)
             dataset[risk]["test_timestamps"].extend(row.at for row, _ in examples)
     return dataset

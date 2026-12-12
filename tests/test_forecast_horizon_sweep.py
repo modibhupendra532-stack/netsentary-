@@ -13,6 +13,7 @@ from netsentry.features import build_feature_vectors
 from netsentry.forecast import Recording
 from netsentry.storage import Observation, store_observations
 from training.run_evaluation import evaluate_horizons
+from training.rule_state import persistence_predictions, rule_state_features
 
 
 def _horizon_database(tmp_path):
@@ -70,3 +71,29 @@ def test_horizon_sweep_writes_rows_and_horizon_specific_models(tmp_path, capsys)
     assert (out / "evaluation.csv").is_file()
     assert (out / "evaluation.md").is_file()
     assert (out / "results.json").is_file()
+
+
+def test_rule_state_and_persistence_ignore_alerts_at_or_after_prediction_time():
+    alerts = {"port_scan": [2_000, 3_000]}
+
+    at_alert = rule_state_features({}, 2_000, alerts, 1_000)
+    after_alert = rule_state_features({}, 2_001, alerts, 1_000)
+
+    assert at_alert["rule_alert_count_port_scan_previous_1_windows"] == 0
+    assert at_alert["rule_alert_count_port_scan_previous_3_windows"] == 0
+    assert persistence_predictions([2_000], alerts["port_scan"], 1_000) == [0]
+    assert after_alert["rule_alert_count_port_scan_previous_1_windows"] == 1
+    assert persistence_predictions([2_001], alerts["port_scan"], 1_000) == [1]
+
+
+def test_rule_state_option_reports_both_ablation_rows(tmp_path, capsys):
+    database, labels = _horizon_database(tmp_path)
+    out = tmp_path / "rule-state-evaluation"
+
+    rows = evaluate_horizons(database, labels, out, [60], with_rule_state=True)
+    printed = capsys.readouterr().out
+
+    assert {row["rule_state"] for row in rows} == {"with", "without"}
+    assert "| with |" in printed
+    assert "| without |" in printed
+    assert (out / "models" / "risk_lab-host_port_scan_h60_rs.joblib").is_file()

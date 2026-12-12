@@ -20,11 +20,12 @@ from .build_dataset import build_dataset
 
 def train_models(database_path, labels_path, model_dir, sequence_length=20, *,
                  horizon_seconds: int | None = None,
-                 host_id: str | None = None) -> dict:
+                 host_id: str | None = None,
+                 with_rule_state: bool = False) -> dict:
     """Fit every risk with enough chronological examples and save model pairs."""
     effective_horizon = 600 if horizon_seconds is None else horizon_seconds
     dataset = build_dataset(database_path, labels_path, sequence_length,
-                            effective_horizon, host_id)
+                            effective_horizon, host_id, with_rule_state)
     labels = Path(labels_path)
     labels_sha = hashlib.sha256(labels.read_bytes()).hexdigest()
     model_dir = Path(model_dir)
@@ -51,8 +52,9 @@ def train_models(database_path, labels_path, model_dir, sequence_length=20, *,
         model.fit(inputs, labels_values)
         safe_host = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in host)[:80]
         horizon_suffix = f"_h{effective_horizon}" if horizon_seconds is not None else ""
-        joblib_path = model_dir / f"risk_{safe_host}_{risk}{horizon_suffix}.joblib"
-        metadata_path = model_dir / f"risk_{safe_host}_{risk}{horizon_suffix}.json"
+        rule_state_suffix = "_rs" if with_rule_state else ""
+        joblib_path = model_dir / f"risk_{safe_host}_{risk}{horizon_suffix}{rule_state_suffix}.joblib"
+        metadata_path = model_dir / f"risk_{safe_host}_{risk}{horizon_suffix}{rule_state_suffix}.json"
         joblib.dump((encoder, model), joblib_path)
         counts = {str(label): labels_values.count(label) for label in set(labels_values)}
         metadata = {
@@ -67,6 +69,7 @@ def train_models(database_path, labels_path, model_dir, sequence_length=20, *,
             "model_version": MODEL_VERSION,
             "host": host,
             "horizon_seconds": effective_horizon,
+            "with_rule_state": with_rule_state,
         }
         metadata_path.write_text(json.dumps(metadata, sort_keys=True), encoding="utf-8")
         trained[risk] = "trained"

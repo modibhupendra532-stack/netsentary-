@@ -11,7 +11,8 @@ from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_
 
 
 def evaluate_models(dataset, model_dir=None, host: str | None = None,
-                    horizon_seconds: int | None = None) -> dict:
+                    horizon_seconds: int | None = None,
+                    with_rule_state: bool = False) -> dict:
     """Report per-risk model and baseline metrics or insufficient-data status."""
     results = {}
     model_dir = Path(model_dir) if model_dir is not None else None
@@ -36,13 +37,14 @@ def evaluate_models(dataset, model_dir=None, host: str | None = None,
         model = None
         feature_importances = None
         horizon_suffix = f"_h{horizon_seconds}" if horizon_seconds is not None else ""
+        rule_state_suffix = "_rs" if with_rule_state else ""
         if model_dir is not None:
             candidates = []
             if host is not None:
                 safe_host = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in host)[:80]
-                candidates.append(model_dir / f"risk_{safe_host}_{risk}{horizon_suffix}.joblib")
+                candidates.append(model_dir / f"risk_{safe_host}_{risk}{horizon_suffix}{rule_state_suffix}.joblib")
             if host is None or horizon_seconds is None:
-                candidates.append(model_dir / f"risk_{risk}{horizon_suffix}.joblib")
+                candidates.append(model_dir / f"risk_{risk}{horizon_suffix}{rule_state_suffix}.joblib")
             path = next((candidate for candidate in candidates if candidate.exists()), candidates[-1])
             if path.exists():
                 try:
@@ -54,7 +56,8 @@ def evaluate_models(dataset, model_dir=None, host: str | None = None,
                         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
                         if (metadata.get("host") != host
                                 or (horizon_seconds is not None
-                                    and metadata.get("horizon_seconds") != horizon_seconds)):
+                                    and metadata.get("horizon_seconds") != horizon_seconds)
+                                or metadata.get("with_rule_state", False) != with_rule_state):
                             model = None
                         else:
                             encoder, model = joblib.load(path)
