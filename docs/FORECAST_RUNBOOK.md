@@ -27,7 +27,7 @@ This runs correlation, feature, alert, forecast, and retention workers as enable
 1. Synchronize both VM clocks. Record the signed offset as **Kali time minus Windows time** in seconds. A Kali clock 12 seconds ahead is `12`; a Kali clock 12 seconds behind is `-12`.
 2. Save one metadata JSON and one ground-truth JSON per run, with the same run UUID as each filename stem, in separate metadata and ground-truth folders. Keep the original run UUIDs and files unchanged.
 3. Record only completed, successful rounds. The converter skips outcomes other than the configured success value. Use the scenario names from your generator, or provide an explicit `--scenario-map` JSON object if they differ from the documented defaults.
-4. Allow quiet intervals of 15–20 minutes between annotated runs. The intervals generated from `created_at` and `duration_s` must be disjoint; the converter rejects overlap. Because evaluation labels extend through the selected forecast horizon, leave enough quiet time between the end of one annotated interval and the start of the next for the longest horizon (default 900 seconds), in addition to the chosen quiet gap. If your metadata has no `duration_s`, choose `--default-duration-s` based on the actual monitored interval, not a guess.
+4. Collect at least **2 sessions**, separated by a quiet break of at least **30 minutes**; make the break slightly longer than 30 minutes to exceed the default grouping cutoff. Aim for **8–10 runs per session**, with runs about **10–15 minutes apart** and quiet gaps between them. The default converter groups runs into one session when consecutive event timestamps are no more than `--session-gap-s 1800` seconds apart. Each recording begins `--pre-event-s 900` seconds before the first run and ends `--post-event-s 900` seconds after the last run. Keep sessions separated enough that these padded intervals are disjoint. The post-event buffer must be at least the largest evaluated horizon; the pipeline validates this. If metadata lacks `duration_s`, choose `--default-duration-s` based on the actual run duration.
 5. Keep the collector and analyzer clocks/timestamps in UTC. If the generator uses Kali timestamps, pass the recorded clock offset so the converter subtracts it from Kali event time.
 
 The converter defaults to `created_at`, `scenario`, `outcome`, and `duration_s`. If your real files use different field names, inspect them yourself and pass the exact field paths with `--time-field`, `--scenario-field`, `--outcome-field`, and `--duration-field`. Missing required fields are reported and that run is skipped; a missing duration uses the explicit `--default-duration-s` value with a warning. Unknown scenarios fail rather than being guessed. A custom scenario map overrides/adds entries to the defaults; map a benign verified `dns-check` run to `null` only if its ground truth supports negative coverage for the risks you want evaluated.
@@ -47,11 +47,16 @@ python scripts\run_forecast_pipeline.py `
   --host-id "windows-endpoint" `
   --clock-offset-s 0 `
   --default-duration-s 900 `
+  --session-gap-s 1800 `
+  --pre-event-s 900 `
+  --post-event-s 900 `
   --horizons 60,300,600,900 `
+  --cooldown-s 120 `
   --out $OutputDir
 ```
 
 If a known training recall target is required, use `--recall-target 0.80` only when that target was decided before viewing test results. The default threshold is selected by training-split F1. Rule-state ablation (with and without previous-window detector-alert counts) is included in the pipeline.
+Use `--one-recording-per-run` only to reproduce the legacy per-run intervals; normal evaluation groups runs into sessions. The converter CLI can also print window counts when given a telemetry copy with `--db PATH --horizons 60,300,600,900`.
 
 For a standalone converter check before training:
 
@@ -68,10 +73,11 @@ python training\make_recordings.py `
 ## Read `REPORT.md`
 
 - **Runs per scenario** counts successful and ignored unsuccessful paired runs; it does not expose database rows or packet contents.
-- **Chronological train/test split** lists each host's training cutoff and first test time. Test recordings remain later than training, with the full label horizon separated from the test split.
+- **Chronological train/test split** lists the number of sessions, each host's training cutoff, and first test time. At least two sessions are required; if fewer are available the report explains why evaluation and window counts could not be split.
+- **Window counts by risk and horizon** lists positive, negative, and abstained train/test windows. Warnings call out fewer than 16 training positives or missing classes; abstentions mean the recording did not provide verified coverage.
 - **Risks with insufficient data** names missing examples/classes or a missing compatible model. Treat these rows as unavailable results, not zero performance.
 - **Evaluation tables** report precision, recall, F1, always-negative, training-positive-rate, always-positive, and persistence baseline F1, with and without rule state. The verdict beats baselines only when model F1 is strictly higher than every listed baseline.
-- Lead-time fields use a threshold selected from training data only. Positive median lead time means forecast warnings came before the first rule alert (or the annotated event time when no rule alert exists); late warnings are zero or negative, and missed warnings have no lead time.
+- Lead-time fields use a threshold selected from training data only. Per-event warnings count as early only within the evaluated horizon before that event's own rule alert (or event-time fallback); older alarms count as false warnings, late warnings have zero or negative lead, and missed events have no lead time. `--cooldown-s` defaults to 120 seconds for rule-alert attribution and false-warning exposure.
 - `evaluation.csv` and `evaluation.md` are also available for analysis and report excerpts. Model files and the copied DB remain inside the chosen output folder.
 
 ## Claims and limitations

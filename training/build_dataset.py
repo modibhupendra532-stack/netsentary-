@@ -35,8 +35,11 @@ def build_dataset(database_path: str | Path, labels_path: str | Path,
     alert_times = ({host: rule_alert_times(database_path, host)
                     for host in sorted({recording.host for recording in recordings})}
                    if with_rule_state else {})
-    dataset = {risk: {"train": [], "test": [], "train_timestamps": [],
-                      "test_timestamps": []} for risk in POLICIES}
+    dataset = {risk: {
+        "train": [], "test": [], "train_timestamps": [], "test_timestamps": [],
+        "train_window_counts": {"positive": 0, "negative": 0, "abstained": 0},
+        "test_window_counts": {"positive": 0, "negative": 0, "abstained": 0},
+    } for risk in POLICIES}
     for host, rows in hosts.items():
         if host_id is not None and host != host_id:
             continue
@@ -54,6 +57,10 @@ def build_dataset(database_path: str | Path, labels_path: str | Path,
         for risk in POLICIES:
             examples = labelled_training_examples(
                 train_rows, train_recordings, risk, host, horizon_ms)
+            train_counts = dataset[risk]["train_window_counts"]
+            train_counts["positive"] += sum(label for _, label in examples)
+            train_counts["negative"] += len(examples) - sum(label for _, label in examples)
+            train_counts["abstained"] += len(train_rows) - len(examples)
             dataset[risk]["train"].extend((
                 rule_state_features(row.inputs, row.at, alert_times[host], horizon_ms)
                 if with_rule_state else row.inputs,
@@ -62,6 +69,10 @@ def build_dataset(database_path: str | Path, labels_path: str | Path,
             dataset[risk]["train_timestamps"].extend(row.at for row, _ in examples)
             examples = labelled_training_examples(
                 test_rows, test_recordings, risk, host, horizon_ms)
+            test_counts = dataset[risk]["test_window_counts"]
+            test_counts["positive"] += sum(label for _, label in examples)
+            test_counts["negative"] += len(examples) - sum(label for _, label in examples)
+            test_counts["abstained"] += len(test_rows) - len(examples)
             dataset[risk]["test"].extend((
                 rule_state_features(row.inputs, row.at, alert_times[host], horizon_ms)
                 if with_rule_state else row.inputs,

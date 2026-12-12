@@ -1,6 +1,7 @@
 """Copy a telemetry DB and run the complete offline forecast evaluation pipeline."""
 
 import argparse
+import csv
 import json
 import sqlite3
 import sys
@@ -15,12 +16,13 @@ sys.path.insert(0, str(ROOT))
 from netsentry.correlate import correlate_events
 from netsentry.detect import run_detection
 from netsentry.features import build_feature_vectors
-from netsentry.forecast import chronological_recording_split, load_recordings
+from netsentry.forecast import POLICIES, chronological_recording_split, load_recordings
 from netsentry.settings import load_settings
 from netsentry import tuning
 from training.make_recordings import (DEFAULT_SCENARIO_MAP, RecordingConversionError,
                                       _field, _read_object, convert_recordings)
-from training.run_evaluation import DEFAULT_HORIZONS, evaluate_horizons, parse_horizons
+from training.run_evaluation import (DEFAULT_HORIZONS, TABLE_FIELDS, evaluate_horizons,
+                                     markdown_table, parse_horizons)
 
 
 def _copy_database(source_path: Path, destination_path: Path) -> None:
@@ -93,6 +95,21 @@ def _insufficient_report(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _unavailable_rows(host_id: str, horizons: list[int], session_count: int) -> list[dict]:
+    reason = f"requires at least 2 sessions; found {session_count}"
+    return [{
+        "host": host_id, "risk": risk, "horizon_s": horizon, "rule_state": mode,
+        "train_pos": None, "test_pos": None, "train_negative": None,
+        "train_abstained": None, "test_negative": None, "test_abstained": None,
+        "precision": None, "recall": None, "f1": None, "f1_always_negative": None,
+        "f1_training_rate": None, "f1_always_positive": None, "f1_persistence": None,
+        "threshold": None, "n_events": None, "warned_early": None, "warned_late": None,
+        "missed": None, "median_lead_time_s": None, "false_warnings_per_hour": None,
+        "verdict": "insufficient data", "warning": reason, "status": "insufficient data",
+        "support": 0, "reason": reason,
+    } for horizon in horizons for mode in ("without", "with") for risk in POLICIES]
+
+
 def run_pipeline(database_path: Path, metadata_dir: Path, ground_truth_dir: Path,
                  host_id: str, out_dir: Path, *, clock_offset_s: float = 0,
                  horizons: list[int] | None = None,
@@ -104,11 +121,19 @@ def run_pipeline(database_path: Path, metadata_dir: Path, ground_truth_dir: Path
                  success_value: str = "success",
                  scenario_map_path: Path | None = None,
                  recall_target: float | None = None,
-                 config_path: Path | None = None) -> Path:
+                 config_path: Path | None = None,
+                 session_gap_s: int = 1800,
+                 pre_event_s: int = 900,
+                 post_event_s: int = 900,
+                 one_recording_per_run: bool = False,
+                 cooldown_s: int = 120) -> Path:
     """Run conversion and chronological model evaluation against an isolated DB copy."""
     out_dir.mkdir(parents=True, exist_ok=True)
     copied_db = out_dir / "telemetry-copy.db"
     labels_path = out_dir / "recordings.json"
+    selected_horizons = horizons or [int(value) for value in DEFAULT_HORIZONS.split(",")]
+    if type(post_event_s) is not int or post_event_s < max(selected_horizons):
+        raise ValueError("--post-event-s must be at least the largest --horizons value")
     _copy_database(database_path, copied_db)
     settings = load_settings(config_path)
     tuning.configure(settings.detection.thresholds)
@@ -121,6 +146,10 @@ def run_pipeline(database_path: Path, metadata_dir: Path, ground_truth_dir: Path
         metadata_dir, ground_truth_dir, host_id,
         clock_offset_s=clock_offset_s,
         default_duration_s=default_duration_s,
+        session_gap_s=session_gap_s,
+        pre_event_s=pre_event_s,
+        post_event_s=post_event_s,
+        one_recording_per_run=one_recording_per_run,
         out=labels_path,
         time_field=time_field,
         scenario_field=scenario_field,
@@ -129,19 +158,61 @@ def run_pipeline(database_path: Path, metadata_dir: Path, ground_truth_dir: Path
         success_value=success_value,
         scenario_map_path=scenario_map_path,
     )
-    selected_horizons = horizons or [int(value) for value in DEFAULT_HORIZONS.split(",")]
-    rows = evaluate_horizons(copied_db, labels_path, out_dir,
-                             selected_horizons, with_rule_state=True,
-                             recall_target=recall_target)
+    sessions = load_recordings(labels_path)
+    if len(sessions) >= 2:
+        rows = evaluate_horizons(copied_db, labels_path, out_dir,
+                                 selected_horizons, with_rule_state=True,
+                                 recall_target=recall_target, cooldown_s=cooldown_s)
+        session_warning = None
+    else:
+        rows = _unavailable_rows(host_id, selected_horizons, len(sessions))
+        (out_dir / "results.json").write_text(
+            json.dumps(rows, indent=2, sort_keys=True), encoding="utf-8")
+        with (out_dir / "evaluation.csv").open("w", newline="", encoding="utf-8") as csv_file:
+            writer = csv.DictWriter(csv_file, fieldnames=TABLE_FIELDS, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows)
+        (out_dir / "evaluation.md").write_text(markdown_table(rows) + "\n", encoding="utf-8")
+        session_warning = (
+            f"At least 2 sessions are required for chronological evaluation; "
+            f"the converter produced {len(sessions)}. Window counts are unavailable "
+            "because no train/test split can be made.")
     scenario_table = _run_scenario_counts(
         metadata_dir, ground_truth_dir, scenario_field, outcome_field,
         success_value, scenario_map_path)
-    split_table = _format_split_times(labels_path)
+    split_table = (
+        f"Detected sessions: {len(sessions)}; minimum required: 2.\n\n"
+        + _format_split_times(labels_path) if len(sessions) >= 2 else session_warning
+    )
     evaluation_table = (out_dir / "evaluation.md").read_text(encoding="utf-8")
+    count_rows = [row for row in rows if row["rule_state"] == "without"]
+    count_table = (
+        "| Host | Risk | Horizon (s) | Train + | Train - | Train abstained | "
+        "Test + | Test - | Test abstained |\n|---|---|---:|---:|---:|---:|---:|---:|---:|\n"
+        + "\n".join(
+            f"| {row['host']} | {row['risk']} | {row['horizon_s']} | "
+            f"{row['train_pos'] if row['train_pos'] is not None else '-'} | "
+            f"{row['train_negative'] if row['train_negative'] is not None else '-'} | "
+            f"{row['train_abstained'] if row['train_abstained'] is not None else '-'} | "
+            f"{row['test_pos'] if row['test_pos'] is not None else '-'} | "
+            f"{row['test_negative'] if row['test_negative'] is not None else '-'} | "
+            f"{row['test_abstained'] if row['test_abstained'] is not None else '-'} |"
+            for row in count_rows
+        )
+    )
+    warning_lines = [
+        f"- {row['risk']} at {row['horizon_s']}s ({row['rule_state']}): {row['warning']}"
+        for row in rows if row.get("warning")
+    ]
     report = "\n\n".join((
         "# NetSentry Forecast Evaluation Report",
         "## Runs per scenario\n\n" + scenario_table,
         "## Chronological train/test split\n\n" + split_table,
+        "## Window counts by risk and horizon\n\n"
+        "Counts are positive / negative / abstained windows on the chronological split.\n\n"
+        + count_table,
+        "## Data warnings\n\n" + ("\n".join(warning_lines) if warning_lines
+                                    else "No positive-count or class-balance warning."),
         "## Risks with insufficient data\n\n" + _insufficient_report(rows),
         "## Evaluation tables\n\n" + evaluation_table,
         "## Lead-time and baselines\n\n"
@@ -169,6 +240,12 @@ def main() -> int:
     parser.add_argument("--host-id", required=True)
     parser.add_argument("--clock-offset-s", type=float, default=0)
     parser.add_argument("--default-duration-s", type=int, default=900)
+    parser.add_argument("--session-gap-s", type=int, default=1800)
+    parser.add_argument("--pre-event-s", type=int, default=900)
+    parser.add_argument("--post-event-s", type=int, default=900)
+    parser.add_argument("--one-recording-per-run", action="store_true")
+    parser.add_argument("--cooldown-s", type=int, default=120,
+                        help="rule-alert cooldown used for lead-time attribution")
     parser.add_argument("--time-field", default="created_at")
     parser.add_argument("--scenario-field", default="scenario")
     parser.add_argument("--outcome-field", default="outcome")
@@ -187,6 +264,10 @@ def main() -> int:
             args.db, args.metadata_dir, args.ground_truth_dir, args.host_id,
             args.out, clock_offset_s=args.clock_offset_s,
             horizons=args.horizons, default_duration_s=args.default_duration_s,
+            session_gap_s=args.session_gap_s, pre_event_s=args.pre_event_s,
+            post_event_s=args.post_event_s,
+            one_recording_per_run=args.one_recording_per_run,
+            cooldown_s=args.cooldown_s,
             time_field=args.time_field, scenario_field=args.scenario_field,
             outcome_field=args.outcome_field, duration_field=args.duration_field,
             success_value=args.success_value, scenario_map_path=args.scenario_map,

@@ -26,7 +26,7 @@ def test_lead_time_reports_early_late_and_missed_recordings():
 
     metrics = recording_lead_time_metrics(
         recordings, "port_scan", timestamps, probabilities,
-        [8_000, 25_000], threshold=.8,
+        [8_000, 25_000], threshold=.8, horizon_ms=6_000,
     )
 
     assert metrics["n_events"] == 3
@@ -34,3 +34,34 @@ def test_lead_time_reports_early_late_and_missed_recordings():
     assert metrics["warned_late"] == 1
     assert metrics["missed"] == 1
     assert metrics["median_lead_time_s"] == 1.5
+
+
+def test_warning_older_than_horizon_is_false_not_early_lead():
+    recording = Recording("host", 0, 10_000, {"port_scan": (8_000,)})
+
+    metrics = recording_lead_time_metrics(
+        [recording], "port_scan", [3_000], [.9], [8_000],
+        threshold=.8, horizon_ms=2_000, cooldown_s=1,
+    )
+
+    assert metrics["n_events"] == 1
+    assert metrics["warned_early"] == 0
+    assert metrics["warned_late"] == 0
+    assert metrics["missed"] == 1
+    assert metrics["median_lead_time_s"] is None
+    assert metrics["false_warnings_per_hour"] == 3600 / 7
+
+
+def test_two_events_in_one_recording_get_independent_lead_times():
+    recording = Recording("host", 0, 12_000, {"port_scan": (4_000, 9_000)})
+
+    metrics = recording_lead_time_metrics(
+        [recording], "port_scan", [2_500, 7_500], [.9, .9],
+        [3_500, 8_500], threshold=.8, horizon_ms=2_000, cooldown_s=1,
+    )
+
+    assert metrics["n_events"] == 2
+    assert metrics["warned_early"] == 2
+    assert metrics["warned_late"] == 0
+    assert metrics["missed"] == 0
+    assert metrics["median_lead_time_s"] == 1

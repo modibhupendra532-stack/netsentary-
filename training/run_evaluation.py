@@ -22,10 +22,11 @@ from training.train_models import train_models
 DEFAULT_HORIZONS = "60,300,600,900"
 TABLE_FIELDS = (
     "host", "risk", "horizon_s", "rule_state", "train_pos", "test_pos",
+    "train_negative", "train_abstained", "test_negative", "test_abstained",
     "precision", "recall", "f1",
     "f1_always_negative", "f1_training_rate", "f1_always_positive", "f1_persistence",
     "threshold", "n_events", "warned_early", "warned_late", "missed",
-    "median_lead_time_s", "false_warnings_per_hour", "verdict",
+    "median_lead_time_s", "false_warnings_per_hour", "verdict", "warning",
 )
 
 
@@ -59,7 +60,8 @@ def _insufficient_reason(split: dict) -> str:
 def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
                       out_dir: Path | str, horizons: list[int],
                       with_rule_state: bool = False,
-                      recall_target: float | None = None) -> list[dict]:
+                      recall_target: float | None = None,
+                      cooldown_s: int = 120) -> list[dict]:
     """Train and evaluate risk models independently by host and horizon."""
     recordings = load_recordings(Path(labels_path))
     hosts = sorted({recording.host for recording in recordings})
@@ -73,6 +75,8 @@ def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
     rule_state_modes = (False, True) if with_rule_state else (False,)
     if recall_target is not None and not 0 <= recall_target <= 1:
         raise ValueError("recall_target must be between 0 and 1")
+    if type(cooldown_s) is not int or cooldown_s < 0:
+        raise ValueError("cooldown_s must be a non-negative integer")
 
     for horizon_seconds in horizons:
         if type(horizon_seconds) is not int or horizon_seconds <= 0:
@@ -96,6 +100,15 @@ def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
                     report = reports[risk]
                     train_positive = sum(label for _, label in split["train"])
                     test_positive = sum(label for _, label in split["test"])
+                    train_negative = split["train_window_counts"]["negative"]
+                    test_negative = split["test_window_counts"]["negative"]
+                    warnings = []
+                    if train_positive < 16:
+                        warnings.append("training positives < 16")
+                    if train_positive == 0 or train_negative == 0:
+                        warnings.append("training class missing")
+                    if test_positive == 0 or test_negative == 0:
+                        warnings.append("test class missing")
                     row = {
                         "host": host,
                         "risk": risk,
@@ -103,6 +116,10 @@ def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
                         "rule_state": "with" if use_rule_state else "without",
                         "train_pos": train_positive,
                         "test_pos": test_positive,
+                        "train_negative": train_negative,
+                        "train_abstained": split["train_window_counts"]["abstained"],
+                        "test_negative": test_negative,
+                        "test_abstained": split["test_window_counts"]["abstained"],
                         "precision": None,
                         "recall": None,
                         "f1": None,
@@ -121,6 +138,7 @@ def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
                         "status": report["status"],
                         "support": len(split["test"]),
                         "reason": _insufficient_reason(split),
+                        "warning": "; ".join(warnings) if warnings else None,
                     }
                     if report["status"] == "evaluated":
                         y_test = [label for _, label in split["test"]]
@@ -137,7 +155,8 @@ def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
                         lead_metrics = (
                             recording_lead_time_metrics(
                                 test_recordings, risk, split["test_timestamps"],
-                                report["test_probabilities"], alert_times[host][risk], threshold)
+                                report["test_probabilities"], alert_times[host][risk], threshold,
+                                horizon_ms=horizon_seconds * 1000, cooldown_s=cooldown_s)
                             if threshold is not None else {}
                         )
                         row.update({
@@ -203,9 +222,11 @@ def main() -> int:
                         help="also report the ablation with causal rule-alert features")
     parser.add_argument("--recall-target", type=float,
                         help="choose the highest-precision training threshold meeting this recall (0-1)")
+    parser.add_argument("--cooldown-s", type=int, default=120,
+                        help="rule-alert cooldown used for event attribution and false-warning exposure")
     args = parser.parse_args()
     evaluate_horizons(args.db, args.labels, args.out, args.horizons, args.with_rule_state,
-                      args.recall_target)
+                      args.recall_target, args.cooldown_s)
     return 0
 
 

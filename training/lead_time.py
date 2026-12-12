@@ -35,42 +35,90 @@ def recording_lead_time_metrics(
     probabilities: list[float],
     rule_alerts: list[int],
     threshold: float,
+    horizon_ms: int = 600_000,
+    cooldown_s: int = 120,
 ) -> dict:
-    """Measure first warning versus first recorded rule alert (or event-time fallback)."""
+    """Measure event-specific warnings; old pre-horizon alarms count as false warnings."""
     if len(timestamps) != len(probabilities):
         raise ValueError("timestamps and probabilities must have matching lengths")
     if not 0 <= threshold <= 1:
         raise ValueError("threshold must be between 0 and 1")
+    if type(horizon_ms) is not int or horizon_ms <= 0:
+        raise ValueError("horizon_ms must be a positive integer")
+    if type(cooldown_s) is not int or cooldown_s < 0:
+        raise ValueError("cooldown_s must be a non-negative integer")
     forecast_points = sorted(zip(timestamps, probabilities))
     ordered_alerts = sorted(rule_alerts)
+    warning_times = []
+    previously_warned = False
+    previous_warning_at = None
+    for at, probability in forecast_points:
+        if previous_warning_at is not None and at - previous_warning_at > horizon_ms:
+            previously_warned = False
+        is_warning = probability >= threshold
+        if is_warning and not previously_warned:
+            warning_times.append(at)
+        previously_warned = is_warning
+        previous_warning_at = at
     leads = []
     n_events = warned_early = warned_late = missed = false_warnings = 0
     negative_exposure_ms = 0
+    assigned_warnings = set()
+    assigned_alerts = set()
+    cooldown_ms = cooldown_s * 1000
 
     for recording in recordings:
         if risk not in recording.times:
             continue
-        points = [(at, probability) for at, probability in forecast_points
-                  if recording.start <= at <= recording.end]
-        warning = next((at for at, probability in points if probability >= threshold), None)
-        events = recording.times[risk]
-        if events:
-            n_events += 1
+        events = sorted(recording.times[risk])
+        eligible_intervals = []
+        for index, event_at in enumerate(events):
+            previous_event = events[index - 1] if index else None
+            next_event = events[index + 1] if index + 1 < len(events) else None
+            alert_lower = (recording.start if previous_event is None
+                           else previous_event + cooldown_ms)
+            alert_upper = next_event if next_event is not None else recording.end
             alert = next((at for at in ordered_alerts
-                          if recording.start <= at <= recording.end), events[0])
+                          if at not in assigned_alerts
+                          and alert_lower <= at <= alert_upper
+                          and recording.start <= at <= recording.end), event_at)
+            if alert in ordered_alerts:
+                assigned_alerts.add(alert)
+            warning_start = max(recording.start, alert - horizon_ms)
+            warning_end = alert_upper
+            eligible_intervals.append((max(recording.start, event_at - horizon_ms),
+                                       min(recording.end, event_at + cooldown_ms)))
+            warning = next((at for at in warning_times
+                            if warning_start <= at <= warning_end
+                            and at not in assigned_warnings), None)
+            n_events += 1
             if warning is None:
                 missed += 1
+                continue
+            assigned_warnings.add(warning)
+            lead_seconds = (alert - warning) / 1000
+            leads.append(lead_seconds)
+            if lead_seconds > 0:
+                warned_early += 1
             else:
-                lead_seconds = (alert - warning) / 1000
-                leads.append(lead_seconds)
-                if lead_seconds > 0:
-                    warned_early += 1
-                else:
-                    warned_late += 1
-        else:
-            negative_exposure_ms += recording.end - recording.start
-            if warning is not None:
-                false_warnings += 1
+                warned_late += 1
+
+        merged = []
+        for start, end in sorted(eligible_intervals):
+            if end <= start:
+                continue
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        negative_exposure_ms += recording.end - recording.start - sum(
+            end - start for start, end in merged)
+        false_warnings += sum(
+            recording.start <= at <= recording.end
+            and at not in assigned_warnings
+            and not any(start <= at <= end for start, end in eligible_intervals)
+            for at in warning_times
+        )
 
     return {
         "n_events": n_events,
