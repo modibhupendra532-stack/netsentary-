@@ -1,0 +1,70 @@
+"""End-to-end offline pipeline coverage with invented telemetry and generator fixtures."""
+
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from netsentry.correlate import correlate_events
+from netsentry.database import connect, initialize_database
+from netsentry.features import build_feature_vectors
+from netsentry.storage import Observation, store_observations
+from scripts.run_forecast_pipeline import run_pipeline
+
+
+def test_pipeline_copies_db_and_writes_complete_report(tmp_path):
+    database = tmp_path / "invented-telemetry.db"
+    initialize_database(database)
+    metadata_dir = tmp_path / "metadata"
+    ground_truth_dir = tmp_path / "ground-truth"
+    metadata_dir.mkdir()
+    ground_truth_dir.mkdir()
+    observations = []
+    base_ms = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
+
+    for run_index in range(12):
+        run_id = f"invented-run-{run_index:02d}"
+        event_at = base_ms + run_index * 4 * 60 * 60 * 1000 + 1_800_000
+        (metadata_dir / f"{run_id}.json").write_text(json.dumps({
+            "created_at": datetime.fromtimestamp(event_at / 1000, timezone.utc).isoformat(),
+            "duration_s": 1800,
+        }), encoding="utf-8")
+        scenario = "port-scan" if run_index % 2 else "dns-check"
+        (ground_truth_dir / f"{run_id}.json").write_text(json.dumps({
+            "scenario": scenario,
+            "outcome": "success",
+        }), encoding="utf-8")
+        for step in range(120):
+            observations.append(Observation(
+                event_at - 1_800_000 + step * 10_000,
+                "10.0.0.2", 4200 + step % 50, "10.0.0.1",
+                10_000 + step if scenario == "port-scan" else 80 + step % 2,
+                "TCP", 60, "outbound", 2,
+            ))
+
+    with connect(database) as db:
+        store_observations(db, "lab-host", "if0", observations)
+    correlate_events(database, 5)
+    build_feature_vectors(database)
+    with connect(database) as db:
+        original_event_count = db.execute("SELECT COUNT(*) FROM network_events").fetchone()[0]
+
+    out = tmp_path / "pipeline-output"
+    report_path = run_pipeline(database, metadata_dir, ground_truth_dir, "lab-host",
+                               out, horizons=[60])
+
+    assert report_path.is_file()
+    report = report_path.read_text(encoding="utf-8")
+    for section in ("Runs per scenario", "Chronological train/test split",
+                    "Risks with insufficient data", "Evaluation tables", "Limitations"):
+        assert section in report
+    assert (out / "telemetry-copy.db").is_file()
+    assert (out / "evaluation.csv").is_file()
+    assert (out / "evaluation.md").is_file()
+    with connect(database) as db:
+        assert db.execute("SELECT COUNT(*) FROM network_events").fetchone()[0] == original_event_count
+    with connect(out / "telemetry-copy.db") as db:
+        assert db.execute("SELECT COUNT(*) FROM network_events").fetchone()[0] == original_event_count
