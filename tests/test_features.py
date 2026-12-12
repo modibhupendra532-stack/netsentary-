@@ -13,8 +13,8 @@ from netsentry.capture import _observation
 from netsentry.correlate import correlate_events
 from netsentry.database import connect, initialize_database
 from netsentry.features import FeatureError, build_feature_vectors
-from netsentry.forecast import (POLICIES, Anchor, ForecastError, Prediction, Recording, classify,
-                                load_recordings, rank_primary, run_forecasting)
+from netsentry.forecast import (HORIZON_MS, POLICIES, Anchor, ForecastError, Prediction, Recording,
+                                classify, load_recordings, rank_primary, run_forecasting)
 from netsentry.storage import Observation, ProcessEvent, store_host_events, store_observations
 from scapy.all import DNS, DNSQR, IP, TCP, UDP
 
@@ -429,9 +429,17 @@ def test_live_and_batch_forecasting_persistence_predictions_match(path, tmp_path
     build_feature_vectors(path)
     model_dir = tmp_path / "models"
     live = run_forecasting(path, sequence_length=16, live=True, model_dir=model_dir)
+    with connect(path) as db:
+        live_predictions = [tuple(row) for row in db.execute(
+            "SELECT kind,class_name,probability,status,horizon_seconds FROM forecasts ORDER BY kind,class_name")]
     batch = run_forecasting(path, sequence_length=16, live=False, model_dir=model_dir)
+    with connect(path) as db:
+        batch_predictions = [tuple(row) for row in db.execute(
+            "SELECT kind,class_name,probability,status,horizon_seconds FROM forecasts ORDER BY kind,class_name")]
     assert live.hosts == batch.hosts == 1
     assert live.updated == batch.updated
+    assert live_predictions == batch_predictions
+    assert HORIZON_MS == 600_000
 
 
 def test_live_forecast_uses_fast_path_with_valid_models(path, tmp_path, monkeypatch):

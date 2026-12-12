@@ -169,7 +169,7 @@ Use `python run_netsentry.py --forecast-labels PATH` with an existing UTF-8 JSON
 
 A probability below the gate yields `below-threshold`. At or above the gate, insufficient evidence yields `watchlist`, and sufficient evidence yields `active`. Only active risks compete for primary. Priority uses 50% probability, 25% base impact, 15% distinct signal strength and 10% asset sensitivity. Configure `forecasting.asset_sensitivity` by host and risk, using `"*"` for a host default. The fallback is 40/100. Current flow telemetry supplies signals for five risks. Credential stuffing and privilege escalation require separate authentication or privilege evidence before they can become active.
 
-The SQLite `forecasts.details_json` column records the input time, training counts, thresholds, signals, score and primary selection as applicable. Replaying the same inputs preserves IDs. Supplying corrected annotations replaces the labeled results for the scored host anchor and withdraws unsupported heads. Running without annotations leaves previously issued risk forecasts available. Run `python -m pytest tests/test_features.py -k forecast -v` for isolated acceptance checks.
+The SQLite `forecasts.details_json` column records the input time, training counts, thresholds, signals, score and primary selection as applicable. Replaying the same inputs preserves IDs. Supplying corrected annotations replaces the labeled results for the scored host anchor and withdraws unsupported heads. Running without annotations leaves previously issued risk forecasts available. Run `python -m pytest tests/test_features.py -k forecast -v` for isolated acceptance checks. For the offline horizon sweep, rule-state ablation, lead-time analysis, and report workflow, see the [Forecast Lab Runbook](./docs/FORECAST_RUNBOOK.md).
 
 ## Risk scoring
 
@@ -224,9 +224,9 @@ Open [NetSentry](http://127.0.0.1:8501). The dashboard reads the configured SQLi
 
 To see new Wi-Fi traffic, run `python run_netsentry.py --capture --interface "Wi-Fi"` in a second activated terminal. Live Events, Alerts, Forecasts, Processes, Flows and Actions explore recorded telemetry. System Health shows the latest stored timestamp for each source. All displayed observation times are UTC.
 
-## Other entry points
+## Offline forecast evaluation
 
-`python run_evaluation.py` prints `Not implemented yet` and exits. Standalone training scripts are reserved for future stages.
+Use `python training\run_evaluation.py --db PATH --labels PATH --out FOLDER` for a chronological horizon sweep on an existing recordings JSON. Add `--with-rule-state` to include the causal rule-state ablation. To convert per-run metadata and produce a complete report from a read-only database copy, follow the [Forecast Lab Runbook](./docs/FORECAST_RUNBOOK.md) and run `python scripts\run_forecast_pipeline.py`.
 
 ## Docker
 

@@ -97,7 +97,8 @@ def run_pipeline(database_path: Path, metadata_dir: Path, ground_truth_dir: Path
                  outcome_field: str = "outcome",
                  duration_field: str = "duration_s",
                  success_value: str = "success",
-                 scenario_map_path: Path | None = None) -> Path:
+                 scenario_map_path: Path | None = None,
+                 recall_target: float | None = None) -> Path:
     """Run conversion and chronological model evaluation against an isolated DB copy."""
     out_dir.mkdir(parents=True, exist_ok=True)
     copied_db = out_dir / "telemetry-copy.db"
@@ -117,7 +118,8 @@ def run_pipeline(database_path: Path, metadata_dir: Path, ground_truth_dir: Path
     )
     selected_horizons = horizons or [int(value) for value in DEFAULT_HORIZONS.split(",")]
     rows = evaluate_horizons(copied_db, labels_path, out_dir,
-                             selected_horizons, with_rule_state=True)
+                             selected_horizons, with_rule_state=True,
+                             recall_target=recall_target)
     scenario_table = _run_scenario_counts(
         metadata_dir, ground_truth_dir, scenario_field, outcome_field,
         success_value, scenario_map_path)
@@ -162,6 +164,8 @@ def main() -> int:
     parser.add_argument("--scenario-map", type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--horizons", type=parse_horizons, default=parse_horizons(DEFAULT_HORIZONS))
+    parser.add_argument("--recall-target", type=float,
+                        help="choose the highest-precision training threshold meeting this recall (0-1)")
     args = parser.parse_args()
     try:
         run_pipeline(
@@ -171,6 +175,7 @@ def main() -> int:
             time_field=args.time_field, scenario_field=args.scenario_field,
             outcome_field=args.outcome_field, duration_field=args.duration_field,
             success_value=args.success_value, scenario_map_path=args.scenario_map,
+            recall_target=args.recall_target,
         )
     except (OSError, sqlite3.Error, RecordingConversionError, ValueError) as exc:
         parser.error(str(exc))
