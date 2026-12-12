@@ -59,20 +59,36 @@ def train_and_evaluate(tmp_path, separable):
     joblib.dump((encoder, model), model_dir / "risk_port_scan.joblib")
 
     dataset = {"port_scan": {"train": train, "test": test}}
-    return evaluate_models(dataset, model_dir)["port_scan"]
+    return evaluate_models(dataset, model_dir)["port_scan"], test
 
 
 def test_separable_evaluation_and_control(tmp_path):
-    separable = train_and_evaluate(tmp_path / "separable", True)
+    separable, _ = train_and_evaluate(tmp_path / "separable", True)
     assert separable["status"] == "evaluated"
-    assert separable["f1"] > separable["baseline_always_negative"]["f1"]
-    assert separable["f1"] >= 0.8
+    assert separable["precision"] >= 0.8
+    assert separable["recall"] >= 0.8
+    separable_baseline_f1 = max(
+        separable["baseline_always_negative"]["f1"],
+        separable["baseline_training_positive_rate"]["f1"],
+        separable["baseline_always_positive"]["f1"],
+    )
+    assert separable["f1"] >= separable_baseline_f1 + 0.20
+    assert separable["beats_all_baselines"]
 
     control_dir = tmp_path / "control"
     control_dir.mkdir()
-    control = train_and_evaluate(control_dir, False)
+    control, test = train_and_evaluate(control_dir, False)
     assert control["status"] == "evaluated"
-    assert control["f1"] <= 0.75
+    test_positive_rate = sum(label for _, label in test) / len(test)
+    assert 0.2 <= test_positive_rate <= 0.8
+    assert control["precision"] <= test_positive_rate + 0.15
+    control_baseline_f1 = max(
+        control["baseline_always_negative"]["f1"],
+        control["baseline_training_positive_rate"]["f1"],
+        control["baseline_always_positive"]["f1"],
+    )
+    assert control_baseline_f1 > 0
+    assert control["f1"] <= control_baseline_f1 + 0.10
 
 
 def test_evaluation_insufficient_data(tmp_path):
