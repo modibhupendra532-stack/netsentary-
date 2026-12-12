@@ -151,7 +151,7 @@ def convert_recordings(metadata_dir: Path | str, ground_truth_dir: Path | str,
             "host_id": host_id,
             "start_ms": event_at - round(duration_s * 1000),
             "end_ms": event_at,
-            "observed_risks": sorted(POLICIES),
+            "observed_risks": sorted(POLICIES) if risk is None else [risk],
             "events": ([{"at_ms": event_at, "risk": risk}] if risk is not None else []),
         })
 

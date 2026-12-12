@@ -35,6 +35,7 @@ def test_converter_applies_clock_offset_defaults_mapping_and_outcome_filter(tmp_
     assert first["end_ms"] == expected_event - 3_600_000
     assert first["start_ms"] == first["end_ms"] - 600_000
     assert first["events"] == [{"at_ms": expected_event - 3_600_000, "risk": "port_scan"}]
+    assert first["observed_risks"] == ["port_scan"]
     custom = recordings[1]
     assert custom["end_ms"] < first["start_ms"] or custom["start_ms"] > first["end_ms"]
     assert custom["start_ms"] == custom["end_ms"] - 300_000
@@ -79,3 +80,27 @@ def test_converter_accepts_configurable_nested_field_names(tmp_path):
 
     assert len(recordings) == 1
     assert recordings[0]["end_ms"] > recordings[0]["start_ms"]
+    assert recordings[0]["observed_risks"] == ["port_scan"]
+
+
+def test_verified_none_scenario_supplies_only_explicit_negative_coverage(tmp_path):
+    metadata = tmp_path / "metadata"
+    ground_truth = tmp_path / "ground-truth"
+    metadata.mkdir()
+    ground_truth.mkdir()
+    (metadata / "invented-clean-run.json").write_text(json.dumps({
+        "created_at": "2026-02-01T00:00:00Z",
+        "duration_s": 900,
+    }), encoding="utf-8")
+    (ground_truth / "invented-clean-run.json").write_text(json.dumps({
+        "scenario": "dns-check",
+        "outcome": "success",
+    }), encoding="utf-8")
+
+    recordings = convert_recordings(metadata, ground_truth, "lab-host")
+
+    assert recordings[0]["observed_risks"] == sorted({
+        "port_scan", "c2_beaconing", "dns_tunneling", "data_exfiltration",
+        "lateral_movement", "credential_stuffing", "privilege_escalation",
+    })
+    assert recordings[0]["events"] == []
