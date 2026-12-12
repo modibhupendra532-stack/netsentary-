@@ -14,6 +14,7 @@ from netsentry.forecast import Recording
 from netsentry.storage import Observation, store_observations
 from training.run_evaluation import evaluate_horizons
 from training.rule_state import persistence_predictions, rule_state_features
+from training.train_models import train_models
 
 
 def _horizon_database(tmp_path):
@@ -97,3 +98,28 @@ def test_rule_state_option_reports_both_ablation_rows(tmp_path, capsys):
     assert "| with |" in printed
     assert "| without |" in printed
     assert (out / "models" / "risk_lab-host_port_scan_h60_rs.joblib").is_file()
+
+
+def test_training_removes_stale_horizon_models_when_data_is_insufficient(tmp_path, monkeypatch):
+    import training.train_models as train_module
+
+    labels = tmp_path / "labels.json"
+    labels.write_text(json.dumps({"recordings": [{"host_id": "lab-host"}]}),
+                      encoding="utf-8")
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    stale_model = model_dir / "risk_lab-host_port_scan_h60.joblib"
+    stale_metadata = model_dir / "risk_lab-host_port_scan_h60.json"
+    stale_model.write_bytes(b"old model")
+    stale_metadata.write_text("{}", encoding="utf-8")
+    empty_dataset = {
+        "port_scan": {"train": [], "test": []},
+    }
+    monkeypatch.setattr(train_module, "build_dataset", lambda *args, **kwargs: empty_dataset)
+
+    report = train_models("unused.db", labels, model_dir,
+                          horizon_seconds=60, host_id="lab-host")
+
+    assert report["port_scan"] == "insufficient data"
+    assert not stale_model.exists()
+    assert not stale_metadata.exists()

@@ -42,7 +42,14 @@ def train_models(database_path, labels_path, model_dir, sequence_length=20, *,
     for risk, split in dataset.items():
         examples = split["train"]
         labels_values = [label for _, label in examples]
+        safe_host = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in host)[:80]
+        horizon_suffix = f"_h{effective_horizon}" if horizon_seconds is not None else ""
+        rule_state_suffix = "_rs" if with_rule_state else ""
+        joblib_path = model_dir / f"risk_{safe_host}_{risk}{horizon_suffix}{rule_state_suffix}.joblib"
+        metadata_path = model_dir / f"risk_{safe_host}_{risk}{horizon_suffix}{rule_state_suffix}.json"
         if len(examples) < 16 or len(set(labels_values)) < 2:
+            joblib_path.unlink(missing_ok=True)
+            metadata_path.unlink(missing_ok=True)
             trained[risk] = "insufficient data"
             continue
         encoder = DictVectorizer()
@@ -50,11 +57,6 @@ def train_models(database_path, labels_path, model_dir, sequence_length=20, *,
         model = RandomForestClassifier(n_estimators=96, min_samples_leaf=2,
                                        random_state=42, n_jobs=1)
         model.fit(inputs, labels_values)
-        safe_host = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in host)[:80]
-        horizon_suffix = f"_h{effective_horizon}" if horizon_seconds is not None else ""
-        rule_state_suffix = "_rs" if with_rule_state else ""
-        joblib_path = model_dir / f"risk_{safe_host}_{risk}{horizon_suffix}{rule_state_suffix}.joblib"
-        metadata_path = model_dir / f"risk_{safe_host}_{risk}{horizon_suffix}{rule_state_suffix}.json"
         joblib.dump((encoder, model), joblib_path)
         counts = {str(label): labels_values.count(label) for label in set(labels_values)}
         metadata = {
