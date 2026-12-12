@@ -62,13 +62,14 @@ class Recording:
     end: int
     times: dict[str, tuple[int, ...]]
 
-    def target(self, risk: str, at: int) -> int | None:
-        """Label (at, at + 10 minutes], or abstain outside complete coverage."""
-        if risk not in self.times or at < self.start or at + HORIZON_MS > self.end:
+    def target(self, risk: str, at: int, horizon_ms: int = HORIZON_MS) -> int | None:
+        """Label (at, at + horizon], or abstain outside complete coverage."""
+        if (type(horizon_ms) is not int or horizon_ms <= 0
+                or risk not in self.times or at < self.start or at + horizon_ms > self.end):
             return None
         events = self.times[risk]
         index = bisect_right(events, at)
-        return int(index < len(events) and events[index] <= at + HORIZON_MS)
+        return int(index < len(events) and events[index] <= at + horizon_ms)
 
 
 def load_recordings(path: Path) -> list[Recording]:
@@ -245,8 +246,11 @@ def _anchors(db: sqlite3.Connection, length: int, live: bool = False,
     return result
 
 
-def chronological_recording_split(recordings: list[Recording]) -> tuple[list[Recording], list[Recording], int, int]:
+def chronological_recording_split(recordings: list[Recording],
+                                  horizon_ms: int = HORIZON_MS) -> tuple[list[Recording], list[Recording], int, int]:
     """Split recordings in time and return (train,test,train_cutoff,test_start)."""
+    if type(horizon_ms) is not int or horizon_ms <= 0:
+        raise ValueError("Forecast horizon must be a positive number of milliseconds")
     ordered = sorted(recordings, key=lambda rec: (rec.start, rec.end))
     if len(ordered) < 2:
         raise ValueError("Need at least two chronological recordings")
@@ -260,13 +264,14 @@ def chronological_recording_split(recordings: list[Recording]) -> tuple[list[Rec
     if test_start <= train_cutoff:
         raise ValueError("Chronological split overlaps in time")
     for rec in train:
-        if rec.end + HORIZON_MS > test_start:
+        if rec.end + horizon_ms > test_start:
             raise ValueError("Training and test label horizons overlap")
     return train, test, train_cutoff, test_start
 
 
 def labelled_training_examples(rows: list[Anchor], recordings: list[Recording],
-                               risk: str, host: str) -> list[tuple[Anchor, int]]:
+                               risk: str, host: str,
+                               horizon_ms: int = HORIZON_MS) -> list[tuple[Anchor, int]]:
     """Use the existing Recording.target horizon labels for one risk."""
     if risk not in POLICIES:
         raise ValueError("Unknown forecast risk")
@@ -275,7 +280,7 @@ def labelled_training_examples(rows: list[Anchor], recordings: list[Recording],
         for record in recordings:
             if record.host != host:
                 continue
-            label = record.target(risk, row.at)
+            label = record.target(risk, row.at, horizon_ms)
             if label is not None:
                 examples.append((row, label))
                 break

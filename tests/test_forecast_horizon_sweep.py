@@ -1,0 +1,72 @@
+"""Offline horizon sweep tests use only deterministic synthetic telemetry."""
+
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from netsentry.correlate import correlate_events
+from netsentry.database import connect, initialize_database
+from netsentry.features import build_feature_vectors
+from netsentry.forecast import Recording
+from netsentry.storage import Observation, store_observations
+from training.run_evaluation import evaluate_horizons
+
+
+def _horizon_database(tmp_path):
+    database = tmp_path / "horizons.db"
+    initialize_database(database)
+    starts = [100_000 + index * 20_000_000 for index in range(24)]
+    recordings = []
+    observations = []
+    for recording_index, start in enumerate(starts):
+        event_at = start + 1_000_000
+        positive = recording_index % 2 == 1
+        for step in range(80):
+            observations.append(Observation(
+                start + step * 20_000, "10.0.0.2", 4200 + step,
+                "10.0.0.1", 10_000 + step if positive else 80 + step % 2,
+                "TCP", 60, "outbound", 2,
+            ))
+        recordings.append({
+            "host_id": "lab-host",
+            "start_ms": start,
+            "end_ms": start + 2_000_000,
+            "observed_risks": ["port_scan"],
+            "events": ([{"at_ms": event_at, "risk": "port_scan"}] if positive else []),
+        })
+    with connect(database) as db:
+        store_observations(db, "lab-host", "if0", observations)
+    correlate_events(database, 5)
+    build_feature_vectors(database)
+    labels = tmp_path / "invented-recordings.json"
+    labels.write_text(json.dumps({"recordings": recordings}), encoding="utf-8")
+    return database, labels
+
+
+def test_recording_target_accepts_explicit_horizon():
+    recording = Recording("lab-host", 0, 1_000, {"port_scan": (500,)})
+    assert recording.target("port_scan", 100, 300) == 0
+    assert recording.target("port_scan", 250, 300) == 1
+    assert recording.target("port_scan", 800, 300) is None
+
+
+def test_horizon_sweep_writes_rows_and_horizon_specific_models(tmp_path, capsys):
+    database, labels = _horizon_database(tmp_path)
+    out = tmp_path / "evaluation"
+    horizons = [60, 300, 600, 900]
+
+    rows = evaluate_horizons(database, labels, out, horizons)
+    printed = capsys.readouterr().out
+
+    assert {row["horizon_s"] for row in rows} == set(horizons)
+    assert all(f"| {horizon} |" in printed for horizon in horizons)
+    assert "f1_persistence" in printed
+    for horizon in horizons:
+        assert (out / "models" / f"risk_lab-host_port_scan_h{horizon}.joblib").is_file()
+        assert (out / "models" / f"risk_lab-host_port_scan_h{horizon}.json").is_file()
+    assert (out / "evaluation.csv").is_file()
+    assert (out / "evaluation.md").is_file()
+    assert (out / "results.json").is_file()

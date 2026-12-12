@@ -18,20 +18,23 @@ from netsentry.forecast import MODEL_VERSION
 from .build_dataset import build_dataset
 
 
-def train_models(database_path, labels_path, model_dir,
-                 sequence_length=20) -> dict:
+def train_models(database_path, labels_path, model_dir, sequence_length=20, *,
+                 horizon_seconds: int | None = None,
+                 host_id: str | None = None) -> dict:
     """Fit every risk with enough chronological examples and save model pairs."""
-    dataset = build_dataset(database_path, labels_path, sequence_length)
+    effective_horizon = 600 if horizon_seconds is None else horizon_seconds
+    dataset = build_dataset(database_path, labels_path, sequence_length,
+                            effective_horizon, host_id)
     labels = Path(labels_path)
     labels_sha = hashlib.sha256(labels.read_bytes()).hexdigest()
     model_dir = Path(model_dir)
     model_dir.mkdir(parents=True, exist_ok=True)
     trained = {}
-    host = "offline"
+    host = host_id or "offline"
     try:
         labels_raw = json.loads(labels.read_text(encoding="utf-8-sig"))
         hosts = sorted({item["host_id"] for item in labels_raw.get("recordings", [])})
-        if len(hosts) == 1:
+        if host_id is None and len(hosts) == 1:
             host = hosts[0]
     except Exception:
         host = "offline"
@@ -47,8 +50,9 @@ def train_models(database_path, labels_path, model_dir,
                                        random_state=42, n_jobs=1)
         model.fit(inputs, labels_values)
         safe_host = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in host)[:80]
-        joblib_path = model_dir / f"risk_{safe_host}_{risk}.joblib"
-        metadata_path = model_dir / f"risk_{safe_host}_{risk}.json"
+        horizon_suffix = f"_h{effective_horizon}" if horizon_seconds is not None else ""
+        joblib_path = model_dir / f"risk_{safe_host}_{risk}{horizon_suffix}.joblib"
+        metadata_path = model_dir / f"risk_{safe_host}_{risk}{horizon_suffix}.json"
         joblib.dump((encoder, model), joblib_path)
         counts = {str(label): labels_values.count(label) for label in set(labels_values)}
         metadata = {
@@ -62,6 +66,7 @@ def train_models(database_path, labels_path, model_dir,
             "schema_version": SCHEMA_VERSION,
             "model_version": MODEL_VERSION,
             "host": host,
+            "horizon_seconds": effective_horizon,
         }
         metadata_path.write_text(json.dumps(metadata, sort_keys=True), encoding="utf-8")
         trained[risk] = "trained"
