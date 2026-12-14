@@ -60,7 +60,7 @@ def recording_lead_time_metrics(
             warning_times.append(at)
         previously_warned = is_warning
         previous_warning_at = at
-    leads = []
+    early_leads = []
     n_events = warned_early = warned_late = missed = false_warnings = 0
     negative_exposure_ms = 0
     assigned_warnings = set()
@@ -85,7 +85,7 @@ def recording_lead_time_metrics(
             if alert in ordered_alerts:
                 assigned_alerts.add(alert)
             warning_start = max(recording.start, alert - horizon_ms)
-            warning_end = alert_upper
+            warning_end = min(recording.end, alert + cooldown_ms)
             eligible_intervals.append((max(recording.start, event_at - horizon_ms),
                                        min(recording.end, event_at + cooldown_ms)))
             warning = next((at for at in warning_times
@@ -97,8 +97,8 @@ def recording_lead_time_metrics(
                 continue
             assigned_warnings.add(warning)
             lead_seconds = (alert - warning) / 1000
-            leads.append(lead_seconds)
             if lead_seconds > 0:
+                early_leads.append(lead_seconds)
                 warned_early += 1
             else:
                 warned_late += 1
@@ -122,10 +122,10 @@ def recording_lead_time_metrics(
 
     return {
         "n_events": n_events,
-        "warned_early": warned_early,
-        "warned_late": warned_late,
-        "missed": missed,
-        "median_lead_time_s": median(leads) if leads else None,
+        "n_early": warned_early,
+        "n_late": warned_late,
+        "n_missed": missed,
+        "median_lead_time_early_s": median(early_leads) if early_leads else None,
         "false_warnings_per_hour": (
             false_warnings / (negative_exposure_ms / 3_600_000)
             if negative_exposure_ms else None

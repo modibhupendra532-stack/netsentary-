@@ -103,8 +103,9 @@ def _unavailable_rows(host_id: str, horizons: list[int], session_count: int) -> 
         "train_abstained": None, "test_negative": None, "test_abstained": None,
         "precision": None, "recall": None, "f1": None, "f1_always_negative": None,
         "f1_training_rate": None, "f1_always_positive": None, "f1_persistence": None,
-        "threshold": None, "n_events": None, "warned_early": None, "warned_late": None,
-        "missed": None, "median_lead_time_s": None, "false_warnings_per_hour": None,
+        "threshold": None, "n_events": None, "n_early": None, "n_late": None,
+        "n_missed": None, "median_lead_time_early_s": None,
+        "false_warnings_per_hour": None,
         "verdict": "insufficient data", "warning": reason, "status": "insufficient data",
         "support": 0, "reason": reason,
     } for horizon in horizons for mode in ("without", "with") for risk in POLICIES]
@@ -218,8 +219,8 @@ def run_pipeline(database_path: Path, metadata_dir: Path, ground_truth_dir: Path
         "## Lead-time and baselines\n\n"
         "The evaluation table reports F1 against always-negative, training-positive-rate, "
         "always-positive, and causal persistence baselines. Lead-time fields use a threshold "
-        "selected on the training split only; positive lead time means the warning preceded "
-        "the rule alert or event-time fallback.",
+        "selected on the training split only; median_lead_time_early_s includes only warnings "
+        "inside the bounded early window. Warnings after the cooldown are false alarms.",
         "## Limitations\n\n"
         "Lab-only measurements; small N may make estimates unstable; this run evaluates a "
         "single host; attacks are limited to what the supplied generator produces. Synthetic "
