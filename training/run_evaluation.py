@@ -24,7 +24,8 @@ TABLE_FIELDS = (
     "host", "risk", "horizon_s", "rule_state", "train_pos", "test_pos",
     "train_negative", "train_abstained", "test_negative", "test_abstained",
     "precision", "recall", "f1",
-    "f1_always_negative", "f1_training_rate", "f1_always_positive", "f1_persistence",
+    "f1_always_negative", "f1_training_rate", "f1_always_positive",
+    "f1_time_since_last_event", "f1_persistence",
     "threshold", "n_events", "n_early", "n_late", "n_missed",
     "median_lead_time_early_s", "false_warnings_per_hour", "verdict", "warning",
 )
@@ -126,6 +127,7 @@ def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
                         "f1_always_negative": None,
                         "f1_training_rate": None,
                         "f1_always_positive": None,
+                        "f1_time_since_last_event": None,
                         "f1_persistence": None,
                         "threshold": None,
                         "n_events": None,
@@ -166,6 +168,8 @@ def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
                             "f1_always_negative": report["baseline_always_negative"]["f1"],
                             "f1_training_rate": report["baseline_training_positive_rate"]["f1"],
                             "f1_always_positive": report["baseline_always_positive"]["f1"],
+                            "f1_time_since_last_event": (
+                                report["baseline_time_since_last_event"]["f1"]),
                             "f1_persistence": persistence_f1,
                             "threshold": threshold,
                             "reason": None,
@@ -173,7 +177,8 @@ def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
                         row.update(lead_metrics)
                         baseline_f1s = (
                             row["f1_always_negative"], row["f1_training_rate"],
-                            row["f1_always_positive"], persistence_f1,
+                            row["f1_always_positive"], row["f1_time_since_last_event"],
+                            persistence_f1,
                         )
                         row["verdict"] = ("beats all baselines" if row["f1"] > max(baseline_f1s)
                                           else "does not beat all baselines")

@@ -9,6 +9,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import joblib
 from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_score
 
+from training.time_since_last_event import (elapsed_since_last_event,
+                                            fit_age_interval,
+                                            interval_predictions)
+
 
 def evaluate_models(dataset, model_dir=None, host: str | None = None,
                     horizon_seconds: int | None = None,
@@ -105,6 +109,22 @@ def evaluate_models(dataset, model_dir=None, host: str | None = None,
             "recall": recall_score(y_test, always_positive, zero_division=0),
             "f1": f1_score(y_test, always_positive, zero_division=0),
         }
+        train_timestamps = split.get("train_timestamps", list(range(len(train))))
+        test_timestamps = split.get("test_timestamps", list(range(len(test))))
+        if len(train_timestamps) != len(train) or len(test_timestamps) != len(test):
+            raise ValueError(f"{risk}: timestamps must align with train and test examples")
+        event_times = split.get("event_times", [])
+        train_ages = elapsed_since_last_event(train_timestamps, event_times)
+        test_ages = elapsed_since_last_event(test_timestamps, event_times)
+        age_interval = fit_age_interval(train_ages, y_train)
+        train_age_predictions = interval_predictions(train_ages, age_interval)
+        test_age_predictions = interval_predictions(test_ages, age_interval)
+        baseline_time_since_last_event = {
+            "train_f1": f1_score(y_train, train_age_predictions, zero_division=0),
+            "f1": f1_score(y_test, test_age_predictions, zero_division=0),
+            "interval_s": ({"lo": age_interval[0], "hi": age_interval[1]}
+                           if age_interval is not None else None),
+        }
         importances = getattr(model, "feature_importances_", None)
         feature_importances = ([
             {"feature": name, "importance": float(value)}
@@ -125,6 +145,7 @@ def evaluate_models(dataset, model_dir=None, host: str | None = None,
             "baseline_always_negative": baseline_negative,
             "baseline_training_positive_rate": baseline_positive,
             "baseline_always_positive": baseline_always_positive,
+            "baseline_time_since_last_event": baseline_time_since_last_event,
             "positive_training_rate": positive_rate,
         }
         if include_predictions:
@@ -140,8 +161,11 @@ def evaluate_models(dataset, model_dir=None, host: str | None = None,
         results[risk]["beats_always_negative"] = model_f1 > baseline_negative["f1"]
         results[risk]["beats_training_positive_rate"] = model_f1 > baseline_positive["f1"]
         results[risk]["beats_always_positive"] = model_f1 > baseline_always_positive["f1"]
+        results[risk]["beats_time_since_last_event"] = (
+            model_f1 > baseline_time_since_last_event["f1"])
         results[risk]["beats_all_baselines"] = all(
             model_f1 > baseline["f1"]
-            for baseline in (baseline_negative, baseline_positive, baseline_always_positive)
+            for baseline in (baseline_negative, baseline_positive, baseline_always_positive,
+                             baseline_time_since_last_event)
         )
     return results

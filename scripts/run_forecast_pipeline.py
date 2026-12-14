@@ -102,7 +102,8 @@ def _unavailable_rows(host_id: str, horizons: list[int], session_count: int) -> 
         "train_pos": None, "test_pos": None, "train_negative": None,
         "train_abstained": None, "test_negative": None, "test_abstained": None,
         "precision": None, "recall": None, "f1": None, "f1_always_negative": None,
-        "f1_training_rate": None, "f1_always_positive": None, "f1_persistence": None,
+        "f1_training_rate": None, "f1_always_positive": None,
+        "f1_time_since_last_event": None, "f1_persistence": None,
         "threshold": None, "n_events": None, "n_early": None, "n_late": None,
         "n_missed": None, "median_lead_time_early_s": None,
         "false_warnings_per_hour": None,
@@ -218,7 +219,8 @@ def run_pipeline(database_path: Path, metadata_dir: Path, ground_truth_dir: Path
         "## Evaluation tables\n\n" + evaluation_table,
         "## Lead-time and baselines\n\n"
         "The evaluation table reports F1 against always-negative, training-positive-rate, "
-        "always-positive, and causal persistence baselines. Lead-time fields use a threshold "
+        "always-positive, train-fitted time-since-last-event, and causal persistence baselines. "
+        "Lead-time fields use a threshold "
         "selected on the training split only; median_lead_time_early_s includes only warnings "
         "inside the bounded early window. Warnings after the cooldown are false alarms.",
         "## Limitations\n\n"

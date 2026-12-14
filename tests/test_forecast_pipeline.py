@@ -76,7 +76,7 @@ def test_pipeline_copies_db_and_writes_complete_report(tmp_path):
     assert "900" in report and "port_scan" in report
     print("SYNTHETIC port_scan: horizon_s rule_state train(+/-/abstain) "
           "test(+/-/abstain) f1 baseline_negative baseline_training_rate "
-          "baseline_positive baseline_persistence status")
+          "baseline_positive baseline_time_since_last_event baseline_persistence status")
     for row in rows:
         if row["risk"] != "port_scan":
             continue
@@ -88,6 +88,7 @@ def test_pipeline_copies_db_and_writes_complete_report(tmp_path):
             f"{row['f1_always_negative'] if row['f1_always_negative'] is not None else '-'} "
             f"{row['f1_training_rate'] if row['f1_training_rate'] is not None else '-'} "
             f"{row['f1_always_positive'] if row['f1_always_positive'] is not None else '-'} "
+            f"{row['f1_time_since_last_event'] if row['f1_time_since_last_event'] is not None else '-'} "
             f"{row['f1_persistence'] if row['f1_persistence'] is not None else '-'} "
             f"{row['verdict']}")
     for horizon in ("60", "300", "600", "900"):

@@ -37,6 +37,11 @@ def build_dataset(database_path: str | Path, labels_path: str | Path,
                    if with_rule_state else {})
     dataset = {risk: {
         "train": [], "test": [], "train_timestamps": [], "test_timestamps": [],
+        "event_times": sorted(
+            event_at
+            for recording in recordings
+            for event_at in recording.times.get(risk, ())
+        ),
         "train_window_counts": {"positive": 0, "negative": 0, "abstained": 0},
         "test_window_counts": {"positive": 0, "negative": 0, "abstained": 0},
     } for risk in POLICIES}

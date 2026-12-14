@@ -71,6 +71,7 @@ def test_separable_evaluation_and_control(tmp_path):
         separable["baseline_always_negative"]["f1"],
         separable["baseline_training_positive_rate"]["f1"],
         separable["baseline_always_positive"]["f1"],
+        separable["baseline_time_since_last_event"]["f1"],
     )
     assert separable["f1"] >= separable_baseline_f1 + 0.20
     assert separable["beats_all_baselines"]
@@ -86,6 +87,7 @@ def test_separable_evaluation_and_control(tmp_path):
         control["baseline_always_negative"]["f1"],
         control["baseline_training_positive_rate"]["f1"],
         control["baseline_always_positive"]["f1"],
+        control["baseline_time_since_last_event"]["f1"],
     )
     assert control_baseline_f1 > 0
     assert control["f1"] <= control_baseline_f1 + 0.10
@@ -143,7 +145,10 @@ def test_run_evaluation_end_to_end_on_synthetic_database(tmp_path):
 def make_real_pipeline_evaluation_db(tmp_path, control=False):
     db = tmp_path / ("control.db" if control else "separable.db")
     initialize_database(db)
-    starts = [100_000 + index * 3_500_000 for index in range(24)]
+    timing_rng = random.Random(271828)
+    starts = [100_000]
+    for _ in range(23):
+        starts.append(starts[-1] + timing_rng.randint(3_200_000, 15_000_000))
     rng = random.Random(314159)
     labels_by_recording = [index % 2 for index in range(len(starts))]
     if control:
@@ -221,7 +226,8 @@ def test_real_pipeline_separable_and_control(tmp_path, control):
         assert report["recall"] >= 0.8
         better = max(report["baseline_always_negative"]["f1"],
                      report["baseline_training_positive_rate"]["f1"],
-                     report["baseline_always_positive"]["f1"])
+                     report["baseline_always_positive"]["f1"],
+                     report["baseline_time_since_last_event"]["f1"])
         assert report["f1"] >= better + 0.20
         assert report["beats_all_baselines"]
     else:
@@ -231,6 +237,7 @@ def test_real_pipeline_separable_and_control(tmp_path, control):
         assert report["precision"] <= test_positive_rate + 0.15
         better = max(report["baseline_always_negative"]["f1"],
                      report["baseline_training_positive_rate"]["f1"],
-                     report["baseline_always_positive"]["f1"])
+                     report["baseline_always_positive"]["f1"],
+                     report["baseline_time_since_last_event"]["f1"])
         assert better > 0
         assert report["f1"] <= better + 0.10
