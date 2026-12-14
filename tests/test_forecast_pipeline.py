@@ -130,3 +130,69 @@ def test_pipeline_reports_when_fewer_than_two_sessions_exist(tmp_path):
     report = report_path.read_text(encoding="utf-8")
     assert "At least 2 sessions are required" in report
     assert "Window counts are unavailable" in report
+
+
+def test_pipeline_schedule_check_warns_only_for_nearly_periodic_sessions(tmp_path):
+    base_ms = int(datetime(2026, 3, 1, tzinfo=timezone.utc).timestamp() * 1000)
+
+    def run_fixture(name, gaps, horizon=60, observation_offset_ms=0):
+        root = tmp_path / name
+        database = root / "invented-schedule.db"
+        initialize_database(database)
+        metadata_dir = root / "metadata"
+        ground_truth_dir = root / "ground-truth"
+        metadata_dir.mkdir(parents=True)
+        ground_truth_dir.mkdir()
+        observations = []
+        run_index = 0
+        session_first_events = []
+        session_last_events = []
+        first_event = base_ms
+        for _session_index in range(2):
+            event_at = first_event
+            session_first_events.append(event_at)
+            for gap_s in gaps:
+                run_id = f"invented-{name}-{run_index:02d}"
+                (metadata_dir / f"{run_id}.json").write_text(json.dumps({
+                    "created_at": datetime.fromtimestamp(
+                        event_at / 1000, timezone.utc).isoformat(),
+                    "duration_s": 900,
+                }), encoding="utf-8")
+                (ground_truth_dir / f"{run_id}.json").write_text(json.dumps({
+                    "scenario": "port-scan",
+                    "outcome": "success",
+                }), encoding="utf-8")
+                run_index += 1
+                event_at += gap_s * 1000
+            session_last_events.append(event_at - gaps[-1] * 1000)
+            first_event = session_last_events[-1] + 2_700_000
+        for start, end in zip(session_first_events, session_last_events):
+            for step, timestamp in enumerate(range(
+                    start - 900_000 + observation_offset_ms, end + 900_001, 30_000)):
+                observations.append(Observation(
+                    timestamp, "10.0.0.2", 4200 + step % 5,
+                    "10.0.0.1", 80 + step % 2, "TCP", 60, "outbound", 2,
+                ))
+        with connect(database) as db:
+            store_observations(db, "lab-host", "if0", observations)
+        return run_pipeline(
+            database, metadata_dir, ground_truth_dir, "lab-host",
+            root / "output", horizons=[horizon],
+        ).read_text(encoding="utf-8")
+
+    periodic_report = run_fixture("periodic", [720, 720, 720, 720])
+    jittered_report = run_fixture("jittered", [300, 600, 1_200, 1_200])
+    dense_periodic_report = run_fixture(
+        "dense-periodic", [60] * 12, horizon=900, observation_offset_ms=15_000)
+
+    warning = ("WARNING: events are nearly periodic; forecast results can reflect "
+               "the schedule, not a pre-attack signal")
+    assert "Schedule check" in periodic_report
+    assert warning in periodic_report
+    assert warning not in jittered_report
+    assert "| lab-host | 1 | 4 | 720.000 | 720.000 | 720.000 | 0.000 |" in periodic_report
+    assert "| lab-host | 1 | 4 | 300.000 | 600.000 | 1200.000 |" in jittered_report
+    assert "Negative windows by horizon" in periodic_report
+    assert "| lab-host | port_scan | 60 |" in periodic_report
+    assert ("Not evaluable: zero negative windows because the horizon exceeds the median "
+            "event spacing.") in dense_periodic_report

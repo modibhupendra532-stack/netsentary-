@@ -8,6 +8,7 @@ import sys
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+from statistics import median, pstdev
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -80,6 +81,72 @@ def _format_split_times(labels_path: Path) -> str:
         cutoff_text = datetime.fromtimestamp(cutoff / 1000, timezone.utc).isoformat()
         test_text = datetime.fromtimestamp(test_start / 1000, timezone.utc).isoformat()
         lines.append(f"| {host} | {cutoff_text} | {test_text} | {len(train)} | {len(test)} |")
+    return "\n".join(lines)
+
+
+def _schedule_check(recordings) -> str:
+    """Report within-session event-gap variability without exposing event timestamps."""
+    lines = [
+        "| Host | Session | Events | Gap min (s) | Gap median (s) | "
+        "Gap max (s) | Gap CV (std/mean) |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for index, recording in enumerate(recordings, start=1):
+        event_times = sorted(
+            at for risk_events in recording.times.values() for at in risk_events)
+        gaps_s = [(right - left) / 1000 for left, right in zip(event_times, event_times[1:])]
+        if gaps_s:
+            mean_gap = sum(gaps_s) / len(gaps_s)
+            cv = pstdev(gaps_s) / mean_gap if mean_gap else None
+            cv_text = f"{cv:.3f}" if cv is not None else "-"
+            lines.append(
+                f"| {recording.host} | {index} | {len(event_times)} | "
+                f"{min(gaps_s):.3f} | {median(gaps_s):.3f} | {max(gaps_s):.3f} | "
+                f"{cv_text} |")
+            if cv is not None and cv < 0.2:
+                lines.append(
+                    "\nWARNING: events are nearly periodic; forecast results can reflect "
+                    "the schedule, not a pre-attack signal")
+        else:
+            lines.append(f"| {recording.host} | {index} | 0 | - | - | - | - |")
+    return "\n".join(lines)
+
+
+def _negative_windows_check(rows: list[dict], recordings) -> str:
+    """Show negative labels by risk/horizon and flag zero-negative evaluations."""
+    lines = [
+        "| Host | Risk | Horizon (s) | Train negatives | Test negatives | Total | Note |",
+        "|---|---|---:|---:|---:|---:|---|",
+    ]
+    for row in rows:
+        if row["rule_state"] != "without":
+            continue
+        train_negative = row["train_negative"]
+        test_negative = row["test_negative"]
+        if train_negative is None or test_negative is None:
+            lines.append(
+                f"| {row['host']} | {row['risk']} | {row['horizon_s']} | - | - | - | "
+                f"{row['reason']} |")
+            continue
+        total = train_negative + test_negative
+        note = ""
+        if total == 0:
+            risk_events = sorted(
+                at for recording in recordings
+                for at in recording.times.get(row["risk"], ()))
+            event_gaps = [(right - left) / 1000
+                          for left, right in zip(risk_events, risk_events[1:])]
+            if event_gaps and row["horizon_s"] > median(event_gaps):
+                note = ("Not evaluable: zero negative windows because the horizon exceeds "
+                        "the median event spacing.")
+            else:
+                note = ("Not evaluable: zero negative windows; labeled telemetry coverage "
+                        "contains no negatives.")
+        lines.append(
+            f"| {row['host']} | {row['risk']} | {row['horizon_s']} | "
+            f"{train_negative} | {test_negative} | {total} | {note} |")
+    if len(lines) == 2:
+        lines.append("| - | - | - | - | - | - | No evaluation rows |")
     return "\n".join(lines)
 
 
@@ -187,6 +254,7 @@ def run_pipeline(database_path: Path, metadata_dir: Path, ground_truth_dir: Path
         + _format_split_times(labels_path) if len(sessions) >= 2 else session_warning
     )
     evaluation_table = (out_dir / "evaluation.md").read_text(encoding="utf-8")
+    schedule_table = _schedule_check(sessions)
     count_rows = [row for row in rows if row["rule_state"] == "without"]
     count_table = (
         "| Host | Risk | Horizon (s) | Train + | Train - | Train abstained | "
@@ -210,6 +278,11 @@ def run_pipeline(database_path: Path, metadata_dir: Path, ground_truth_dir: Path
         "# NetSentry Forecast Evaluation Report",
         "## Runs per scenario\n\n" + scenario_table,
         "## Chronological train/test split\n\n" + split_table,
+        "## Schedule check\n\n"
+        "Inter-event gaps are calculated within each converted session.\n\n"
+        + schedule_table,
+        "## Negative windows by horizon\n\n"
+        + _negative_windows_check(rows, sessions),
         "## Window counts by risk and horizon\n\n"
         "Counts are positive / negative / abstained windows on the chronological split.\n\n"
         + count_table,
