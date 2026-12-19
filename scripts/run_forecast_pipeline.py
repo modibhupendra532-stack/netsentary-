@@ -91,6 +91,7 @@ def _schedule_check(recordings) -> str:
         "Gap max (s) | Gap CV (std/mean) |",
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
+    nearly_periodic = False
     for index, recording in enumerate(recordings, start=1):
         event_times = sorted(
             at for risk_events in recording.times.values() for at in risk_events)
@@ -104,11 +105,15 @@ def _schedule_check(recordings) -> str:
                 f"{min(gaps_s):.3f} | {median(gaps_s):.3f} | {max(gaps_s):.3f} | "
                 f"{cv_text} |")
             if cv is not None and cv < 0.2:
-                lines.append(
-                    "\nWARNING: events are nearly periodic; forecast results can reflect "
-                    "the schedule, not a pre-attack signal")
+                nearly_periodic = True
         else:
             lines.append(f"| {recording.host} | {index} | 0 | - | - | - | - |")
+    if nearly_periodic:
+        lines.extend((
+            "",
+            "WARNING: events are nearly periodic; forecast results can reflect "
+            "the schedule, not a pre-attack signal",
+        ))
     return "\n".join(lines)
 
 

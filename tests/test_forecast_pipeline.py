@@ -11,8 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from netsentry.correlate import correlate_events
 from netsentry.database import connect, initialize_database
 from netsentry.features import build_feature_vectors
+from netsentry.forecast import Recording
 from netsentry.storage import Observation, store_observations
-from scripts.run_forecast_pipeline import run_pipeline
+from scripts.run_forecast_pipeline import _schedule_check, run_pipeline
 
 
 def test_pipeline_copies_db_and_writes_complete_report(tmp_path):
@@ -196,3 +197,22 @@ def test_pipeline_schedule_check_warns_only_for_nearly_periodic_sessions(tmp_pat
     assert "| lab-host | port_scan | 60 |" in periodic_report
     assert ("Not evaluable: zero negative windows because the horizon exceeds the median "
             "event spacing.") in dense_periodic_report
+
+
+def test_schedule_warning_is_after_a_valid_table_and_printed_once():
+    recordings = [
+        Recording("host-a", 0, 10_000, {"port_scan": (1_000, 2_000, 3_000)}),
+        Recording("host-b", 20_000, 30_000, {"port_scan": (21_000, 22_000, 23_000)}),
+    ]
+
+    report = _schedule_check(recordings)
+
+    warning = "WARNING: events are nearly periodic; forecast results can reflect "
+    table, warning_text = report.split("\n\n", 1)
+    table_lines = table.splitlines()
+    column_count = len(table_lines[0].split("|")) - 2
+    assert len(table_lines) == 4
+    assert all(line.startswith("|") and line.endswith("|") for line in table_lines)
+    assert all(len(line.split("|")) - 2 == column_count for line in table_lines)
+    assert warning in warning_text
+    assert report.count("WARNING: events are nearly periodic") == 1
