@@ -1,0 +1,189 @@
+"""Synthetic-only tests for the CIC-IDS2017 rules-evaluation pipeline."""
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from netsentry.database import connect, initialize_database
+from scripts.eval_rules_on_cicids import (
+    EvaluationError,
+    NormalizedFlow,
+    REPO_ROOT,
+    _create_evaluation_tables,
+    _evaluate,
+    _insert_flow,
+    _load_evaluation_data,
+    _validate_work_database,
+    run_rules_pipeline,
+)
+
+
+@pytest.fixture
+def path(tmp_path: Path) -> Path:
+    database_path = tmp_path / "synthetic-eval.db"
+    initialize_database(database_path)
+    with connect(database_path) as db:
+        _create_evaluation_tables(db)
+    return database_path
+
+
+def add_flow(
+    db,
+    timestamp_ms: int,
+    *,
+    src_ip: str = "198.51.100.10",
+    src_port: int = 40_000,
+    dst_ip: str = "192.168.10.50",
+    dst_port: int = 22,
+    label_group: str = "brute_force",
+    syn_count: int = 1,
+    ack_count: int = 0,
+) -> None:
+    flow = NormalizedFlow(
+        timestamp_ms=timestamp_ms,
+        src_ip=src_ip,
+        src_port=src_port,
+        dst_ip=dst_ip,
+        dst_port=dst_port,
+        protocol="TCP",
+        packets=1,
+        byte_count=60,
+        syn_count=syn_count,
+        duration_us=0,
+        label_group=label_group,
+    )
+    _insert_flow(db, flow, ack_count)
+
+
+def detectors(path: Path) -> set[str]:
+    with connect(path, read_only=True) as db:
+        return {
+            row[0]
+            for row in db.execute(
+                "SELECT DISTINCT json_extract(evidence_json, '$[0].detector') FROM alerts"
+            )
+        }
+
+
+def test_fifteen_port_syn_burst_triggers_port_scan(path: Path) -> None:
+    start = 1_500_000_000_000
+    with connect(path) as db:
+        for index in range(15):
+            add_flow(
+                db,
+                start + index * 1_000,
+                src_ip="198.51.100.20",
+                src_port=40_000 + index,
+                dst_port=1_000 + index,
+                label_group="port_scan",
+            )
+
+    run_rules_pipeline(path)
+
+    assert "port_scan" in detectors(path)
+    _, _, _, alerts = _load_evaluation_data(path)
+    assert alerts and all(alert["minute"] == start // 60_000 for alert in alerts)
+
+
+def test_twenty_connections_to_ssh_trigger_brute_force(path: Path) -> None:
+    start = 1_500_000_000_000
+    with connect(path) as db:
+        for index in range(20):
+            add_flow(
+                db,
+                start + index * 1_000,
+                src_ip="198.51.100.21",
+                src_port=41_000 + index,
+                dst_port=22,
+                label_group="brute_force",
+            )
+
+    run_rules_pipeline(path)
+
+    assert "brute_force" in detectors(path)
+
+
+def test_normal_traffic_triggers_neither_rule(path: Path) -> None:
+    start = 1_500_000_000_000
+    with connect(path) as db:
+        for index in range(10):
+            add_flow(
+                db,
+                start + index * 1_000,
+                src_ip="192.168.10.50",
+                src_port=42_000 + index,
+                dst_ip="203.0.113.8",
+                dst_port=443,
+                label_group="benign",
+                syn_count=1,
+                ack_count=1,
+            )
+
+    run_rules_pipeline(path)
+
+    assert detectors(path) == set()
+
+
+def test_flow_mapping_preserves_flags_counts_and_duration(path: Path) -> None:
+    start = 1_500_000_000_000
+    with connect(path) as db:
+        _insert_flow(db, NormalizedFlow(
+            timestamp_ms=start,
+            src_ip="198.51.100.10",
+            src_port=45_000,
+            dst_ip="192.168.10.50",
+            dst_port=80,
+            protocol="TCP",
+            packets=1,
+            byte_count=60,
+            syn_count=3,
+            duration_us=2_500,
+            label_group="port_scan",
+        ), ack_count=1)
+        row = db.execute("""
+            SELECT first_seen_ms, last_seen_ms, tcp_flags, syn_count, direction
+            FROM network_events
+        """).fetchone()
+
+    assert tuple(row) == (start, start + 2, 18, 3, "inbound")
+
+
+def test_work_database_refuses_repository_and_production_paths(tmp_path: Path) -> None:
+    production = tmp_path / "configured-production.db"
+    with pytest.raises(EvaluationError, match="outside the repository"):
+        _validate_work_database(REPO_ROOT / "not-created.db", production)
+    with pytest.raises(EvaluationError, match="configured production"):
+        _validate_work_database(production, production)
+    stale = tmp_path / "stale.db"
+    Path(str(stale) + "-wal").touch()
+    with pytest.raises(EvaluationError, match="must be new"):
+        _validate_work_database(stale, production)
+
+
+def test_burst_evaluation_uses_event_minutes_and_reports_other_detectors() -> None:
+    labels = {
+        "port_scan": {10, 15, 21},
+        "brute_force": {30},
+        "benign": {8, 40},
+    }
+    observed = {8, 10, 15, 21, 30, 40}
+    attacks = {10, 15, 21, 30}
+    alerts = [
+        {"detector": "port_scan", "minute": 9},
+        {"detector": "port_scan", "minute": 40},
+        {"detector": "udp_scan", "minute": 15},
+        {"detector": "brute_force", "minute": 30},
+    ]
+
+    bursts, summaries, benign_minutes = _evaluate(labels, observed, attacks, alerts)
+    scan = next(result for result in summaries if result["detector"] == "port_scan")
+
+    assert benign_minutes == 2
+    assert scan["bursts"] == 2 and scan["detected_bursts"] == 1
+    assert scan["false_alarms"] == 1
+    first_scan_burst = next(row for row in bursts if row["label_group"] == "port_scan")
+    assert first_scan_burst["minutes_to_first_alert"] == -1
+    assert first_scan_burst["other_detectors"] == "udp_scan"
