@@ -66,6 +66,13 @@ def test_horizon_sweep_writes_rows_and_horizon_specific_models(tmp_path, capsys)
     assert {row["horizon_s"] for row in rows} == set(horizons)
     assert all(f"| {horizon} |" in printed for horizon in horizons)
     assert "f1_persistence" in printed
+    evaluated = [row for row in rows if row["status"] == "evaluated"]
+    assert evaluated
+    assert all(0 <= row["brier_model"] <= 1 for row in evaluated)
+    assert all(0 <= row["brier_always_negative"] <= 1 for row in evaluated)
+    assert all(0 <= row["brier_training_rate"] <= 1 for row in evaluated)
+    assert all(0 <= row["brier_persistence"] <= 1 for row in evaluated)
+    assert "Brier scores" in (out / "evaluation.md").read_text(encoding="utf-8")
     for horizon in horizons:
         assert (out / "models" / f"risk_lab-host_port_scan_h{horizon}.joblib").is_file()
         assert (out / "models" / f"risk_lab-host_port_scan_h{horizon}.json").is_file()

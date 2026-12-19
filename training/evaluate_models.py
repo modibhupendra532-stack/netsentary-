@@ -7,7 +7,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import joblib
-from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_score
+from sklearn.metrics import (brier_score_loss, confusion_matrix, f1_score,
+                             precision_score, recall_score)
 
 from netsentry.forecast import MIN_EXAMPLES
 from training.time_since_last_event import (elapsed_since_last_event,
@@ -15,6 +16,15 @@ from training.time_since_last_event import (elapsed_since_last_event,
                                             fit_age_threshold,
                                             fit_age_interval,
                                             interval_predictions)
+
+
+def _brier_score(labels: list[int], probabilities: list[float]) -> float:
+    """Return mean squared probability error for binary outcomes."""
+    if len(labels) != len(probabilities):
+        raise ValueError("labels and probabilities must have matching lengths")
+    if not labels:
+        raise ValueError("Brier score requires at least one label")
+    return float(brier_score_loss(labels, probabilities, pos_label=1))
 
 
 def evaluate_models(dataset, model_dir=None, host: str | None = None,
@@ -83,8 +93,14 @@ def evaluate_models(dataset, model_dir=None, host: str | None = None,
 
         X_test = [features for features, _ in test]
         X_train = [features for features, _ in train]
-        y_pred = model.predict(encoder.transform(X_test))
+        X_test_encoded = encoder.transform(X_test)
+        y_pred = model.predict(X_test_encoded)
         y_pred = [int(value) for value in y_pred]
+        class_labels = list(model.classes_)
+        positive_index = class_labels.index(1)
+        test_probabilities = [
+            float(row[positive_index]) for row in model.predict_proba(X_test_encoded)
+        ]
         cm = confusion_matrix(y_test, y_pred, labels=[0, 1]).tolist()
         tn = cm[0][0]
         fp = cm[0][1]
@@ -104,11 +120,14 @@ def evaluate_models(dataset, model_dir=None, host: str | None = None,
             "precision": precision_score(y_test, negative, zero_division=0),
             "recall": recall_score(y_test, negative, zero_division=0),
             "f1": f1_score(y_test, negative, zero_division=0),
+            "brier_score": _brier_score(y_test, [0.0] * support),
         }
+        training_rate_probabilities = [positive_rate for _ in y_test]
         baseline_positive = {
             "precision": precision_score(y_test, positive, zero_division=0),
             "recall": recall_score(y_test, positive, zero_division=0),
             "f1": f1_score(y_test, positive, zero_division=0),
+            "brier_score": _brier_score(y_test, training_rate_probabilities),
         }
         baseline_always_positive = {
             "precision": precision_score(y_test, always_positive, zero_division=0),
@@ -152,6 +171,7 @@ def evaluate_models(dataset, model_dir=None, host: str | None = None,
             "precision": precision,
             "recall": recall,
             "f1": f1,
+            "brier_score": _brier_score(y_test, test_probabilities),
             "false_positive_rate": false_positive_rate,
             "confusion_matrix": {"tn": tn, "fp": fp, "fn": fn, "tp": tp},
             "support": support,
@@ -164,14 +184,10 @@ def evaluate_models(dataset, model_dir=None, host: str | None = None,
             "positive_training_rate": positive_rate,
         }
         if include_predictions:
-            class_labels = list(model.classes_)
-            positive_index = class_labels.index(1)
             results[risk]["train_probabilities"] = [
                 float(row[positive_index]) for row in model.predict_proba(encoder.transform(X_train))
             ]
-            results[risk]["test_probabilities"] = [
-                float(row[positive_index]) for row in model.predict_proba(encoder.transform(X_test))
-            ]
+            results[risk]["test_probabilities"] = test_probabilities
         model_f1 = f1
         results[risk]["beats_always_negative"] = model_f1 > baseline_negative["f1"]
         results[risk]["beats_training_positive_rate"] = model_f1 > baseline_positive["f1"]

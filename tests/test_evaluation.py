@@ -18,6 +18,7 @@ from netsentry.features import build_feature_vectors
 from netsentry.forecast import (MIN_EXAMPLES, POLICIES, Anchor, Recording, _anchors,
                                 _distribution, chronological_recording_split, load_recordings)
 from training.evaluate_models import evaluate_models
+from training.evaluate_models import _brier_score
 
 
 def test_chronological_split_accepts_disjoint_and_rejects_overlap():
@@ -100,6 +101,10 @@ def test_evaluation_insufficient_data(tmp_path):
                              "test": [({"signal": 1}, 1)]}}
     report = evaluate_models(dataset, tmp_path)
     assert report["port_scan"]["status"] == "insufficient data"
+
+
+def test_brier_score_matches_hand_computed_example():
+    assert _brier_score([1, 0], [.8, .4]) == pytest.approx(.1)
 
 
 def test_evaluation_missing_test_class_is_insufficient(tmp_path):

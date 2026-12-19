@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT))
 from netsentry.forecast import (POLICIES, chronological_recording_split,
                                load_recordings)
 from training.build_dataset import build_dataset
-from training.evaluate_models import evaluate_models
+from training.evaluate_models import _brier_score, evaluate_models
 from training.lead_time import choose_threshold, recording_lead_time_metrics
 from training.rule_state import persistence_predictions, rule_alert_times
 from training.train_models import train_models
@@ -26,6 +26,7 @@ TABLE_FIELDS = (
     "precision", "recall", "f1",
     "f1_always_negative", "f1_training_rate", "f1_always_positive",
     "f1_time_since_last_event", "f1_elapsed_at_least", "f1_persistence",
+    "brier_model", "brier_always_negative", "brier_training_rate", "brier_persistence",
     "threshold", "n_events", "n_early", "n_late", "n_missed",
     "median_lead_time_early_s", "false_warnings_per_hour",
     "n_continuous_warned", "n_continuous_missed", "median_continuous_lead_time_s",
@@ -132,6 +133,10 @@ def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
                         "f1_time_since_last_event": None,
                         "f1_elapsed_at_least": None,
                         "f1_persistence": None,
+                        "brier_model": None,
+                        "brier_always_negative": None,
+                        "brier_training_rate": None,
+                        "brier_persistence": None,
                         "threshold": None,
                         "n_events": None,
                         "n_early": None,
@@ -157,6 +162,7 @@ def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
                         from sklearn.metrics import f1_score
 
                         persistence_f1 = f1_score(y_test, persistence, zero_division=0)
+                        persistence_brier = _brier_score(y_test, [float(value) for value in persistence])
                         train_probabilities = report["train_probabilities"]
                         threshold = choose_threshold(
                             [label for _, label in split["train"]], train_probabilities,
@@ -180,6 +186,12 @@ def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
                             "f1_elapsed_at_least": (
                                 report["baseline_elapsed_at_least"]["f1"]),
                             "f1_persistence": persistence_f1,
+                            "brier_model": report["brier_score"],
+                            "brier_always_negative": (
+                                report["baseline_always_negative"]["brier_score"]),
+                            "brier_training_rate": (
+                                report["baseline_training_positive_rate"]["brier_score"]),
+                            "brier_persistence": persistence_brier,
                             "threshold": threshold,
                             "reason": None,
                         })
@@ -201,8 +213,9 @@ def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
         writer.writeheader()
         writer.writerows(rows)
     table = markdown_table(rows)
-    (out_dir / "evaluation.md").write_text(table + "\n", encoding="utf-8")
-    print(table)
+    report_text = "Brier scores are mean squared probability errors; lower is better.\n\n" + table
+    (out_dir / "evaluation.md").write_text(report_text + "\n", encoding="utf-8")
+    print(report_text)
     return rows
 
 

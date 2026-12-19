@@ -177,6 +177,8 @@ def _unavailable_rows(host_id: str, horizons: list[int], session_count: int) -> 
         "f1_training_rate": None, "f1_always_positive": None,
         "f1_time_since_last_event": None, "f1_elapsed_at_least": None,
         "f1_persistence": None,
+        "brier_model": None, "brier_always_negative": None,
+        "brier_training_rate": None, "brier_persistence": None,
         "threshold": None, "n_events": None, "n_early": None, "n_late": None,
         "n_missed": None, "median_lead_time_early_s": None,
         "false_warnings_per_hour": None, "n_continuous_warned": None,
@@ -303,6 +305,8 @@ def run_pipeline(database_path: Path, metadata_dir: Path, ground_truth_dir: Path
         "always-positive, train-fitted time-since-last-event, and causal persistence baselines. "
         "The one-sided elapsed-at-least baseline uses a threshold fitted on training recordings "
         "only. "
+        "Brier scores are reported for the model, always-negative, training-rate and persistence "
+        "baselines; lower is better. "
         "Lead-time fields use a threshold "
         "selected on the training split only; median_lead_time_early_s includes only warnings "
         "inside the bounded early window. The existing n_events, n_early, n_late, n_missed, "
