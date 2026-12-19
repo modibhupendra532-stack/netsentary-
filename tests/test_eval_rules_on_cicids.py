@@ -12,11 +12,14 @@ from scripts.eval_rules_on_cicids import (
     EvaluationError,
     NormalizedFlow,
     REPO_ROOT,
+    RunStats,
     _create_evaluation_tables,
     _evaluate,
     _insert_flow,
     _load_evaluation_data,
+    _tcp_flags,
     _validate_work_database,
+    _write_reports,
     run_rules_pipeline,
 )
 
@@ -41,6 +44,10 @@ def add_flow(
     label_group: str = "brute_force",
     syn_count: int = 1,
     ack_count: int = 0,
+    protocol: str = "TCP",
+    packets: int = 1,
+    byte_count: int = 60,
+    flag_mode: str = "strict",
 ) -> None:
     flow = NormalizedFlow(
         timestamp_ms=timestamp_ms,
@@ -48,14 +55,14 @@ def add_flow(
         src_port=src_port,
         dst_ip=dst_ip,
         dst_port=dst_port,
-        protocol="TCP",
-        packets=1,
-        byte_count=60,
+        protocol=protocol,
+        packets=packets,
+        byte_count=byte_count,
         syn_count=syn_count,
         duration_us=0,
         label_group=label_group,
     )
-    _insert_flow(db, flow, ack_count)
+    _insert_flow(db, flow, ack_count, flag_mode=flag_mode)
 
 
 def detectors(path: Path) -> set[str]:
@@ -151,6 +158,63 @@ def test_flow_mapping_preserves_flags_counts_and_duration(path: Path) -> None:
     assert tuple(row) == (start, start + 2, 18, 3, "inbound")
 
 
+def test_strict_mode_does_not_infer_syn_for_small_flows(path: Path) -> None:
+    start = 1_500_000_000_000
+    with connect(path) as db:
+        for index in range(15):
+            add_flow(
+                db,
+                start + index * 1_000,
+                src_port=45_000 + index,
+                dst_port=1_000 + index,
+                label_group="port_scan",
+                syn_count=0,
+                flag_mode="strict",
+            )
+        flags = [row[0] for row in db.execute("SELECT tcp_flags FROM network_events")]
+
+    assert len(flags) == 15
+    assert all(value & 2 == 0 for value in flags)
+
+
+def test_inferred_mode_uses_only_tcp_flow_metadata_not_labels(path: Path) -> None:
+    start = 1_500_000_000_000
+    with connect(path) as db:
+        for index in range(15):
+            add_flow(
+                db,
+                start + index * 1_000,
+                src_port=46_000 + index,
+                dst_port=2_000 + index,
+                label_group="port_scan" if index % 2 == 0 else "benign",
+                syn_count=0,
+                flag_mode="inferred",
+            )
+        add_flow(
+            db, start + 20_000, src_port=47_000, dst_port=3_000, syn_count=0,
+            byte_count=513, label_group="port_scan", flag_mode="inferred",
+        )
+        add_flow(
+            db, start + 21_000, src_port=47_001, dst_port=3_001, syn_count=0,
+            protocol="UDP", label_group="port_scan", flag_mode="inferred",
+        )
+        add_flow(
+            db, start + 22_000, src_port=47_002, dst_port=3_002, syn_count=0,
+            ack_count=1, flag_mode="inferred",
+        )
+        rows = list(db.execute("SELECT dst_port, protocol, tcp_flags FROM network_events"))
+
+    small_tcp = [row for row in rows if 2_000 <= row["dst_port"] < 2_015]
+    assert len(small_tcp) == 15 and all(row["tcp_flags"] & 2 for row in small_tcp)
+    assert next(row for row in rows if row["dst_port"] == 3_000)["tcp_flags"] & 2 == 0
+    assert next(row for row in rows if row["dst_port"] == 3_001)["tcp_flags"] & 2 == 0
+    assert next(row for row in rows if row["dst_port"] == 3_001)["protocol"] == "UDP"
+    assert next(row for row in rows if row["dst_port"] == 3_002)["tcp_flags"] == 18
+    assert _tcp_flags("TCP", 0, 1, 60, 0, "inferred") == 2
+    assert _tcp_flags("UDP", 0, 1, 60, 0, "inferred") == 0
+    assert _tcp_flags("TCP", 0, 1, 513, 0, "inferred") == 0
+
+
 def test_work_database_refuses_repository_and_production_paths(tmp_path: Path) -> None:
     production = tmp_path / "configured-production.db"
     with pytest.raises(EvaluationError, match="outside the repository"):
@@ -183,7 +247,42 @@ def test_burst_evaluation_uses_event_minutes_and_reports_other_detectors() -> No
 
     assert benign_minutes == 2
     assert scan["bursts"] == 2 and scan["detected_bursts"] == 1
+    assert scan["multi_minute_bursts"] == 1
+    assert scan["detection_rate_excluding_single_minute_pct"] == 100
+    assert scan["total_alerts"] == 2
+    assert scan["alerts_inside_attack_bursts"] == 0
+    assert scan["alerts_outside_attack_bursts"] == 2
     assert scan["false_alarms"] == 1
     first_scan_burst = next(row for row in bursts if row["label_group"] == "port_scan")
     assert first_scan_burst["minutes_to_first_alert"] == -1
     assert first_scan_burst["other_detectors"] == "udp_scan"
+    single_minute = next(row for row in bursts if row["label_group"] == "brute_force")
+    assert single_minute["burst_type"] == "single-minute burst"
+
+
+def test_mode_reports_are_separate_and_disclose_inference(path: Path, tmp_path: Path) -> None:
+    labels = {"port_scan": {10}, "benign": {11}}
+    bursts, summaries, benign_minutes = _evaluate(
+        labels, {10, 11}, {10}, [{"detector": "port_scan", "minute": 10}]
+    )
+    run_stats = RunStats(2, 2, 0, 0)
+
+    inferred, _ = _write_reports(
+        tmp_path, path, run_stats, bursts, summaries, benign_minutes, labels, "inferred"
+    )
+    strict, _ = _write_reports(
+        tmp_path, path, run_stats, bursts, summaries, benign_minutes, labels, "strict"
+    )
+
+    inferred_text = inferred.read_text(encoding="utf-8")
+    strict_text = strict.read_text(encoding="utf-8")
+    assert inferred.name == "report_inferred.md"
+    assert strict.name == "report_strict.md"
+    assert "flag mode: inferred" in inferred_text
+    assert (
+        "SYN was inferred from flow size because CIC-IDS2017 PortScan flows carry no SYN flags"
+        in inferred_text
+    )
+    assert "single-minute burst" in inferred_text
+    assert "flag mode: strict" in strict_text
+    assert "SYN was inferred from flow size" not in strict_text

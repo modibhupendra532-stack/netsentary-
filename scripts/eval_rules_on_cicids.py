@@ -27,7 +27,7 @@ from netsentry.settings import SettingsError, load_settings
 
 LOG = logging.getLogger("netsentry.cicids_evaluation")
 INPUT_CSV = Path(r"C:\datasets\analysis_out\flows_normalized.csv")
-DEFAULT_WORK_DB = Path(r"C:\datasets\eval\cicids_eval.db")
+DEFAULT_WORK_DB = Path(r"C:\datasets\eval\cicids_eval_strict.db")
 REPORT_DIR = Path(r"C:\datasets\eval")
 MONITORED_IP = "192.168.10.50"
 HOST_ID = "cic-victim"
@@ -278,12 +278,37 @@ def _ack_counts(source_csv: Path, source_lines: Iterable[int]) -> Iterator[int]:
         raise EvaluationError(f"Could not read original source CSV {source_csv}: {exc}") from exc
 
 
-def _insert_flow(db: sqlite3.Connection, flow: NormalizedFlow, ack_count: int) -> None:
+def _tcp_flags(
+    protocol: str,
+    syn_count: int,
+    packets: int,
+    byte_count: int,
+    ack_count: int,
+    flag_mode: str = "strict",
+) -> int:
+    """Map available counts to flags without consulting labels."""
+    if flag_mode not in {"strict", "inferred"}:
+        raise ValueError("flag_mode must be strict or inferred")
+    syn = syn_count > 0
+    if flag_mode == "inferred" and protocol == "TCP" and packets <= 4 and byte_count <= 512:
+        syn = True
+    return (2 if syn else 0) | (16 if ack_count > 0 else 0)
+
+
+def _insert_flow(
+    db: sqlite3.Connection,
+    flow: NormalizedFlow,
+    ack_count: int,
+    *,
+    flag_mode: str = "strict",
+) -> None:
     """Map one normalized flow into NetSentry's network-event schema and retain its label minute."""
     direction = "inbound" if flow.dst_ip == MONITORED_IP else "outbound"
     first_seen_ms = flow.timestamp_ms
     last_seen_ms = first_seen_ms + max(0, flow.duration_us // 1000)
-    flags = (2 if flow.syn_count > 0 else 0) | (16 if ack_count > 0 else 0)
+    flags = _tcp_flags(
+        flow.protocol, flow.syn_count, flow.packets, flow.byte_count, ack_count, flag_mode
+    )
     db.execute(_INSERT_FLOW, (
         HOST_ID, INTERFACE, first_seen_ms, last_seen_ms, flow.src_ip, flow.src_port,
         flow.dst_ip, flow.dst_port, flow.protocol, flow.packets, flow.byte_count,
@@ -299,6 +324,8 @@ def _ingest_source_files(
     input_csv: Path,
     db: sqlite3.Connection,
     progress: Callable[[str], None] = print,
+    *,
+    flag_mode: str = "strict",
 ) -> int:
     """Process each source CSV in order, reading ACK counts without modifying source files."""
     sources = db.execute(
@@ -334,7 +361,7 @@ def _ingest_source_files(
                     packets=row["packets"], byte_count=row["byte_count"], syn_count=row["syn_count"],
                     duration_us=row["flow_duration_us"], label_group=row["label_group"],
                 )
-                _insert_flow(db, flow, ack_count)
+                _insert_flow(db, flow, ack_count, flag_mode=flag_mode)
                 inserted_rows += 1
             try:
                 next(ack_iter)
@@ -452,6 +479,11 @@ def _evaluate(
                 "burst_index": number,
                 "start_minute": burst.start_minute,
                 "end_minute": burst.end_minute,
+                "burst_type": (
+                    "single-minute burst"
+                    if burst.start_minute == burst.end_minute
+                    else "multi-minute burst"
+                ),
                 "detected": first is not None,
                 "minutes_to_first_alert": first["minute"] - burst.start_minute if first else None,
                 "other_detectors": ", ".join(other_detectors),
@@ -460,21 +492,42 @@ def _evaluate(
     benign_minutes = observed_minutes - attack_minutes
     benign_hours = len(benign_minutes) / 60
     detector_rows: list[dict] = []
-    for group in ("port_scan", "brute_force"):
-        if group not in groups:
-            target_bursts: list[dict] = []
-        else:
-            target_bursts = [row for row in burst_rows if row["label_group"] == group]
+    detector_names = {"port_scan", "brute_force"}
+    detector_names.update(alert["detector"] for alert in alerts)
+    for detector in sorted(detector_names):
+        target_bursts = [row for row in burst_rows if row["label_group"] == detector]
+        multi_minute_bursts = [
+            row for row in target_bursts if row["burst_type"] != "single-minute burst"
+        ]
         false_alarms = sum(
-            alert["detector"] == group and not _alert_near_attack(alert["minute"], attack_minutes)
+            alert["detector"] == detector and not _alert_near_attack(alert["minute"], attack_minutes)
             for alert in alerts
         )
         detected = sum(row["detected"] for row in target_bursts)
+        detected_multi_minute = sum(row["detected"] for row in multi_minute_bursts)
+        detector_alerts = [alert for alert in alerts if alert["detector"] == detector]
+        inside_bursts = sum(
+            any(
+                burst.start_minute <= alert["minute"] <= burst.end_minute
+                for bursts in groups.values()
+                for burst in bursts
+            )
+            for alert in detector_alerts
+        )
         detector_rows.append({
-            "detector": group,
+            "detector": detector,
             "bursts": len(target_bursts),
             "detected_bursts": detected,
             "detection_rate_pct": 100 * detected / len(target_bursts) if target_bursts else None,
+            "multi_minute_bursts": len(multi_minute_bursts),
+            "detected_multi_minute_bursts": detected_multi_minute,
+            "detection_rate_excluding_single_minute_pct": (
+                100 * detected_multi_minute / len(multi_minute_bursts)
+                if multi_minute_bursts else None
+            ),
+            "total_alerts": len(detector_alerts),
+            "alerts_inside_attack_bursts": inside_bursts,
+            "alerts_outside_attack_bursts": len(detector_alerts) - inside_bursts,
             "false_alarms": false_alarms,
             "benign_minutes": len(benign_minutes),
             "false_alarms_per_benign_hour": false_alarms / benign_hours if benign_hours else None,
@@ -490,10 +543,12 @@ def _write_reports(
     detector_rows: list[dict],
     benign_minutes: int,
     labels: dict[str, set[int]],
+    flag_mode: str,
 ) -> tuple[Path, Path]:
     """Write a Markdown summary and a row-oriented CSV report."""
     report_dir.mkdir(parents=True, exist_ok=True)
-    markdown_path, csv_path = report_dir / "report.md", report_dir / "report.csv"
+    markdown_path = report_dir / f"report_{flag_mode}.md"
+    csv_path = report_dir / f"report_{flag_mode}.csv"
     network_events = 0
     with connect(database_path, read_only=True) as db:
         network_events = db.execute("SELECT COUNT(*) FROM network_events").fetchone()[0]
@@ -505,7 +560,7 @@ def _write_reports(
     }
     skipped = run_stats.rows_skipped_bad_duration + run_stats.rows_skipped_other_hosts
     lines = [
-        "# CIC-IDS2017 NetSentry rules evaluation (approximate)",
+        f"# CIC-IDS2017 NetSentry rules evaluation (approximate; flag mode: {flag_mode})",
         "",
         "This is an offline, label-based external check of NetSentry's own rule detectors. "
         "It does not use the documented UNB attack time windows.",
@@ -524,13 +579,20 @@ def _write_reports(
         "- Direction is inbound when the destination is `192.168.10.50`, otherwise outbound.",
         "- SYN bit 2 is set when normalized `syn_count > 0`; ACK bit 16 is set when the original "
         "source row's `ACK Flag Count > 0`. This count-to-bit mapping is approximate.",
+    ]
+    if flag_mode == "inferred":
+        lines.append(
+            "- In inferred mode, SYN was inferred from flow size because CIC-IDS2017 PortScan "
+            "flows carry no SYN flags, so the result is approximate."
+        )
+    lines.extend([
         "- Event end time is `ts_epoch_ms + max(0, flow_duration_us // 1000)`.",
         "",
         "## Attack bursts by label group",
         "",
         "| Label group | Attack minutes | Bursts |",
         "|---|---:|---:|",
-    ]
+    ])
     for group in sorted(group_bursts):
         lines.append(f"| {group} | {len(labels[group])} | {len(group_bursts[group])} |")
     lines.extend([
@@ -538,18 +600,28 @@ def _write_reports(
         "A burst joins consecutive labelled attack minutes when the gap is at most five minutes. "
         "Alerts within one minute before or after a burst count as detections.",
         "",
-        "## Target detector results",
+        "## Detector results",
         "",
-        "| Detector | Bursts | Detected bursts | Detection rate | False alarms | Benign hours | False alarms/hour |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "| Detector | Alerts total | Inside attack bursts | Outside attack bursts | Bursts | Detected | "
+        "Detection rate | Multi-minute bursts | Detected multi-minute | Rate excluding single-minute | "
+        "False alarms | Benign hours | False alarms/hour |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for result in detector_rows:
         rate = "n/a" if result["detection_rate_pct"] is None else f'{result["detection_rate_pct"]:.1f}%'
+        multi_rate = (
+            "n/a" if result["detection_rate_excluding_single_minute_pct"] is None
+            else f'{result["detection_rate_excluding_single_minute_pct"]:.1f}%'
+        )
         fa_rate = ("n/a" if result["false_alarms_per_benign_hour"] is None
                    else f'{result["false_alarms_per_benign_hour"]:.3f}')
         lines.append(
-            f'| {result["detector"]} | {result["bursts"]} | {result["detected_bursts"]} | '
-            f'{rate} | {result["false_alarms"]} | {result["benign_minutes"] / 60:.2f} | {fa_rate} |'
+            f'| {result["detector"]} | {result["total_alerts"]} | '
+            f'{result["alerts_inside_attack_bursts"]} | {result["alerts_outside_attack_bursts"]} | '
+            f'{result["bursts"]} | {result["detected_bursts"]} | {rate} | '
+            f'{result["multi_minute_bursts"]} | {result["detected_multi_minute_bursts"]} | '
+            f'{multi_rate} | {result["false_alarms"]} | '
+            f'{result["benign_minutes"] / 60:.2f} | {fa_rate} |'
         )
     lines.extend([
         "",
@@ -559,14 +631,16 @@ def _write_reports(
         "",
         "## Per-burst alert details",
         "",
-        "| Label group | Burst | Start minute (epoch) | End minute (epoch) | Detected | Minutes to first alert | Other detectors |",
-        "|---|---:|---:|---:|---:|---:|---|",
+        "| Label group | Burst | Burst type | Start minute (epoch) | End minute (epoch) | "
+        "Detected | Minutes to first alert | Other detectors |",
+        "|---|---:|---|---:|---:|---:|---:|---|",
     ])
     for burst in burst_rows:
         latency = "n/a" if burst["minutes_to_first_alert"] is None else str(burst["minutes_to_first_alert"])
         lines.append(
-            f'| {burst["label_group"]} | {burst["burst_index"]} | {burst["start_minute"]} | '
-            f'{burst["end_minute"]} | {burst["detected"]} | {latency} | {burst["other_detectors"] or "none"} |'
+            f'| {burst["label_group"]} | {burst["burst_index"]} | {burst["burst_type"]} | '
+            f'{burst["start_minute"]} | {burst["end_minute"]} | {burst["detected"]} | '
+            f'{latency} | {burst["other_detectors"] or "none"} |'
         )
     lines.extend([
         "",
@@ -584,7 +658,10 @@ def _write_reports(
     columns = [
         "record_type", "rows_read", "rows_used", "rows_skipped_bad_duration",
         "rows_skipped_other_hosts", "label_group", "detector", "bursts", "detected_bursts",
-        "detection_rate_pct", "false_alarms", "benign_minutes",
+        "detection_rate_pct", "multi_minute_bursts", "detected_multi_minute_bursts",
+        "detection_rate_excluding_single_minute_pct", "total_alerts",
+        "alerts_inside_attack_bursts", "alerts_outside_attack_bursts",
+        "burst_type", "false_alarms", "benign_minutes",
         "false_alarms_per_benign_hour", "burst_index", "start_minute_epoch",
         "end_minute_epoch", "minutes_to_first_alert", "other_detectors",
     ]
@@ -613,6 +690,7 @@ def _write_reports(
                 "label_group": burst["label_group"],
                 "detector": burst["label_group"],
                 "burst_index": burst["burst_index"],
+                "burst_type": burst["burst_type"],
                 "start_minute_epoch": burst["start_minute"],
                 "end_minute_epoch": burst["end_minute"],
                 "detected_bursts": int(burst["detected"]),
@@ -635,7 +713,7 @@ def _validate_work_database(work_db: Path, production_db: Path) -> Path:
     return resolved
 
 
-def _run(max_rows: int | None, work_db: Path) -> tuple[Path, Path]:
+def _run(max_rows: int | None, work_db: Path, flag_mode: str) -> tuple[Path, Path]:
     settings = load_settings()
     database_path = _validate_work_database(work_db, settings.database.path)
     if not INPUT_CSV.is_file():
@@ -651,7 +729,7 @@ def _run(max_rows: int | None, work_db: Path) -> tuple[Path, Path]:
             f"bad duration skipped: {run_stats.rows_skipped_bad_duration}; "
             f"other hosts skipped: {run_stats.rows_skipped_other_hosts}"
         )
-        processed = _ingest_source_files(INPUT_CSV, db)
+        processed = _ingest_source_files(INPUT_CSV, db, flag_mode=flag_mode)
         if processed != run_stats.rows_used:
             raise EvaluationError("Some staged input rows were not consumed during source processing.")
 
@@ -671,7 +749,7 @@ def _run(max_rows: int | None, work_db: Path) -> tuple[Path, Path]:
     )
     markdown_path, csv_path = _write_reports(
         REPORT_DIR, database_path, run_stats, bursts, detector_rows,
-        benign_minutes, labels,
+        benign_minutes, labels, flag_mode,
     )
     print(f"Markdown report: {markdown_path}")
     print(f"CSV report: {csv_path}")
@@ -681,17 +759,25 @@ def _run(max_rows: int | None, work_db: Path) -> tuple[Path, Path]:
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point. The work DB is created once and is never reused or overwritten."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--work-db", type=Path, default=DEFAULT_WORK_DB,
+    parser.add_argument("--flag-mode", choices=("strict", "inferred"), default="strict",
+                        help="SYN flag mapping mode (default: strict)")
+    parser.add_argument("--work-db", type=Path, default=None,
                         help="new SQLite work database outside the repository")
     parser.add_argument("--max-rows", type=int, default=None,
                         help="optional maximum normalized CSV rows to read (smoke tests)")
     args = parser.parse_args(argv)
     if args.max_rows is not None and args.max_rows <= 0:
         parser.error("--max-rows must be a positive integer.")
+    default_work_db = (
+        DEFAULT_WORK_DB
+        if args.flag_mode == "strict"
+        else REPORT_DIR / "cicids_eval_inferred.db"
+    )
+    work_db = args.work_db or default_work_db
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     try:
-        _run(args.max_rows, args.work_db)
+        _run(args.max_rows, work_db, args.flag_mode)
     except (EvaluationError, SettingsError, OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
         LOG.error("Evaluation stopped: %s", exc)
         return 1
