@@ -130,6 +130,13 @@ Replay preserves alert IDs and groups repeat findings by scope over five minutes
 - The local API is unauthenticated.
 - SQLite storage is not encrypted.
 
+## Current status and limitations
+
+- Forecast evaluation currently covers `port_scan` only. The other forecast heads are implemented but have no labelled lab data; the `brute_force` head exists but also has no labelled data yet.
+- `credential_stuffing` and `privilege_escalation` have forecast policies but no detector yet; detectors are planned.
+- Prevention is outbound-only for C2, exfiltration and lateral movement, and remains monitor-only.
+- Isolation Forest runs in batch mode only.
+
 ## Configuration
 
 The default file is `config/settings.yaml`. Set the process environment variable `NETSENTRY_CONFIG` to use a different YAML file. An explicit `--config PATH` takes precedence. Relative database paths resolve from the YAML file's directory. The default database is `data/netsentry.db` under the project root. The project ignores generated database files. The Python entry point reads process environment variables directly.
