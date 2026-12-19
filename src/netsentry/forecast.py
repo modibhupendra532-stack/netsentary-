@@ -50,6 +50,7 @@ POLICIES = {
     "lateral_movement": Policy(.70, 3, 85, 6),
     "credential_stuffing": Policy(.70, 3, 75, 5),
     "privilege_escalation": Policy(.75, 3, 90, 5),
+    "brute_force": Policy(.70, 3, 75, 5),
 }
 
 
@@ -387,7 +388,12 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
                   explanation_out: list | None = None) -> dict:
     """Fit on historical examples and attach top features ranked by importance times deviation from the training median."""
     from sklearn import __version__ as sklearn_version
-    if not load_only and (len(examples) < MIN_EXAMPLES or len({label for _, label in examples}) < 2):
+    positive_examples = sum(label == 1 for _, label in examples)
+    if not load_only and (
+            len(examples) < MIN_EXAMPLES
+            or len({label for _, label in examples}) < 2
+            or (model_name is not None and model_name.startswith("risk_brute_force")
+                and positive_examples < MIN_EXAMPLES)):
         if model_dir is not None and model_name is not None and host is not None:
             model_dir.mkdir(parents=True, exist_ok=True)
             _, metadata_path = _model_paths(model_dir, model_name, host)

@@ -15,7 +15,8 @@ from netsentry.database import connect, initialize_database
 from netsentry.storage import Observation, store_observations
 from netsentry.correlate import correlate_events
 from netsentry.features import build_feature_vectors
-from netsentry.forecast import Recording, _anchors, chronological_recording_split, load_recordings
+from netsentry.forecast import (MIN_EXAMPLES, POLICIES, Anchor, Recording, _anchors,
+                                _distribution, chronological_recording_split, load_recordings)
 from training.evaluate_models import evaluate_models
 
 
@@ -108,6 +109,27 @@ def test_evaluation_missing_test_class_is_insufficient(tmp_path):
     }}
     report = evaluate_models(dataset, tmp_path)
     assert report["port_scan"]["status"] == "insufficient data"
+
+
+def test_brute_force_head_abstains_without_events_or_enough_positive_examples():
+    assert POLICIES["brute_force"].probability == .70
+    assert (POLICIES["brute_force"].minimum, POLICIES["brute_force"].impact,
+            POLICIES["brute_force"].families) == (3, 75, 5)
+
+    anchor = Anchor(100, 100, 0, 0, "event", {"signal": 1})
+    no_events = {"brute_force": {
+        "train": [({"signal": 0}, 0)] * 20,
+        "test": [({"signal": 0}, 0)] * 4,
+    }}
+    assert evaluate_models(no_events)["brute_force"]["status"] == "insufficient data"
+
+    examples = [
+        (Anchor(index, index, 0, 0, "event", {"signal": index % 2}),
+         int(index < MIN_EXAMPLES - 1))
+        for index in range(MIN_EXAMPLES * 2)
+    ]
+    assert sum(label for _, label in examples) == MIN_EXAMPLES - 1
+    assert _distribution(examples, anchor, "risk_brute_force") == {}
 
 
 def test_run_evaluation_end_to_end_on_synthetic_database(tmp_path):

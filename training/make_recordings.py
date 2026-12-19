@@ -20,6 +20,7 @@ DEFAULT_SCENARIO_MAP = {
     "dns-tunneling": "dns_tunneling",
     "data-exfiltration": "data_exfiltration",
     "lateral-movement": "lateral_movement",
+    "brute-force": "brute_force",
     "dns-check": None,
 }
 

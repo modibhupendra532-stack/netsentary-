@@ -85,6 +85,22 @@ def test_converter_accepts_configurable_nested_field_names(tmp_path):
     assert recordings[0]["observed_risks"] == ["port_scan"]
 
 
+def test_converter_maps_synthetic_brute_force_scenario(tmp_path):
+    metadata = tmp_path / "metadata"
+    ground_truth = tmp_path / "ground-truth"
+    metadata.mkdir()
+    ground_truth.mkdir()
+    _write_run(metadata, ground_truth, "invented-brute-force", 1_800_000, "brute-force")
+
+    recordings = convert_recordings(
+        metadata, ground_truth, "lab-host", one_recording_per_run=True)
+
+    assert recordings[0]["observed_risks"] == ["brute_force"]
+    assert recordings[0]["events"] == [
+        {"at_ms": 1_800_000, "risk": "brute_force"},
+    ]
+
+
 def test_verified_none_scenario_supplies_only_explicit_negative_coverage(tmp_path):
     metadata = tmp_path / "metadata"
     ground_truth = tmp_path / "ground-truth"
@@ -104,6 +120,7 @@ def test_verified_none_scenario_supplies_only_explicit_negative_coverage(tmp_pat
     assert recordings[0]["observed_risks"] == sorted({
         "port_scan", "c2_beaconing", "dns_tunneling", "data_exfiltration",
         "lateral_movement", "credential_stuffing", "privilege_escalation",
+        "brute_force",
     })
     assert recordings[0]["events"] == []
 

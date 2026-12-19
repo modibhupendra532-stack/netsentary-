@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import joblib
 from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_score
 
+from netsentry.forecast import MIN_EXAMPLES
 from training.time_since_last_event import (elapsed_since_last_event,
                                             fit_age_interval,
                                             interval_predictions)
@@ -26,6 +27,9 @@ def evaluate_models(dataset, model_dir=None, host: str | None = None,
         test = split["test"]
         y_train = [label for _, label in train]
         y_test = [label for _, label in test]
+        if risk == "brute_force" and sum(label == 1 for label in y_train) < MIN_EXAMPLES:
+            results[risk] = {"status": "insufficient data", "support": len(test)}
+            continue
         if len(train) < 16 or len(set(y_train)) < 2:
             results[risk] = {"status": "insufficient data",
                              "support": len(test)}

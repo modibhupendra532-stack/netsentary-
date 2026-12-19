@@ -14,7 +14,7 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.feature_extraction import DictVectorizer
 
 from netsentry.features import SCHEMA_VERSION
-from netsentry.forecast import MODEL_VERSION
+from netsentry.forecast import MIN_EXAMPLES, MODEL_VERSION
 from .build_dataset import build_dataset
 
 
@@ -47,7 +47,9 @@ def train_models(database_path, labels_path, model_dir, sequence_length=20, *,
         rule_state_suffix = "_rs" if with_rule_state else ""
         joblib_path = model_dir / f"risk_{safe_host}_{risk}{horizon_suffix}{rule_state_suffix}.joblib"
         metadata_path = model_dir / f"risk_{safe_host}_{risk}{horizon_suffix}{rule_state_suffix}.json"
-        if len(examples) < 16 or len(set(labels_values)) < 2:
+        if (len(examples) < MIN_EXAMPLES or len(set(labels_values)) < 2
+                or (risk == "brute_force"
+                    and sum(label == 1 for label in labels_values) < MIN_EXAMPLES)):
             joblib_path.unlink(missing_ok=True)
             metadata_path.unlink(missing_ok=True)
             trained[risk] = "insufficient data"
