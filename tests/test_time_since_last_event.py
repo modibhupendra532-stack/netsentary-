@@ -15,6 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from training.evaluate_models import evaluate_models
 from training.time_since_last_event import (elapsed_since_last_event,
+                                            elapsed_at_least_predictions,
+                                            fit_age_threshold,
                                             fit_age_interval,
                                             interval_predictions)
 
@@ -74,8 +76,27 @@ def test_periodicity_baseline_matches_schedule_and_blocks_false_win(tmp_path):
 
     assert report["status"] == "evaluated"
     assert report["baseline_time_since_last_event"]["f1"] >= 0.95
+    assert (report["baseline_elapsed_at_least"]["f1"]
+            > report["baseline_always_positive"]["f1"])
     assert report["f1"] <= report["baseline_time_since_last_event"]["f1"]
     assert not report["beats_all_baselines"]
+
+    changed_test_labels = [
+        (features, 1 - label) for features, label in split["test"]
+    ]
+    changed_dataset = {"port_scan": {**split, "test": changed_test_labels}}
+    changed_report = evaluate_models(changed_dataset, model_dir)["port_scan"]
+    assert (changed_report["baseline_elapsed_at_least"]["threshold_ms"]
+            == report["baseline_elapsed_at_least"]["threshold_ms"])
+
+
+def test_elapsed_at_least_uses_training_f1_and_breaks_ties_toward_smaller_threshold():
+    elapsed = [10, 20, 20, 30]
+    labels = [1, 0, 0, 1]
+    threshold = fit_age_threshold(elapsed, labels)
+
+    assert threshold == 10
+    assert elapsed_at_least_predictions([None, 9, 10, 40], threshold) == [0, 0, 1, 1]
 
 
 def test_random_gap_schedule_periodicity_baseline_is_near_chance():

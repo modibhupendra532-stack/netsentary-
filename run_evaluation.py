@@ -15,20 +15,22 @@ from training.train_models import train_models
 def markdown_table(results: dict) -> str:
     lines = [
         "| Risk | Status | Precision | Recall | F1 | False positive rate | "
-        "Always-negative F1 | Training-rate F1 | Always-positive F1 | Support |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "Always-negative F1 | Training-rate F1 | Always-positive F1 | "
+        "Elapsed-at-least F1 | Support |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for risk, report in results.items():
         if report["status"] != "evaluated":
             lines.append(f"| {risk} | insufficient data | - | - | - | - | - | - | - | "
-                         f"{report['support']} |")
+                         f"- | {report['support']} |")
         else:
             lines.append(
                 f"| {risk} | evaluated | {report['precision']:.3f} | {report['recall']:.3f} "
                 f"| {report['f1']:.3f} | {report['false_positive_rate']:.3f} "
                 f"| {report['baseline_always_negative']['f1']:.3f} "
                 f"| {report['baseline_training_positive_rate']['f1']:.3f} "
-                f"| {report['baseline_always_positive']['f1']:.3f} | {report['support']} |"
+                f"| {report['baseline_always_positive']['f1']:.3f} "
+                f"| {report['baseline_elapsed_at_least']['f1']:.3f} | {report['support']} |"
             )
     return "\n".join(lines)
 

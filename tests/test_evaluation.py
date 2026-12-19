@@ -162,6 +162,12 @@ def test_run_evaluation_end_to_end_on_synthetic_database(tmp_path):
     assert "| Risk | Status |" in completed.stdout
     assert (out / "results.json").is_file()
     assert (out / "evaluation.md").is_file()
+    result_reports = json.loads((out / "results.json").read_text(encoding="utf-8"))
+    assert set(result_reports) == {
+        "port_scan", "c2_beaconing", "dns_tunneling", "data_exfiltration",
+        "lateral_movement", "credential_stuffing", "privilege_escalation", "brute_force",
+    }
+    assert "Elapsed-at-least F1" in (out / "evaluation.md").read_text(encoding="utf-8")
 
 
 def make_real_pipeline_evaluation_db(tmp_path, control=False):

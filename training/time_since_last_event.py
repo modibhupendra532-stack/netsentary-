@@ -62,3 +62,39 @@ def interval_predictions(elapsed: list[int | None],
     if low < 0 or high < low:
         raise ValueError("age interval must be non-negative and ordered")
     return [int(age is not None and low <= age <= high) for age in elapsed]
+
+
+def fit_age_threshold(elapsed: list[int | None], labels: list[int]) -> int | None:
+    """Choose the elapsed-time lower bound maximizing F1 on training labels."""
+    if len(elapsed) != len(labels):
+        raise ValueError("elapsed times and labels must have matching lengths")
+    if any(label not in (0, 1) for label in labels):
+        raise ValueError("labels must contain only 0 or 1")
+    thresholds = sorted({age for age in elapsed if age is not None})
+    if not thresholds:
+        return None
+
+    positive_count = sum(labels)
+    best_threshold = thresholds[0]
+    best_f1 = -1.0
+    for threshold in thresholds:
+        true_positives = sum(
+            label == 1 and age is not None and age >= threshold
+            for age, label in zip(elapsed, labels)
+        )
+        predicted_positives = sum(age is not None and age >= threshold for age in elapsed)
+        denominator = predicted_positives + positive_count
+        score = 2 * true_positives / denominator if denominator else 0.0
+        if score > best_f1 or (score == best_f1 and threshold < best_threshold):
+            best_f1 = score
+            best_threshold = threshold
+    return best_threshold
+
+
+def elapsed_at_least_predictions(elapsed: list[int | None],
+                                 threshold: int | None) -> list[int]:
+    """Predict positive when known elapsed time reaches the fitted lower bound."""
+    if threshold is not None and threshold < 0:
+        raise ValueError("age threshold must be non-negative")
+    return [int(age is not None and threshold is not None and age >= threshold)
+            for age in elapsed]

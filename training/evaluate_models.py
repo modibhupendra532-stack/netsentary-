@@ -11,6 +11,8 @@ from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_
 
 from netsentry.forecast import MIN_EXAMPLES
 from training.time_since_last_event import (elapsed_since_last_event,
+                                            elapsed_at_least_predictions,
+                                            fit_age_threshold,
                                             fit_age_interval,
                                             interval_predictions)
 
@@ -129,6 +131,14 @@ def evaluate_models(dataset, model_dir=None, host: str | None = None,
             "interval_s": ({"lo": age_interval[0], "hi": age_interval[1]}
                            if age_interval is not None else None),
         }
+        age_threshold = fit_age_threshold(train_ages, y_train)
+        train_threshold_predictions = elapsed_at_least_predictions(train_ages, age_threshold)
+        test_threshold_predictions = elapsed_at_least_predictions(test_ages, age_threshold)
+        baseline_elapsed_at_least = {
+            "train_f1": f1_score(y_train, train_threshold_predictions, zero_division=0),
+            "f1": f1_score(y_test, test_threshold_predictions, zero_division=0),
+            "threshold_ms": age_threshold,
+        }
         importances = getattr(model, "feature_importances_", None)
         feature_importances = ([
             {"feature": name, "importance": float(value)}
@@ -150,6 +160,7 @@ def evaluate_models(dataset, model_dir=None, host: str | None = None,
             "baseline_training_positive_rate": baseline_positive,
             "baseline_always_positive": baseline_always_positive,
             "baseline_time_since_last_event": baseline_time_since_last_event,
+            "baseline_elapsed_at_least": baseline_elapsed_at_least,
             "positive_training_rate": positive_rate,
         }
         if include_predictions:
@@ -167,9 +178,11 @@ def evaluate_models(dataset, model_dir=None, host: str | None = None,
         results[risk]["beats_always_positive"] = model_f1 > baseline_always_positive["f1"]
         results[risk]["beats_time_since_last_event"] = (
             model_f1 > baseline_time_since_last_event["f1"])
+        results[risk]["beats_elapsed_at_least"] = (
+            model_f1 > baseline_elapsed_at_least["f1"])
         results[risk]["beats_all_baselines"] = all(
             model_f1 > baseline["f1"]
             for baseline in (baseline_negative, baseline_positive, baseline_always_positive,
-                             baseline_time_since_last_event)
+                             baseline_time_since_last_event, baseline_elapsed_at_least)
         )
     return results
