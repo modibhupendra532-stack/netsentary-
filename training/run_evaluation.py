@@ -27,7 +27,9 @@ TABLE_FIELDS = (
     "f1_always_negative", "f1_training_rate", "f1_always_positive",
     "f1_time_since_last_event", "f1_elapsed_at_least", "f1_persistence",
     "threshold", "n_events", "n_early", "n_late", "n_missed",
-    "median_lead_time_early_s", "false_warnings_per_hour", "verdict", "warning",
+    "median_lead_time_early_s", "false_warnings_per_hour",
+    "n_continuous_warned", "n_continuous_missed", "median_continuous_lead_time_s",
+    "false_warning_minutes_per_hour", "verdict", "warning",
 )
 
 
@@ -137,6 +139,10 @@ def evaluate_horizons(database_path: Path | str, labels_path: Path | str,
                         "n_missed": None,
                         "median_lead_time_early_s": None,
                         "false_warnings_per_hour": None,
+                        "n_continuous_warned": None,
+                        "n_continuous_missed": None,
+                        "median_continuous_lead_time_s": None,
+                        "false_warning_minutes_per_hour": None,
                         "verdict": "insufficient data",
                         "status": report["status"],
                         "support": len(split["test"]),

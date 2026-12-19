@@ -60,9 +60,43 @@ def recording_lead_time_metrics(
             warning_times.append(at)
         previously_warned = is_warning
         previous_warning_at = at
+    warning_runs = []
+    active_start = None
+    last_warning_at = None
+    previous_at = None
+    for at, probability in forecast_points:
+        if previous_at is not None and at - previous_at > horizon_ms and active_start is not None:
+            warning_runs.append((active_start, last_warning_at + horizon_ms))
+            active_start = None
+            last_warning_at = None
+        if probability >= threshold:
+            if active_start is None:
+                active_start = at
+            last_warning_at = at
+        elif active_start is not None:
+            warning_runs.append((active_start, at))
+            active_start = None
+            last_warning_at = None
+        previous_at = at
+    if active_start is not None:
+        warning_runs.append((active_start, last_warning_at + horizon_ms))
+
+    warning_intervals = []
+    for index, (at, probability) in enumerate(forecast_points):
+        if probability < threshold:
+            continue
+        next_at = (forecast_points[index + 1][0]
+                   if index + 1 < len(forecast_points) else at + horizon_ms)
+        end = min(next_at, at + horizon_ms)
+        if end > at:
+            warning_intervals.append((at, end))
+
     early_leads = []
+    continuous_leads = []
     n_events = warned_early = warned_late = missed = false_warnings = 0
+    continuous_warned = continuous_missed = 0
     negative_exposure_ms = 0
+    false_warning_ms = 0
     assigned_warnings = set()
     assigned_alerts = set()
     cooldown_ms = cooldown_s * 1000
@@ -73,6 +107,15 @@ def recording_lead_time_metrics(
         events = sorted(recording.times[risk])
         eligible_intervals = []
         for index, event_at in enumerate(events):
+            active_run = next((start for start, end in warning_runs
+                               if start < event_at <= end), None)
+            if active_run is None:
+                continuous_missed += 1
+            else:
+                continuous_warned += 1
+                continuous_leads.append(
+                    min(event_at - active_run, horizon_ms) / 1000
+                )
             previous_event = events[index - 1] if index else None
             next_event = events[index + 1] if index + 1 < len(events) else None
             alert_lower = (recording.start if previous_event is None
@@ -113,6 +156,19 @@ def recording_lead_time_metrics(
                 merged.append((start, end))
         negative_exposure_ms += recording.end - recording.start - sum(
             end - start for start, end in merged)
+        exposure_intervals = []
+        exposure_start = recording.start
+        for start, end in merged:
+            if start > exposure_start:
+                exposure_intervals.append((exposure_start, start))
+            exposure_start = max(exposure_start, end)
+        if exposure_start < recording.end:
+            exposure_intervals.append((exposure_start, recording.end))
+        false_warning_ms += sum(
+            max(0, min(warning_end, exposure_end) - max(warning_start, exposure_start))
+            for warning_start, warning_end in warning_intervals
+            for exposure_start, exposure_end in exposure_intervals
+        )
         false_warnings += sum(
             recording.start <= at <= recording.end
             and at not in assigned_warnings
@@ -126,8 +182,17 @@ def recording_lead_time_metrics(
         "n_late": warned_late,
         "n_missed": missed,
         "median_lead_time_early_s": median(early_leads) if early_leads else None,
+        "n_continuous_warned": continuous_warned,
+        "n_continuous_missed": continuous_missed,
+        "median_continuous_lead_time_s": (
+            median(continuous_leads) if continuous_leads else None
+        ),
         "false_warnings_per_hour": (
             false_warnings / (negative_exposure_ms / 3_600_000)
+            if negative_exposure_ms else None
+        ),
+        "false_warning_minutes_per_hour": (
+            false_warning_ms / negative_exposure_ms * 60
             if negative_exposure_ms else None
         ),
     }

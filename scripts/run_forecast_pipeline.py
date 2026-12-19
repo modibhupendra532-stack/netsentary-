@@ -174,7 +174,9 @@ def _unavailable_rows(host_id: str, horizons: list[int], session_count: int) -> 
         "f1_persistence": None,
         "threshold": None, "n_events": None, "n_early": None, "n_late": None,
         "n_missed": None, "median_lead_time_early_s": None,
-        "false_warnings_per_hour": None,
+        "false_warnings_per_hour": None, "n_continuous_warned": None,
+        "n_continuous_missed": None, "median_continuous_lead_time_s": None,
+        "false_warning_minutes_per_hour": None,
         "verdict": "insufficient data", "warning": reason, "status": "insufficient data",
         "support": 0, "reason": reason,
     } for horizon in horizons for mode in ("without", "with") for risk in POLICIES]
@@ -298,7 +300,12 @@ def run_pipeline(database_path: Path, metadata_dir: Path, ground_truth_dir: Path
         "only. "
         "Lead-time fields use a threshold "
         "selected on the training split only; median_lead_time_early_s includes only warnings "
-        "inside the bounded early window. Warnings after the cooldown are false alarms.",
+        "inside the bounded early window. The existing n_events, n_early, n_late, n_missed, "
+        "median_lead_time_early_s and false_warnings_per_hour fields are onset-based (legacy). "
+        "The n_continuous_warned, n_continuous_missed and median_continuous_lead_time_s fields "
+        "measure warning runs active immediately before each event; lead times are bounded by "
+        "the horizon. false_warning_minutes_per_hour reports false warning duration. "
+        "Warnings after the cooldown are false alarms.",
         "## Limitations\n\n"
         "Lab-only measurements; small N may make estimates unstable; this run evaluates a "
         "single host; attacks are limited to what the supplied generator produces. Synthetic "

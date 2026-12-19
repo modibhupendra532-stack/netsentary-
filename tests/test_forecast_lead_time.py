@@ -3,6 +3,8 @@
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from netsentry.forecast import Recording
@@ -105,3 +107,45 @@ def test_no_warning_is_missed():
     assert metrics["n_late"] == 0
     assert metrics["n_missed"] == 1
     assert metrics["false_warnings_per_hour"] == 0
+
+
+def test_continuous_warning_run_can_warn_multiple_events():
+    recording = Recording("host", 0, 20_000, {"port_scan": (6_000, 9_000, 12_000)})
+
+    metrics = recording_lead_time_metrics(
+        [recording], "port_scan", [1_000, 3_000, 5_000, 7_000, 9_000, 11_000, 13_000],
+        [.9] * 7, [], threshold=.8, horizon_ms=10_000, cooldown_s=0,
+    )
+
+    assert metrics["n_early"] == 1
+    assert metrics["n_missed"] == 2
+    assert metrics["n_continuous_warned"] == 3
+    assert metrics["n_continuous_missed"] == 0
+    assert metrics["median_continuous_lead_time_s"] == 8
+
+
+def test_warning_run_ending_before_event_is_missed_and_false_minutes_are_reported():
+    recording = Recording("host", 0, 3_600_000, {"port_scan": (100_000,)})
+
+    metrics = recording_lead_time_metrics(
+        [recording], "port_scan", [10_000, 20_000], [.9, .1], [],
+        threshold=.8, horizon_ms=5_000, cooldown_s=0,
+    )
+
+    assert metrics["n_continuous_warned"] == 0
+    assert metrics["n_continuous_missed"] == 1
+    assert metrics["false_warning_minutes_per_hour"] == pytest.approx(
+        5_000 / 60_000 / (3_595_000 / 3_600_000)
+    )
+
+
+def test_continuous_lead_time_is_bounded_by_horizon():
+    recording = Recording("host", 0, 20_000, {"port_scan": (9_000,)})
+
+    metrics = recording_lead_time_metrics(
+        [recording], "port_scan", [1_000, 3_000, 5_000, 7_000], [.9] * 4, [],
+        threshold=.8, horizon_ms=2_000, cooldown_s=0,
+    )
+
+    assert metrics["n_continuous_warned"] == 1
+    assert metrics["median_continuous_lead_time_s"] == 2
