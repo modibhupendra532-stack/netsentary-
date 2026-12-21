@@ -22,6 +22,7 @@ from netsentry.database import initialize_database
 from netsentry.detect import DetectionError, run_detection
 from netsentry.features import FeatureError, build_feature_vectors
 from netsentry.forecast import ForecastError, run_forecasting
+from netsentry.health import health_report
 from netsentry.live import follow_alerts, follow_forecasts
 from netsentry.maintenance import follow_retention, purge_expired
 from netsentry.risk import RiskError, run_risk_scoring
@@ -184,9 +185,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--forecast", action="store_true", help="Forecast from saved feature vectors")
     parser.add_argument("--forecast-labels", type=Path, help="Annotated recordings JSON (implies --forecast)")
     parser.add_argument("--risk", action="store_true", help="Score existing detection and forecast outputs")
+    parser.add_argument("--health", action="store_true", help="Print component heartbeat age and status")
     parser.add_argument("--prevention", choices=("decide", "watch", "audit", "approve", "deny", "execute", "rollback"))
     parser.add_argument("--request-id", type=int, help="Root prevention request ID from the audit trail")
     args = parser.parse_args(argv)
+    if args.health and any((args.capture, args.interface, args.live, args.collect, args.analyze, args.host,
+                            args.correlate, args.features, args.detect, args.forecast, args.forecast_labels,
+                            args.risk, args.prevention, args.request_id)):
+        parser.error("--health cannot be combined with collection, analysis or prevention options")
     if args.collect and args.analyze:
         parser.error("--collect and --analyze cannot be used together")
     if args.collect and args.interface is None:
@@ -275,7 +281,7 @@ def main() -> int:
     args = _parse_args()
     try:
         settings = load_settings(args.config)
-        mode = ("collect" if args.collect else "analyze" if args.analyze else "live" if args.live
+        mode = ("health" if args.health else "collect" if args.collect else "analyze" if args.analyze else "live" if args.live
                 else "capture" if (args.capture or args.host or args.interface is not None
                                    or settings.capture.enabled or settings.host_collection.enabled)
                 else "batch")
@@ -284,6 +290,13 @@ def main() -> int:
         logging.info("Starting mode=%s pid=%d", mode, os.getpid())
         tuning.configure(settings.detection.thresholds)
         initialize_database(settings.database.path)
+        if args.health:
+            reports = health_report(settings.database.path)
+            if not reports:
+                print("No component heartbeats recorded.")
+            for item in reports:
+                print(f"{item.component} | age={item.age_seconds:.1f}s | {item.status}")
+            return 0
         removed = purge_expired(settings.database.path)
     except (SettingsError, tuning.TuningError, OSError, sqlite3.Error) as exc:
         print(f"Startup failed: {exc}", file=sys.stderr)

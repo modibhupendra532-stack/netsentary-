@@ -14,9 +14,11 @@ from typing import Any
 
 from .database import connect, write_transaction
 from . import tuning
+from . import forecast_v2
 from .features import SCHEMA_VERSION
 from .severity import severity_for
 from .storage import DetectionAlert, reconcile_detection_alerts, split_risk_evidence
+from .session_tracker import append_alert, get_session_from_db
 
 
 LOG = logging.getLogger(__name__)
@@ -24,6 +26,7 @@ PRIVATE = tuple(map(ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"
 ADMIN_PORTS = {22, 135, 139, 445, 3389, 5985, 5986}
 POLICIES = {
     "port_scan": ("Possible port scan", 72, "Short SYN flows reached many ports on one peer."),
+    "slow_scan": ("Possible slow port scan", 48, "One source reached many destination ports over a long window."),
     "c2_beaconing": ("C2-like beaconing", 72, "One process opened small external connections at regular intervals."),
     "dns_tunneling": ("Possible DNS tunneling", 78, "Many distinct, long DNS labels shared one parent domain."),
     "data_exfiltration": ("Possible data exfiltration", 80, "External upload volume exceeded the host baseline and return traffic."),
@@ -57,6 +60,12 @@ def _history_ms() -> int:
 
 def _cooldown_ms() -> int:
     return int(tuning.current["general"]["cooldown_seconds"] * 1000)
+
+
+def _rule_cooldown_ms(detector: str) -> int:
+    if detector == "slow_scan":
+        return int(tuning.current["slow_scan"]["cooldown_seconds"] * 1000)
+    return _cooldown_ms()
 
 
 def _zone(address: str) -> str:
@@ -217,6 +226,8 @@ def _scan(e: Event, window: list[Event]) -> Finding | None:
     """
     if e.direction not in ("inbound", "outbound") or e.protocol != "TCP" or not e.port:
         return None
+
+
     t = tuning.current["port_scan"]
     endpoint = (e.src, e.dst)
     strict = [f for f in window if f.direction == e.direction and f.iface == e.iface
@@ -240,6 +251,56 @@ def _scan(e: Event, window: list[Event]) -> Finding | None:
         return _finding("port_scan", e, (e.iface, e.src, e.dst), probes, strength=ports / t["min_ports"],
                         distinct_syn_only_ports=ports, minimum_ports=t["min_ports"], short_probe_flows=len(probes))
     return None
+
+
+def _slow_scan(e: Event, db: sqlite3.Connection) -> Finding | None:
+    """Count distinct TCP destination ports in SQL over the configured long window."""
+    if e.direction not in ("inbound", "outbound") or e.protocol != "TCP" or not e.port:
+        return None
+    thresholds = tuning.current["slow_scan"]
+    fast = tuning.current["port_scan"]
+    start = e.end - int(thresholds["window_seconds"] * 1000)
+    row = db.execute(
+        """SELECT COUNT(DISTINCT n.dst_port) AS ports,COUNT(*) AS flows
+           FROM network_events n
+           WHERE n.src_ip=? AND n.dst_ip=? AND n.protocol='TCP' AND n.dst_port IS NOT NULL
+             AND n.last_seen_ms>? AND n.last_seen_ms<=?
+             AND NOT EXISTS (
+               SELECT 1 FROM temp.fast_scan_windows w
+               WHERE w.host_id=n.host_id AND w.interface=n.interface
+                 AND w.src_ip=n.src_ip AND w.dst_ip=n.dst_ip
+                 AND n.last_seen_ms>w.window_start_ms AND n.last_seen_ms<=w.window_end_ms
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM alerts a
+               JOIN json_each(a.evidence_json) evidence
+               JOIN feature_vectors f ON f.id=a.feature_vector_id
+               JOIN correlated_events c ON c.id=f.correlated_event_id
+               JOIN network_events fast ON fast.id=c.network_event_id
+               WHERE json_extract(evidence.value,'$.detector')='port_scan'
+                 AND json_extract(evidence.value,'$.state')='active'
+                 AND fast.src_ip=n.src_ip AND fast.dst_ip=n.dst_ip
+                 AND n.last_seen_ms>f.window_start_ms AND n.last_seen_ms<=fast.last_seen_ms
+                 AND n.tcp_flags IS NOT NULL AND (
+                   ((n.tcp_flags & 2)!=0 AND (n.tcp_flags & 16)=0
+                    AND n.packet_count<=? AND n.byte_count<=?)
+                   OR ((n.tcp_flags & 2)!=0 AND (n.tcp_flags & 16)!=0
+                       AND n.packet_count<=? AND n.byte_count<=?)
+                 )
+             )""",
+        (e.src, e.dst, start, e.end,
+         fast["max_probe_packets"], fast["max_probe_bytes"],
+         fast["max_connect_packets"], fast["max_connect_bytes"]),
+    ).fetchone()
+    ports = row["ports"]
+    minimum = thresholds["min_distinct_ports"]
+    if ports < minimum:
+        return None
+    return _finding(
+        "slow_scan", e, (e.iface, e.src, e.dst), [e],
+        strength=ports / minimum, distinct_destination_ports=ports,
+        minimum_ports=minimum, long_window_flows=row["flows"],
+    )
 
 
 def _udp_scan(e: Event, window: list[Event]) -> Finding | None:
@@ -540,6 +601,34 @@ def _indexed_finding(kind: str, event: Event, scope: tuple, candidates: _Candida
     return Finding((kind, *scope), DetectionAlert(event.fid, kind, title, score, explanation, evidence))
 
 
+def _prepare_fast_scan_windows(db: sqlite3.Connection) -> None:
+    """Create a connection-local SQL index for fast-scan flows produced in this replay."""
+    db.execute("""CREATE TEMP TABLE fast_scan_windows (
+        host_id TEXT NOT NULL,interface TEXT NOT NULL,src_ip TEXT NOT NULL,dst_ip TEXT NOT NULL,
+        window_start_ms INTEGER NOT NULL,window_end_ms INTEGER NOT NULL,
+        PRIMARY KEY(host_id,interface,src_ip,dst_ip,window_start_ms,window_end_ms)
+    ) WITHOUT ROWID""")
+
+
+def _with_slow_scan(e: Event, findings: list[Finding], db: sqlite3.Connection | None) -> list[Finding]:
+    """Add the long-window rule unless this endpoint already has a fast scan alert."""
+    if any(finding.alert.detector == "port_scan" for finding in findings):
+        if db is not None:
+            window_start = e.end - int(tuning.current["slow_scan"]["window_seconds"] * 1000)
+            db.execute("DELETE FROM temp.fast_scan_windows WHERE window_end_ms<=?", (window_start,))
+            db.execute(
+                """INSERT OR IGNORE INTO temp.fast_scan_windows
+                   (host_id,interface,src_ip,dst_ip,window_start_ms,window_end_ms) VALUES (?,?,?,?,?,?)""",
+                (e.host, e.iface, e.src, e.dst, e.start, e.end),
+            )
+        return findings
+    if db is not None:
+        slow = _slow_scan(e, db)
+        if slow is not None:
+            findings.append(slow)
+    return findings
+
+
 def _rules(e: Event, history: deque[Event], probes: _ProbeWindow | None = None) -> list[Finding]:
     """Use incrementally maintained scan counts where other rules cannot match."""
     if probes is not None and probes.usable and e.direction == "inbound":
@@ -568,6 +657,12 @@ def _rules(e: Event, history: deque[Event], probes: _ProbeWindow | None = None) 
                     "probe_flows")
                 return [finding] if finding is not None else []
     return _rules_reference(e, history)
+
+
+def _rules_with_slow_scan(e: Event, history: deque[Event], probes: _ProbeWindow,
+                          db: sqlite3.Connection) -> list[Finding]:
+    """Apply the existing rules, then the SQL-backed long-window rule."""
+    return _with_slow_scan(e, _rules(e, history, probes), db)
 
 
 # Minimum increases guard against treating small differences in quiet traffic as significant.
@@ -668,6 +763,8 @@ def run_detection(database_path: Path | str, *, rules: bool = True, anomaly: boo
                 db.execute("BEGIN")
                 revision = db.execute("PRAGMA data_version").fetchone()[0]
                 events = _events(db)
+            events_by_vector = {event.fid: event for event in events}
+            _prepare_fast_scan_windows(db)
             host = None
             history: deque[Event] = deque()
             last_alert = {}
@@ -685,14 +782,14 @@ def run_detection(database_path: Path | str, *, rules: bool = True, anomaly: boo
                 history.append(event)
                 if probes is not None:
                     probes.advance(event)
-                hits = _rules(event, history, probes) if rules else []
+                hits = _rules_with_slow_scan(event, history, probes, db) if rules else []
                 if forest is not None:
                     extra = forest.assess(event, bool(hits), stats)
                     if extra is not None:
                         hits.append(extra)
                 for hit in hits:
                     last = last_alert.get(hit.scope)
-                    if last is None or event.end - last[0] >= _cooldown_ms():
+                    if last is None or event.end - last[0] >= _rule_cooldown_ms(hit.alert.detector):
                         desired[(event.fid, hit.alert.detector)] = hit.alert
                         last_alert[hit.scope] = (event.end, event.fid, hit.alert)
                     elif _grew(last[2].score, last[2].evidence, hit.alert):
@@ -702,6 +799,7 @@ def run_detection(database_path: Path | str, *, rules: bool = True, anomaly: boo
                         last_alert[hit.scope] = (last[0], last[1], stronger)
                 stats.vectors += 1
             stats.active = len(desired)
+            db.commit()
             with write_transaction(db):
                 db.execute("BEGIN IMMEDIATE")
                 if db.execute("PRAGMA data_version").fetchone()[0] != revision:
@@ -713,6 +811,12 @@ def run_detection(database_path: Path | str, *, rules: bool = True, anomaly: boo
                         WHERE json_extract(a.evidence_json,'$[0].source')='netsentry.detect.v1'
                         AND json_extract(a.evidence_json,'$[0].state')='active'"""):
                     existing[row["feature_vector_id"], row["detector"]] = row
+                known_keys = {
+                    (row["feature_vector_id"], row["detector"])
+                    for row in db.execute("""SELECT feature_vector_id,
+                        json_extract(evidence_json,'$[0].detector') AS detector FROM alerts
+                        WHERE json_extract(evidence_json,'$[0].source')='netsentry.detect.v1'""")
+                }
                 for key, alert in desired.items():
                     old = existing.get(key)
                     if old is not None:
@@ -721,6 +825,16 @@ def run_detection(database_path: Path | str, *, rules: bool = True, anomaly: boo
                         _log_alert_updated(alert.detector, old_score, alert.score, evidence, alert.evidence)
                 stats.inserted, stats.updated, stats.unchanged, stats.withdrawn = reconcile_detection_alerts(
                     db, desired, enabled)
+                for key in set(desired) - known_keys:
+                    alert = desired[key]
+                    event = events_by_vector.get(key[0])
+                    stored = db.execute(
+                        """SELECT id FROM alerts WHERE feature_vector_id=?
+                           AND json_extract(evidence_json,'$[0].detector')=? ORDER BY id DESC LIMIT 1""",
+                        key,
+                    ).fetchone()
+                    if event is not None and stored is not None:
+                        _store_alert_context(db, event, alert, stored["id"])
     except DetectionError as exc:
         LOG.error("%s", exc)
         raise
@@ -745,15 +859,41 @@ def _repeat_alert(db: sqlite3.Connection,
                   cache: dict[tuple, sqlite3.Row | dict[str, Any] | None], key: tuple,
                   event: Event, alert: DetectionAlert) -> sqlite3.Row | dict[str, Any] | None:
     """Reuse an eligible same-scope repeat row, otherwise run the original lookup."""
+    cooldown_ms = _rule_cooldown_ms(alert.detector)
     repeat = cache.get(key, _NO_REPEAT_CACHE_ENTRY)
     if (repeat is not _NO_REPEAT_CACHE_ENTRY and repeat is not None
-            and abs(repeat["window_end_ms"] - event.end) < _cooldown_ms()):
+            and abs(repeat["window_end_ms"] - event.end) < cooldown_ms):
         return repeat
     repeat = db.execute(_REPEAT_ALERT_SQL, (
-        alert.detector, event.host, event.iface, event.src, event.dst, event.end, _cooldown_ms()
+        alert.detector, event.host, event.iface, event.src, event.dst, event.end, cooldown_ms
     )).fetchone()
     cache[key] = repeat
     return repeat
+
+
+def _store_alert_context(db: sqlite3.Connection, event: Event, alert: DetectionAlert,
+                         alert_id: int) -> None:
+    """Persist the alert's session stage and inference-only v2 forecast without disrupting alerts."""
+    try:
+        session_key = append_alert(db, event.src, event.end, alert.detector, alert.score, alert_id)
+        session = get_session_from_db(db, event.src, event.end)
+        vector = db.execute("SELECT features_json FROM feature_vectors WHERE id=?", (event.fid,)).fetchone()
+        if vector is None:
+            raise ValueError(f"Missing feature vector {event.fid} for alert {alert_id}")
+        result = forecast_v2.predict(session, json.loads(vector["features_json"]))
+        db.execute(
+            """INSERT INTO forecasts_v2
+               (alert_id,session_key,issued_at_ms,status,escalation_probability,
+                next_steps_json,confidence,model_version) VALUES (?,?,?,?,?,?,?,?)
+               ON CONFLICT(alert_id) DO UPDATE SET
+                 session_key=excluded.session_key,issued_at_ms=excluded.issued_at_ms,status=excluded.status,
+                 escalation_probability=excluded.escalation_probability,next_steps_json=excluded.next_steps_json,
+                 confidence=excluded.confidence,model_version=excluded.model_version""",
+            (alert_id, session_key, event.end, result.status, result.escalation_probability,
+             json.dumps(result.next_steps, allow_nan=False), result.confidence, result.model_version),
+        )
+    except Exception:
+        LOG.exception("Could not store session or Forecast v2 context for alert %d", alert_id)
 
 
 def run_live_detection(database_path: Path | str, since_ms: int) -> int:
@@ -765,6 +905,7 @@ def run_live_detection(database_path: Path | str, since_ms: int) -> int:
     try:
         with connect(database_path) as db:
             events = _events(db, since_ms - _history_ms())
+            _prepare_fast_scan_windows(db)
             history: dict[str, deque[Event]] = {}
             probes: dict[str, _ProbeWindow] = {}
             found: list[tuple[Event, DetectionAlert]] = []
@@ -776,12 +917,14 @@ def run_live_detection(database_path: Path | str, since_ms: int) -> int:
                 recent.append(event)
                 probe_window.advance(event)
                 if event.end >= since_ms:
-                    found.extend((event, hit.alert) for hit in _rules(event, recent, probe_window))
+                    found.extend((event, hit.alert) for hit in
+                                 _rules_with_slow_scan(event, recent, probe_window, db))
             if not found:
                 return 0
             inserted = 0
             escalations = {}
             repeat_cache = {}
+            db.commit()
             with write_transaction(db):
                 db.execute("BEGIN IMMEDIATE")
                 for event, alert in found:
@@ -790,8 +933,17 @@ def run_live_detection(database_path: Path | str, since_ms: int) -> int:
                     repeat = _repeat_alert(db, repeat_cache, cache_key, event, alert)
                     if repeat is None:
                         # An empty enabled set means existing alerts are never withdrawn.
-                        inserted += reconcile_detection_alerts(
+                        new_count = reconcile_detection_alerts(
                             db, {(event.fid, alert.detector): alert}, set())[0]
+                        inserted += new_count
+                        if new_count:
+                            stored = db.execute(
+                                """SELECT id FROM alerts WHERE feature_vector_id=?
+                                   AND json_extract(evidence_json,'$[0].detector')=? ORDER BY id DESC LIMIT 1""",
+                                (event.fid, alert.detector),
+                            ).fetchone()
+                            if stored is not None:
+                                _store_alert_context(db, event, alert, stored["id"])
                         repeat_cache.pop(cache_key, None)
                         continue
                     measurements, assessment = split_risk_evidence(json.loads(repeat["evidence_json"]))

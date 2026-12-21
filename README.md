@@ -109,6 +109,7 @@ Evidence records feature and flow IDs, measurements and thresholds. PID and proc
 | Rule | Required direction | Meaning |
 |---|---|---|
 | `port_scan` | inbound or outbound | Short SYN flows reach many ports on one peer. |
+| `slow_scan` | inbound or outbound | One source reaches many TCP destination ports per destination over 24 hours. |
 | `udp_scan` | inbound or outbound | Small UDP datagrams reach many ports on one peer. |
 | `brute_force` | inbound or outbound | Many connections hit one login service on one peer. |
 | `c2_beaconing` | outbound | One process opens small external connections at regular intervals. |
@@ -119,6 +120,8 @@ Evidence records feature and flow IDs, measurements and thresholds. PID and proc
 Isolation Forest uses at least 64 prior eligible vectors per host. Training and calibration precede the scored window. A model alert needs two disjoint outlying windows with substantial increases in multiple measurements. Cold-start or incomplete vectors can remain unscored. The learned baseline can contain previously undetected abnormal activity.
 
 Replay preserves alert IDs and groups repeat findings by scope over five minutes. Superseded detector alerts retain their evidence with a withdrawn status. To inspect active detection alerts, filter `alerts` by `json_extract(evidence_json,'$[0].source')='netsentry.detect.v1'` and `json_extract(evidence_json,'$[0].state')='active'`.
+
+The slow-scan defaults (24-hour window, 30 distinct ports, six-hour cooldown) are hand-set heuristics, not thresholds derived from measured data. Slow scans use SQL over retained flow metadata; TCP probe flows in the active fast `port_scan` alert's evidence window are excluded.
 
 ## Known limitations
 
@@ -143,7 +146,7 @@ The default file is `config/settings.yaml`. Set the process environment variable
 
 ## Storage
 
-Startup creates ten tables in one transaction. Repeated startup preserves existing rows. Each worker should open its own connection through `database.connect()`. The helper enables foreign keys, commits on success, rolls back on failure and closes the connection. SQLite serializes writes with a bounded lock wait.
+Startup creates the schema tables in one transaction. Repeated startup preserves existing rows. Each worker should open its own connection through `database.connect()`. The helper enables foreign keys, commits on success, rolls back on failure and closes the connection. SQLite serializes writes with a bounded lock wait.
 
 At startup, and once per day during collection, retention removes telemetry and its derived records older than 90 days in small transactions. Expired prevention actions are removed from the leaves of their history chains; if a recent action still depends on an older action, its linked alert evidence is retained until the chain expires. Deleted SQLite pages are reused, but the database file is not automatically compacted.
 
@@ -159,6 +162,24 @@ At startup, and once per day during collection, retention removes telemetry and 
 | `forecasts` | Next-event and horizon-risk outputs |
 | `alerts` | Detection evidence and severity |
 | `actions` | Response requests, approval decisions, execution and rollback history |
+| `session_events` | Ordered source-IP stages associated with newly created live alerts |
+| `forecasts_v2` | Inference-only session forecast results, including explicit abstentions |
+| `host_baseline` | Rebuilt hourly flow, byte, destination-IP and destination-port aggregates |
+| `component_heartbeat` | Latest health heartbeat for analyzer and collection components |
+
+## Skeleton batch 1
+
+The live analyzer groups newly created alerts into source-IP sessions (default idle gap: 30 minutes), stores a Forecast v2 result for each new alert, and refreshes hourly host aggregates. Forecast v2 is an inference-only stub: with no registered model it records `not_trained`; no training head is added in this batch. The registry reads versioned `.joblib` files paired with metadata JSON under `data/models_v2` by default; override the directory with `NETSENTRY_V2_MODELS_DIR`.
+
+The slow-scan rule uses SQL over `network_events` (24-hour window, 30 distinct TCP destination ports per source/destination, six-hour cooldown). These are hand-set heuristics, not values derived from data. TCP probe flows in an active fast `port_scan` alert's evidence window do not contribute to the slow count.
+
+Collectors and the live analyzer write heartbeats about every 30 seconds. Check each component's last heartbeat age and `OK`/`STALE` state with:
+
+```powershell
+python run_netsentry.py --health
+```
+
+Heartbeats older than 120 seconds are reported as `STALE`.
 
 ## Forecasting
 

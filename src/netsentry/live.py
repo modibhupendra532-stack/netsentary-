@@ -7,9 +7,11 @@ from time import monotonic, time_ns
 
 from .correlate import CorrelationError, correlate_events
 from .database import set_priority
+from .baseline import rebuild_host_baseline
 from .detect import DetectionError, run_live_detection
 from .features import FeatureError, build_feature_vectors
 from .forecast import ForecastError, run_forecasting
+from .health import Heartbeat
 from .risk import RiskError, run_risk_scoring
 
 
@@ -27,6 +29,7 @@ def live_pass(path: Path, correlation_seconds: int, since_ms: int) -> int:
     marks.append(monotonic())
     build_feature_vectors(path, correlation_seconds=correlation_seconds, since_ms=since_ms)
     marks.append(monotonic())
+    rebuild_host_baseline(path, since_ms)
     inserted = run_live_detection(path, since_ms)
     marks.append(monotonic())
     # Scores of new and escalated alerts are refreshed in the same pass, so the dashboard never shows
@@ -82,6 +85,8 @@ def follow_forecasts(path: Path, forecasting, labels: Path | None, stop: Event) 
 def follow_alerts(path: Path, correlation_seconds: int, stop: Event) -> None:
     """Repeat live passes until stopped. A failed pass is retried over the same range."""
     set_priority(True)  # Alert work goes ahead of bulk telemetry writers.
+    heartbeat = Heartbeat(path, "analyzer")
+    heartbeat.start()
     try:
         Thread(target=_watch_stalls, args=(stop,), name="netsentry-watchdog", daemon=True).start()
         done_ms = time_ns() // 1_000_000
@@ -103,4 +108,5 @@ def follow_alerts(path: Path, correlation_seconds: int, stop: Event) -> None:
                 LOG.warning("LIVE ALERT: %d new alert(s). Check the dashboard.", inserted)
             LOG.debug("Live pass took %.2fs", monotonic() - clock)
     finally:
+        heartbeat.stop()
         set_priority(False)

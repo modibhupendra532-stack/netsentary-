@@ -18,6 +18,7 @@ from scapy.layers.inet6 import IPv6ExtHdrFragment
 from scapy.packet import Packet, Raw
 
 from .database import connect
+from .health import Heartbeat
 from .settings import CaptureSettings
 from .storage import Observation, store_observations
 
@@ -262,6 +263,8 @@ def run_capture(settings: CaptureSettings, database_path: Path,
     finished, failed = Event(), Event()
     writer = Thread(target=_write_flows, name="netsentry-sqlite",
                     args=(inbox, database_path, socket.gethostname(), iface.name, finished, failed))
+    heartbeat = Heartbeat(database_path, "collector")
+    heartbeat.start()
     try:
         listener = iface.l2listen()(iface=iface, promisc=False)
         try:
@@ -290,6 +293,8 @@ def run_capture(settings: CaptureSettings, database_path: Path,
                 or "access is denied" in message or "permitted" in message):
             raise CaptureError("Capture permission denied. Check the VM's capture privileges.") from None
         raise CaptureError("Cannot capture on this interface. Check adapter status and the capture driver.") from None
+    finally:
+        heartbeat.stop()
     if failed.is_set():
         raise CaptureError("SQLite write failed. Some accepted observations could not be saved.")
     return stats

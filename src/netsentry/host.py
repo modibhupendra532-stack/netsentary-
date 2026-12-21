@@ -13,6 +13,7 @@ from typing import Protocol
 import psutil
 
 from .database import connect
+from .health import Heartbeat
 from .settings import HostSettings
 from .storage import HostEvent, NetworkCounters, ProcessEvent, store_host_events
 
@@ -233,6 +234,8 @@ def run_host(settings: HostSettings, database_path: Path, stop_event: Event | No
     writer = Thread(target=_write, name="netsentry-host-sqlite",
                     args=(events, database_path, socket.gethostname(), stats, finished, failed, stop))
     writer.start()
+    heartbeat = Heartbeat(database_path, "host_collector")
+    heartbeat.start()
     try:
         LOG.info("Live host telemetry started")
         while not stop.is_set():
@@ -245,7 +248,10 @@ def run_host(settings: HostSettings, database_path: Path, stop_event: Event | No
         raise HostError("Host telemetry polling failed.") from None
     finally:
         finished.set()
-        writer.join()
+        try:
+            writer.join()
+        finally:
+            heartbeat.stop()
     if failed.is_set():
         raise HostError("Host telemetry could not commit all accepted events.")
     return stats
