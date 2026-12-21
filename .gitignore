@@ -10,3 +10,4 @@ data/
 *.db-journal
 *.joblib
 data/models/
+data/models_v2/

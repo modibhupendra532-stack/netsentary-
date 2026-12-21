@@ -10,8 +10,11 @@ class TuningError(ValueError):
 
 DEFAULTS: dict[str, dict] = {
     "general": {"cooldown_seconds": 300, "history_seconds": 900},
+    "session": {"idle_gap_seconds": 1800},
     "port_scan": {"min_ports": 12, "max_probe_packets": 4, "max_probe_bytes": 512,
                   "max_connect_packets": 8, "max_connect_bytes": 4096, "base_score": 72, "max_score": 95},
+    "slow_scan": {"window_seconds": 86400, "min_distinct_ports": 30, "cooldown_seconds": 21600,
+                  "base_score": 48, "max_score": 65},
     "udp_scan": {"min_ports": 12, "max_probe_packets": 4, "max_probe_bytes": 512,
                  "base_score": 60, "max_score": 90},
     "brute_force": {"min_attempts": 15, "max_attempt_bytes": 8192, "base_score": 74, "max_score": 95,

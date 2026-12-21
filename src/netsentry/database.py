@@ -100,6 +100,53 @@ CREATE TABLE IF NOT EXISTS network_events (
     byte_count INTEGER NOT NULL CHECK (byte_count >= 0)
 );
 CREATE INDEX IF NOT EXISTS ix_network_host_time ON network_events(host_id, last_seen_ms);
+CREATE INDEX IF NOT EXISTS ix_network_scan_source_target_time
+    ON network_events(src_ip, dst_ip, last_seen_ms, dst_port);
+
+CREATE TABLE IF NOT EXISTS session_events (
+    session_key TEXT NOT NULL,
+    src_ip TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    risk REAL NOT NULL CHECK (risk BETWEEN 0 AND 100),
+    alert_id INTEGER NOT NULL REFERENCES alerts(id),
+    PRIMARY KEY (session_key, alert_id)
+);
+CREATE INDEX IF NOT EXISTS ix_session_events_source_time ON session_events(src_ip, ts);
+
+CREATE TABLE IF NOT EXISTS forecasts_v2 (
+    id INTEGER PRIMARY KEY,
+    alert_id INTEGER NOT NULL UNIQUE REFERENCES alerts(id),
+    session_key TEXT NOT NULL,
+    issued_at_ms INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('not_trained', 'abstain', 'ok')),
+    escalation_probability REAL CHECK (
+        escalation_probability IS NULL OR escalation_probability BETWEEN 0 AND 1
+    ),
+    next_steps_json TEXT NOT NULL CHECK (json_valid(next_steps_json)),
+    confidence REAL NOT NULL CHECK (confidence BETWEEN 0 AND 1),
+    model_version TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_forecasts_v2_session_time
+    ON forecasts_v2(session_key, issued_at_ms);
+
+CREATE TABLE IF NOT EXISTS host_baseline (
+    host_id TEXT NOT NULL,
+    hour_start_ms INTEGER NOT NULL,
+    flows INTEGER NOT NULL CHECK (flows >= 0),
+    bytes INTEGER NOT NULL CHECK (bytes >= 0),
+    distinct_destination_ips INTEGER NOT NULL CHECK (distinct_destination_ips >= 0),
+    distinct_destination_ports INTEGER NOT NULL CHECK (distinct_destination_ports >= 0),
+    PRIMARY KEY (host_id, hour_start_ms)
+);
+CREATE INDEX IF NOT EXISTS ix_host_baseline_hour ON host_baseline(hour_start_ms);
+
+CREATE TABLE IF NOT EXISTS component_heartbeat (
+    component TEXT PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    detail TEXT
+);
 
 CREATE TABLE IF NOT EXISTS traffic_totals (
     direction TEXT PRIMARY KEY,
