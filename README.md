@@ -6,21 +6,22 @@ NetSentry runs only on the monitored (victim) machine. The traffic generator is 
 
 ## Windows startup
 
-Open PowerShell in the project root. If you already have a virtual environment, use its Python directly.
+Use Python 3.12 for a reproducible starting point across Windows, Ubuntu CI and Docker. The repository records the reference version in `.python-version`. In PowerShell at the project root, create a new environment once. Skip the first command if you already have a suitable environment.
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install PyYAML
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip check
 .\.venv\Scripts\python.exe run_netsentry.py
 ```
 
-With an activated environment the startup command is `python run_netsentry.py`. For a new environment, create it with `python -m venv .venv`. To install the full project dependency set, use `python -m pip install -r requirements.txt` in that environment.
+With an activated environment, run `python run_netsentry.py` for startup. Use `python -m pytest -q` for the offline suite. The CI workflow runs this suite on Windows and Ubuntu with native firewall tests disabled. To check a single module, use a command such as `python -m pytest -q tests/test_live.py`. See the [Part 1 integration record](./docs/PART1_VERIFICATION.md) for the branch comparison and local verification results.
 
 ## Live capture in a VM
 
-In the VM, install Scapy and grant the account access to the capture adapter. Windows uses Npcap. With the project environment active, list adapters and start capture on the adapter carrying your test traffic.
+On the monitored endpoint, grant the account access to the capture adapter. Windows uses Npcap. With the project environment active, list adapters and start capture on the adapter carrying your test traffic.
 
 ```powershell
-python -m pip install "scapy>=2.6,<3" pytest
 python -c "from scapy.all import conf; conf.ifaces.show()"
 python run_netsentry.py --capture --interface "Ethernet"
 ```
@@ -192,10 +193,12 @@ Use `python run_netsentry.py --forecast-labels PATH` with an existing UTF-8 JSON
 | Risk | Minimum probability | Distinct signals |
 | --- | ---: | ---: |
 | port_scan | 60% | 2 |
-| c2_beaconing, dns_tunneling, lateral_movement, credential_stuffing | 70% | 3 |
+| c2_beaconing, dns_tunneling, lateral_movement, credential_stuffing, brute_force | 70% | 3 |
 | data_exfiltration, privilege_escalation | 75% | 3 |
 
-A probability below the gate yields `below-threshold`. At or above the gate, insufficient evidence yields `watchlist`, and sufficient evidence yields `active`. Only active risks compete for primary. Priority uses 50% probability, 25% base impact, 15% distinct signal strength and 10% asset sensitivity. Configure `forecasting.asset_sensitivity` by host and risk, using `"*"` for a host default. The fallback is 40/100. Current flow telemetry supplies signals for five risks. Credential stuffing and privilege escalation require separate authentication or privilege evidence before they can become active.
+A probability below the gate yields `below-threshold`. At or above the gate, insufficient evidence yields `watchlist`, and sufficient evidence yields `active`. Only active risks compete for primary. Priority uses 50% probability, 25% base impact, 15% distinct signal strength and 10% asset sensitivity. Configure `forecasting.asset_sensitivity` by host and risk, using `"*"` for a host default. The fallback is 40/100. Current flow telemetry supplies forecast evidence for five risks. The `brute_force`, `credential_stuffing` and `privilege_escalation` forecast policies lack evidence signals for activation. The separate brute-force detection rule can still issue alerts.
+
+Live forecasting discards stale or incomplete sequences and starts a fresh history for that host. Batch replay reports an error so the operator can rebuild features. When a saved model needs refreshing, the live worker rebuilds only that host's training history.
 
 The SQLite `forecasts.details_json` column records the input time, training counts, thresholds, signals, score and primary selection as applicable. Replaying the same inputs preserves IDs. Supplying corrected annotations replaces the labeled results for the scored host anchor and withdraws unsupported heads. Running without annotations leaves previously issued risk forecasts available. Run `python -m pytest tests/test_features.py -k forecast -v` for isolated acceptance checks. For the offline horizon sweep, rule-state ablation, lead-time analysis, and report workflow, see the [Forecast Lab Runbook](./docs/FORECAST_RUNBOOK.md).
 
@@ -255,6 +258,16 @@ To see new Wi-Fi traffic, run `python run_netsentry.py --capture --interface "Wi
 ## Offline forecast evaluation
 
 Use `python training\run_evaluation.py --db PATH --labels PATH --out FOLDER` for a chronological horizon sweep on an existing recordings JSON. Add `--with-rule-state` to include the causal rule-state ablation. To convert per-run metadata and produce a complete report from a read-only database copy, follow the [Forecast Lab Runbook](./docs/FORECAST_RUNBOOK.md) and run `python scripts\run_forecast_pipeline.py`.
+
+See the [22 December verification](./docs/VERIFICATION_2026-12-22.md) for the measured port-scan results and the timing baseline comparison.
+
+## Offline CIC-IDS2017 rule evaluation
+
+`python scripts\eval_rules_on_cicids.py --help` lists the options. This Windows lab script reads `C:\datasets\analysis_out\flows_normalized.csv` and the original source CSV files referenced by those rows. Keep the original files and line numbering intact. The script evaluates rules for one monitored dataset host.
+
+The default `--flag-mode strict` uses recorded counts. `--flag-mode inferred` also estimates missing SYN flags from flow metadata. Report these modes separately. Both are approximations. A row limit from `--max-rows` is useful only for a smoke check.
+
+Use a new `--work-db` path outside the repository. The default work databases and mode-specific Markdown and CSV reports go to `C:\datasets\eval`. A different work database still uses the same report names. The script refuses an existing database or either existing report for the selected mode. Archive earlier results before another run. To exercise both modes without the external dataset, run `python -m pytest -q tests/test_eval_rules_on_cicids.py`.
 
 ## Docker
 
