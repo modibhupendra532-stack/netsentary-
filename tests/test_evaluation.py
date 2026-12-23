@@ -34,6 +34,25 @@ def test_chronological_split_accepts_disjoint_and_rejects_overlap():
         ])
 
 
+@pytest.mark.parametrize("second_start", [90, 100])
+def test_interleaved_hosts_cannot_hide_overlapping_coverage(second_start: int) -> None:
+    """Event times at both ends of an annotated recording belong to that recording."""
+    recordings = [
+        Recording("a", 0, 100, {}),
+        Recording("b", 10, 80, {}),
+        Recording("a", second_start, 200, {}),
+        Recording("a", 1_000_000, 1_000_100, {}),
+        Recording("b", 1_000_010, 1_000_080, {}),
+        Recording("a", 1_000_200, 1_000_300, {}),
+    ]
+    with pytest.raises(ValueError, match="Recording intervals overlap"):
+        chronological_recording_split(recordings)
+    recordings[2] = Recording("a", 101, 200, {})
+    train, test, cutoff, start = chronological_recording_split(recordings)
+    assert train == recordings[:3] and test == recordings[3:]
+    assert cutoff == 200 and start == 1_000_000
+
+
 def train_and_evaluate(tmp_path, separable):
     import joblib
     from sklearn.ensemble import RandomForestClassifier
@@ -236,12 +255,12 @@ def test_real_pipeline_separable_and_control(tmp_path, control):
     train_recordings, test_recordings, cutoff, test_start = chronological_recording_split(
         load_recordings(labels))
     assert len(port["train"]) >= 16
-    if control:
-        assert len(set(y for _, y in port["train"])) == 2
-        assert len(set(y for _, y in port["test"])) == 2
-    else:
-        assert len(set(y for _, y in port["train"])) == 2
-        assert len(set(y for _, y in port["test"])) == 2
+    assert len(set(y for _, y in port["train"])) == 2
+    assert len(set(y for _, y in port["test"])) == 2
+    assert len(port["train_timestamps"]) == len(port["train"])
+    assert len(port["test_timestamps"]) == len(port["test"])
+    assert max(port["train_timestamps"]) + 600_000 <= cutoff
+    assert min(port["test_timestamps"]) >= test_start > cutoff
     with connect(db) as connection:
         anchors = _anchors(connection, 20)["a"]
     test_anchors = [row.at for row in anchors if row.at >= test_start]

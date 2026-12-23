@@ -173,13 +173,14 @@ def _evidence(flows: list[Flow], data: dict) -> dict[str, list[str]]:
 
 
 def _anchors(db: sqlite3.Connection, length: int, live: bool = False,
-             latest_only: bool = False) -> dict[str, list[Anchor]]:
+             latest_only: bool = False, host_filter: str | None = None) -> dict[str, list[Anchor]]:
     """Build positional event histories in capture order, resetting after collection gaps."""
     rows = db.execute("""SELECT f.id,f.window_start_ms,f.window_end_ms,f.features_json,c.id AS cid,
         c.observed_at_ms,n.last_seen_ms,n.host_id,n.direction,n.src_ip,n.dst_ip,n.src_port,n.dst_port,
         n.protocol,n.byte_count,n.tcp_flags FROM feature_vectors f
         JOIN correlated_events c ON c.id=f.correlated_event_id JOIN network_events n ON n.id=c.network_event_id
-        WHERE f.schema_version=? ORDER BY n.host_id,f.window_end_ms,n.id,f.id""", (SCHEMA_VERSION,))
+        WHERE f.schema_version=? AND (? IS NULL OR n.host_id=?)
+        ORDER BY n.host_id,f.window_end_ms,n.id,f.id""", (SCHEMA_VERSION, host_filter, host_filter))
     result = {}
     skipped = 0
     for host, group in groupby(rows, key=lambda r: r["host_id"]):
@@ -253,9 +254,11 @@ def chronological_recording_split(recordings: list[Recording],
     ordered = sorted(recordings, key=lambda rec: (rec.start, rec.end))
     if len(ordered) < 2:
         raise ValueError("Need at least two chronological recordings")
-    if any(left.end > right.start for left, right in zip(ordered, ordered[1:])
-           if left.host == right.host):
-        raise ValueError("Recording intervals overlap")
+    last_end: dict[str, int] = {}
+    for rec in ordered:
+        if rec.host in last_end and rec.start <= last_end[rec.host]:
+            raise ValueError("Recording intervals overlap")
+        last_end[rec.host] = rec.end
     midpoint = max(1, len(ordered) // 2)
     train, test = ordered[:midpoint], ordered[midpoint:]
     train_cutoff = max(rec.end for rec in train)
@@ -785,8 +788,11 @@ def run_forecasting(database_path: Path | str, *, sequence_length: int = 20, hor
                                                          model_dir, labels_sha,
                                                          retrain_minutes)
                         else:
-                            full_hosts = _anchors(db, sequence_length, live=True)
+                            full_hosts = _anchors(db, sequence_length, live=True, host_filter=host)
                             rows = full_hosts.get(host, [])
+                            if not rows:
+                                # The latest anchor may have changed since the first read.
+                                continue
                             predictions = _predict(rows, history, assets.get(host, {}),
                                                    model_dir, labels_sha, retrain_minutes, host)
                     else:

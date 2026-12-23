@@ -442,6 +442,33 @@ def test_live_and_batch_forecasting_persistence_predictions_match(path, tmp_path
     assert HORIZON_MS == 600_000
 
 
+def test_live_rebuild_limits_history_to_requested_host(path: Path, tmp_path: Path,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each live cold start should rebuild history for just its own host."""
+    from netsentry import forecast
+
+    with connect(path) as db:
+        for host in ("a", "b"):
+            store_observations(db, host, "if0", [
+                packet(100_000 + index * 1_000, port=1000 + index, flags=2) for index in range(5)
+            ])
+    correlate_events(path, 5)
+    build_feature_vectors(path)
+    original = forecast._anchors
+    rebuilt = []
+
+    def observe(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if not kwargs.get("latest_only"):
+            rebuilt.append((kwargs.get("host_filter"), list(result)))
+        return result
+
+    monkeypatch.setattr(forecast, "_anchors", observe)
+    stats = run_forecasting(path, sequence_length=2, live=True, model_dir=tmp_path / "models")
+    assert stats.hosts == 2
+    assert rebuilt == [("a", ["a"]), ("b", ["b"])]
+
+
 def test_live_forecast_uses_fast_path_with_valid_models(path, tmp_path, monkeypatch):
     from netsentry import forecast
 
@@ -461,7 +488,7 @@ def test_live_forecast_uses_fast_path_with_valid_models(path, tmp_path, monkeypa
 
     def counted_anchors(*args, **kwargs):
         nonlocal full_rebuilds
-        if kwargs.get("latest_only") is False:
+        if not kwargs.get("latest_only"):
             full_rebuilds += 1
         return original_anchors(*args, **kwargs)
 
@@ -509,7 +536,7 @@ def test_live_forecast_untrainable_marker_uses_fast_path(path, tmp_path, monkeyp
 
     def counted_anchors(*args, **kwargs):
         nonlocal full_rebuilds
-        if kwargs.get("latest_only") is False:
+        if not kwargs.get("latest_only"):
             full_rebuilds += 1
         return original_anchors(*args, **kwargs)
 
