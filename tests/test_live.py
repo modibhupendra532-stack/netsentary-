@@ -10,7 +10,7 @@ from netsentry.storage import Observation, store_observations
 NOW = 1_790_000_000_000
 
 
-def _process_collector(path, start_ms, finished, errors):
+def _process_collector(path, finished, errors):
     """Write a small SYN scan from a separate OS process."""
     try:
         import time
@@ -18,6 +18,8 @@ def _process_collector(path, start_ms, finished, errors):
         from netsentry.database import connect
         from netsentry.storage import Observation, store_observations
 
+        # Process startup time must not age the samples out of the live lookback.
+        start_ms = time.time_ns() // 1_000_000
         items = [Observation(start_ms + index * 10, "10.0.0.9", 40000, "10.0.0.5",
                              2000 + index, "TCP", 60, "inbound", 2)
                  for index in range(24)]
@@ -313,10 +315,9 @@ def test_collector_and_analyzer_processes_share_database_without_lock_failure(tm
     stop = context.Event()
     collector_finished = context.Event()
     errors = context.Queue()
-    start_ms = time.time_ns() // 1_000_000
     analyzer = context.Process(target=_process_analyzer, args=(path, stop, errors))
     collector = context.Process(
-        target=_process_collector, args=(path, start_ms, collector_finished, errors))
+        target=_process_collector, args=(path, collector_finished, errors))
     analyzer.start()
     collector.start()
     found = False
@@ -392,7 +393,7 @@ def test_live_forecast_worker_writes_forecasts_while_writers_run(tmp_path):
     correlate_events(path, 5)
     build_feature_vectors(path, correlation_seconds=5)
     settings = SimpleNamespace(live_interval_seconds=0.05, sequence_length=20, horizon_seconds=600,
-                               asset_sensitivity={})
+                               asset_sensitivity={}, model_dir=tmp_path / "models")
     stop = Event()
     worker = Thread(target=follow_forecasts, args=(path, settings, None, stop))
     worker.start()

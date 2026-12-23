@@ -604,7 +604,7 @@ def test_live_forecast_skips_stale_middle_and_preserves_nonlive_error(path, capl
                    (json.dumps(data), stale["id"]))
 
     with caplog.at_level(logging.WARNING, logger="netsentry.forecast"):
-        stats = run_forecasting(path, sequence_length=2, live=True)
+        stats = run_forecasting(path, sequence_length=2, live=True, model_dir=path.parent / "models")
     warnings = [record.getMessage() for record in caplog.records
                 if "Skipped" in record.getMessage() and "stale feature vectors" in record.getMessage()]
 
@@ -612,7 +612,7 @@ def test_live_forecast_skips_stale_middle_and_preserves_nonlive_error(path, capl
     assert len(warnings) == 1
     assert warnings[0] == "Skipped 3 stale feature vectors during live forecast"
     with pytest.raises(ForecastError, match="Stale feature anchor"):
-        run_forecasting(path, sequence_length=2, live=False)
+        run_forecasting(path, sequence_length=2, live=False, model_dir=path.parent / "models")
 
 
 @pytest.mark.parametrize("field", ["event_ids", "event_types", "sequence"])
@@ -652,7 +652,7 @@ def test_live_forecast_stale_latest_persists_nothing(path):
     with connect(path) as db:
         db.execute("UPDATE network_events SET last_seen_ms=last_seen_ms+1 WHERE id=?", (latest,))
 
-    stats = run_forecasting(path, sequence_length=2, live=True)
+    stats = run_forecasting(path, sequence_length=2, live=True, model_dir=path.parent / "models")
     with connect(path) as db:
         count = db.execute("SELECT COUNT(*) FROM forecasts").fetchone()[0]
 
@@ -683,7 +683,8 @@ def test_forecast_models_persist_independent_probabilities_and_replay(path, tmp_
     def snapshot():
         with connect(path) as db:
             return [dict(row) for row in db.execute("SELECT * FROM forecasts ORDER BY id")]
-    stats = run_forecasting(path, sequence_length=16, labels=labels)
+    model_dir = tmp_path / "models"
+    stats = run_forecasting(path, sequence_length=16, labels=labels, model_dir=model_dir)
     rows = snapshot()
     assert (stats.hosts, stats.next_events, stats.horizon_risks, stats.inserted) == (2, 1, 2, 3)
     assert len({r["feature_vector_id"] for r in rows}) == 1
@@ -701,19 +702,19 @@ def test_forecast_models_persist_independent_probabilities_and_replay(path, tmp_
         assert row["horizon_seconds"] == 600 and details["horizon_end_ms"] == row["issued_at_ms"] + 600_000
         assert details["training_cutoff_exclusive_ms"] < details["as_of_ms"]
     assert "many_destination_ports" in json.loads(risks["port_scan"]["details_json"])["signals"]
-    assert run_forecasting(path, sequence_length=16, labels=labels).unchanged == 3
+    assert run_forecasting(path, sequence_length=16, labels=labels, model_dir=model_dir).unchanged == 3
     assert snapshot() == rows
-    assert run_forecasting(path, sequence_length=16).horizon_risks == 0
+    assert run_forecasting(path, sequence_length=16, model_dir=model_dir).horizon_risks == 0
     assert snapshot() == rows
     historic["events"] = [event for event in historic["events"] if event["risk"] == "port_scan"]
     labels.write_text(json.dumps({"recordings": [historic]}), encoding="utf-8")
-    assert run_forecasting(path, sequence_length=16, labels=labels).withdrawn == 1
+    assert run_forecasting(path, sequence_length=16, labels=labels, model_dir=model_dir).withdrawn == 1
     old = next(r for r in snapshot() if r["class_name"] == "c2_beaconing")
     assert old["status"] == "withdrawn" and not json.loads(old["details_json"])["is_primary"]
     # An annotation file for a different host must leave these issued risks alone.
     before = snapshot()
     labels.write_text(json.dumps({"recordings": [dict(historic, host_id="b")]}), encoding="utf-8")
-    assert run_forecasting(path, sequence_length=16, labels=labels).withdrawn == 0
+    assert run_forecasting(path, sequence_length=16, labels=labels, model_dir=model_dir).withdrawn == 0
     assert snapshot() == before
 
     # A later packet in the same bucket revises its existing feature ID and as-of time.
@@ -723,7 +724,7 @@ def test_forecast_models_persist_independent_probabilities_and_replay(path, tmp_
     correlate_events(path, 5)
     build_feature_vectors(path)
     labels.write_text(json.dumps({"recordings": [historic]}), encoding="utf-8")
-    refreshed = run_forecasting(path, sequence_length=16, labels=labels)
+    refreshed = run_forecasting(path, sequence_length=16, labels=labels, model_dir=model_dir)
     assert refreshed.inserted == 0 and refreshed.updated == 2
     for row in snapshot():
         if row["status"] != "withdrawn":

@@ -6,7 +6,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN python -m pip install --no-cache-dir -r requirements.txt
 
-COPY config/ config/
+COPY config/settings.yaml config/settings.yaml
 COPY src/ src/
 COPY training/ training/
 COPY run_netsentry.py run_evaluation.py ./

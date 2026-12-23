@@ -1,0 +1,8 @@
+# Send only runtime sources and the tracked configuration to the builder.
+**
+!requirements.txt
+!config/settings.yaml
+!src/**/*.py
+!training/**/*.py
+!run_netsentry.py
+!run_evaluation.py

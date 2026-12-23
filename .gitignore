@@ -3,11 +3,12 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .env
+/*.log
+# Retired generated document. Keep the current README and docs/ under version control.
+/PROJECT_DOCUMENTATION.md
 data/
 *.db
 *.db-shm
 *.db-wal
 *.db-journal
 *.joblib
-data/models/
-data/models_v2/
