@@ -588,6 +588,37 @@ def test_live_forecast_skips_stale_middle_and_preserves_nonlive_error(path, capl
         run_forecasting(path, sequence_length=2, live=False)
 
 
+@pytest.mark.parametrize("field", ["event_ids", "event_types", "sequence"])
+def test_live_forecast_rejects_incomplete_sequences(path: Path, tmp_path: Path, field: str) -> None:
+    """Live inference abstains on incomplete inputs while batch replay reports the error."""
+    _insert_forecast_history(path, count=6)
+    with connect(path) as db:
+        latest = db.execute("SELECT id,features_json FROM feature_vectors ORDER BY window_end_ms DESC LIMIT 1").fetchone()
+        data = json.loads(latest["features_json"])
+        if field == "sequence":
+            del data["sequence"]
+        else:
+            del data["sequence"][field]
+        db.execute("UPDATE feature_vectors SET features_json=? WHERE id=?",
+                   (json.dumps(data), latest["id"]))
+
+    stats = run_forecasting(path, sequence_length=2, live=True, model_dir=tmp_path / "models")
+    assert stats.hosts == 1 and stats.inserted == 0
+    with pytest.raises(ForecastError, match="Missing event type" if field == "event_types" else "Stale feature anchor"):
+        run_forecasting(path, sequence_length=2, model_dir=tmp_path / "models")
+
+
+def test_live_training_restarts_after_stale_sequence(path: Path) -> None:
+    """Only contiguous anchors after a stale row can form next-event training pairs."""
+    from netsentry.forecast import _anchors
+
+    _insert_forecast_history(path, count=8)
+    with connect(path) as db:
+        db.execute("UPDATE network_events SET last_seen_ms=last_seen_ms+1 WHERE id=?", (_network_ids(path)[3],))
+        anchors = _anchors(db, length=2, live=True)["a"]
+    assert [row.at for row in anchors] == [1_005_000, 1_006_000, 1_007_000]
+
+
 def test_live_forecast_stale_latest_persists_nothing(path):
     _insert_forecast_history(path)
     latest = _network_ids(path)[-1]

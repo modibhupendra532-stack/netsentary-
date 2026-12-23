@@ -191,26 +191,24 @@ def _anchors(db: sqlite3.Connection, length: int, live: bool = False,
         for row in host_rows:
             at = row["window_end_ms"]
             data = json.loads(row["features_json"])
-            sequence = data["sequence"]
+            sequence = data.get("sequence") if isinstance(data, dict) else None
+            event_ids = sequence.get("event_ids") if isinstance(sequence, dict) else None
+            event_types = sequence.get("event_types") if isinstance(sequence, dict) else None
+            kind = event_types[-1] if isinstance(event_types, list) and event_types else None
+            problem = None
             if (at != row["observed_at_ms"] or at != row["last_seen_ms"]
-                    or not sequence["event_ids"] or sequence["event_ids"][-1] != row["cid"]):
-                if live:
-                    history.clear()
-                    skipped += 1
-                    continue
-                raise ForecastError("Stale feature anchor. Rebuild features before forecasting.")
-            event_types = sequence.get("event_types")
-            if live and (not isinstance(event_types, list) or not event_types):
+                    or not isinstance(event_ids, list) or not event_ids or event_ids[-1] != row["cid"]):
+                problem = "Stale feature anchor"
+            elif not isinstance(kind, str) or not kind:
+                problem = "Missing event type"
+            if problem:
+                if not live:
+                    raise ForecastError(f"{problem}. Rebuild features before forecasting.")
+                # Training pairs must never bridge a stale sequence.
                 history.clear()
+                anchors.clear()
                 skipped += 1
                 continue
-            kind = event_types[-1]
-            if not isinstance(kind, str) or not kind:
-                if live:
-                    history.clear()
-                    skipped += 1
-                    continue
-                raise ForecastError("Missing event type. Rebuild features before forecasting.")
             if history and at - history[-1].at > HORIZON_MS:
                 history.clear()
             inbound = row["direction"] == "inbound"
