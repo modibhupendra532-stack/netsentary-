@@ -535,6 +535,16 @@ def _evaluate(
     return burst_rows, detector_rows, len(benign_minutes)
 
 
+def _new_report_paths(report_dir: Path, flag_mode: str) -> tuple[Path, Path]:
+    """Reject a partial or complete report pair before evaluating a new database."""
+    markdown = report_dir / f"report_{flag_mode}.md"
+    csv_file = report_dir / f"report_{flag_mode}.csv"
+    for path in (markdown, csv_file):
+        if path.exists() or path.is_symlink():
+            raise EvaluationError(f"Report already exists. Preserve it before rerunning: {path}")
+    return markdown, csv_file
+
+
 def _write_reports(
     report_dir: Path,
     database_path: Path,
@@ -547,8 +557,7 @@ def _write_reports(
 ) -> tuple[Path, Path]:
     """Write a Markdown summary and a row-oriented CSV report."""
     report_dir.mkdir(parents=True, exist_ok=True)
-    markdown_path = report_dir / f"report_{flag_mode}.md"
-    csv_path = report_dir / f"report_{flag_mode}.csv"
+    markdown_path, csv_path = _new_report_paths(report_dir, flag_mode)
     network_events = 0
     with connect(database_path, read_only=True) as db:
         network_events = db.execute("SELECT COUNT(*) FROM network_events").fetchone()[0]
@@ -653,7 +662,8 @@ def _write_reports(
         "- Only one monitored host (`192.168.10.50`) is evaluated.",
         "",
     ])
-    markdown_path.write_text("\n".join(lines), encoding="utf-8")
+    with markdown_path.open("x", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
 
     columns = [
         "record_type", "rows_read", "rows_used", "rows_skipped_bad_duration",
@@ -665,7 +675,7 @@ def _write_reports(
         "false_alarms_per_benign_hour", "burst_index", "start_minute_epoch",
         "end_minute_epoch", "minutes_to_first_alert", "other_detectors",
     ]
-    with csv_path.open("w", encoding="utf-8", newline="") as handle:
+    with csv_path.open("x", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns)
         writer.writeheader()
         writer.writerow({
@@ -719,6 +729,7 @@ def _run(max_rows: int | None, work_db: Path, flag_mode: str) -> tuple[Path, Pat
     if not INPUT_CSV.is_file():
         raise EvaluationError(f"Normalized input CSV does not exist: {INPUT_CSV}")
 
+    _new_report_paths(REPORT_DIR, flag_mode)
     initialize_database(database_path)
     with connect(database_path) as db:
         _create_evaluation_tables(db)

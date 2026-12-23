@@ -227,6 +227,43 @@ def test_work_database_refuses_repository_and_production_paths(tmp_path: Path) -
         _validate_work_database(stale, production)
 
 
+@pytest.mark.parametrize("mode,existing_suffix", [("strict", "md"), ("inferred", "csv")])
+def test_cli_processes_metadata_once_and_protects_existing_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, existing_suffix: str,
+) -> None:
+    """Exercise CSV ingestion through reporting with isolated input and output files."""
+    from scripts import eval_rules_on_cicids as evaluation
+
+    source = tmp_path / "source.csv"
+    source.write_text("ACK Flag Count\n1\n", encoding="utf-8")
+    flows = tmp_path / "flows.csv"
+    flows.write_text(
+        "ts_epoch_ms,src_ip,src_port,dst_ip,dst_port,protocol,packets,bytes,syn_count,"
+        "flow_duration_us,label_group,source_file,source_line,bad_duration\n"
+        "1700000000000,192.168.10.50,41234,192.0.2.1,443,6,8,940,1,2000,benign,source.csv,2,0\n",
+        encoding="utf-8",
+    )
+    original = (source.read_bytes(), flows.read_bytes())
+    reports = tmp_path / "reports"
+    monkeypatch.setattr(evaluation, "INPUT_CSV", flows)
+    monkeypatch.setattr(evaluation, "REPORT_DIR", reports)
+    db_path = tmp_path / "evaluation.db"
+    assert evaluation.main(["--flag-mode", mode, "--work-db", str(db_path)]) == 0
+    with connect(db_path, read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM network_events").fetchone()[0] == 1
+    assert (source.read_bytes(), flows.read_bytes()) == original
+
+    existing = reports / f"report_{mode}.{existing_suffix}"
+    expected = existing.read_bytes()
+    assert expected
+    other = reports / f"report_{mode}.{'csv' if existing_suffix == 'md' else 'md'}"
+    other.rename(tmp_path / other.name)
+    next_db = tmp_path / "next.db"
+    assert evaluation.main(["--flag-mode", mode, "--work-db", str(next_db), "--max-rows", "1"]) == 1
+    assert existing.read_bytes() == expected
+    assert not next_db.exists() and not other.exists()
+
+
 def test_burst_evaluation_uses_event_minutes_and_reports_other_detectors() -> None:
     labels = {
         "port_scan": {10, 15, 21},
