@@ -203,7 +203,7 @@ def test_dashboard_home_updates_latest_ten(dashboard_config):
     # Streamlit renamed the chart protobuf while retaining the same public API.
     charts = app.get("vega_lite_chart") or app.get("arrow_vega_lite_chart")
     assert len(charts) == 1
-    samples = app.session_state[f"traffic:{dashboard_config}"]
+    samples = app.session_state[f"traffic:{dashboard_config.resolve()}"]
     assert samples[-1][1][1] - samples[-2][1][1] == 50
 
 

@@ -13,7 +13,24 @@ from netsentry.database import connect, initialize_database
 from netsentry.features import build_feature_vectors
 from netsentry.forecast import Recording
 from netsentry.storage import Observation, store_observations
-from scripts.run_forecast_pipeline import _schedule_check, run_pipeline
+from scripts.run_forecast_pipeline import _copy_database, _schedule_check, run_pipeline
+
+
+def test_copy_database_preserves_literal_uri_characters(tmp_path: Path) -> None:
+    """A hash or percent escape in a lab filename must not redirect SQLite to another file."""
+    source = tmp_path / "round#1%20.db"
+    destination = tmp_path / "copy.db"
+    initialize_database(source)
+    with connect(source) as db:
+        store_observations(db, "lab-host", "if0", [
+            Observation(1_000, "10.0.0.2", 4200, "10.0.0.1", 80, "TCP", 60, "outbound", 2)
+        ])
+
+    _copy_database(source, destination)
+
+    with connect(destination, read_only=True) as db:
+        assert db.execute("SELECT SUM(packet_count) FROM network_events").fetchone()[0] == 1
+    assert not (tmp_path / "round").exists()
 
 
 def test_pipeline_copies_db_and_writes_complete_report(tmp_path):

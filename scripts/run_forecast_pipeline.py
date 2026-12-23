@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
 from netsentry.correlate import correlate_events
+from netsentry.database import connect
 from netsentry.detect import run_detection
 from netsentry.features import build_feature_vectors
 from netsentry.forecast import POLICIES, chronological_recording_split, load_recordings
@@ -31,13 +32,8 @@ def _copy_database(source_path: Path, destination_path: Path) -> None:
     if not source_path.is_file():
         raise FileNotFoundError(f"Database file not found: {source_path}")
     destination_path.parent.mkdir(parents=True, exist_ok=True)
-    source = sqlite3.connect(f"file:{source_path.resolve().as_posix()}?mode=ro", uri=True)
-    destination = sqlite3.connect(destination_path)
-    try:
+    with connect(source_path, read_only=True) as source, connect(destination_path) as destination:
         source.backup(destination)
-    finally:
-        destination.close()
-        source.close()
 
 
 def _run_scenario_counts(metadata_dir: Path, ground_truth_dir: Path,
