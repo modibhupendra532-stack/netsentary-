@@ -159,6 +159,21 @@ def test_baseline_sequence_late_inputs_and_host_isolation(path):
     assert (replay.inserted,replay.updated,replay.unchanged)==(0,0,14)
 
 
+def test_incremental_baseline_keeps_complete_warmup_windows(path: Path) -> None:
+    """Earlier flows outside the last minute still contribute to the preceding baselines."""
+    with connect(path) as db:
+        store_observations(db, "a", "if0", [
+            packet(100_000 + index * 12_000, 100 + index, size=120 + index)
+            for index in range(37)
+        ])
+    correlate_events(path, 5)
+    build_feature_vectors(path)
+    before = vectors(path)
+    stats = build_feature_vectors(path, since_ms=100_000 + 36 * 12_000 - 1_000)
+    assert stats.unchanged == 1 and stats.updated == 0
+    assert vectors(path) == before
+
+
 def test_live_baseline_matches_batch_for_sparse_history(path):
     with connect(path) as db:
         store_observations(db, "a", "if0", [
@@ -176,6 +191,49 @@ def test_live_baseline_matches_batch_for_sparse_history(path):
     assert stats.unchanged == 1
     assert after[-1] == before[-1]
     assert after[-1][1]["baseline"]["packet_count"]["samples"] == 20
+
+
+def test_running_integer_moments_match_reference_exactly() -> None:
+    """Keep integer JSON types and exact rounding for sparse, dense and near-constant series."""
+    from random import Random
+    from statistics import mean, pstdev
+    from netsentry.features import _integer_moments
+
+    random = Random(1901)
+    for count in (1, 2, 3, 20, 257, 5000):
+        for offset in (0, 2**48, 2**60):
+            values = [offset + random.randrange(500) for _ in range(count)]
+            result = _integer_moments(count, sum(values), sum(v * v for v in values))
+            assert result == (mean(values), pstdev(values))
+            assert type(result[0]) is type(mean(values))
+
+
+def test_feature_publication_is_atomic_when_writer_commits(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The expensive feature pass leaves the writer free and rejects a changed snapshot."""
+    from netsentry import features
+
+    with connect(path) as db:
+        store_observations(db, "a", "if0", [packet(100_000 + i, 1000 + i) for i in range(140)])
+    correlate_events(path, 5)
+    original = features._stage
+    batches = []
+
+    def concurrent_write(db, pending, stats):
+        batches.append(len(pending))
+        original(db, pending, stats)
+        if len(batches) == 1:
+            with connect(path) as writer:
+                writer.execute("PRAGMA busy_timeout=0")
+                store_observations(writer, "a", "if0", [packet(100_900, 1000)])
+
+    monkeypatch.setattr(features, "_stage", concurrent_write)
+    with pytest.raises(FeatureError, match="Telemetry changed"):
+        build_feature_vectors(path)
+    assert batches == [128, 12]
+    assert not vectors(path)
+    correlate_events(path, 5)
+    assert build_feature_vectors(path).inserted == 140
+    assert build_feature_vectors(path).unchanged == 140
 
 
 def test_live_replay_reports_corrupt_saved_baseline(path):

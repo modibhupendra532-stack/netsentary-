@@ -7,6 +7,7 @@ import sqlite3
 from collections import Counter, deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from statistics import mean, pstdev
 
@@ -131,6 +132,24 @@ def _network_dns_reference(window: Sequence[_Flow], seconds: int) -> tuple[dict,
     return network, dns
 
 
+def _integer_moments(n: int, total: int, squares: int) -> tuple[int | float, float]:
+    """Return the integer sample mean and population deviation with one final rounding."""
+    center = total // n if total % n == 0 else total / n
+    numerator = n * squares - total * total
+    if not numerator:
+        return center, 0.0
+    # Round sqrt(numerator) / n at the binary64 midpoint using exact integer comparisons.
+    # Rounding the variance first can change the last digit of a persisted feature.
+    shift = 53 - math.frexp(math.sqrt(numerator) / n)[1]
+    scaled = numerator << (2 * max(0, shift))
+    divisor = n << max(0, -shift)
+    lower = math.isqrt(scaled) // divisor
+    gap = 4 * scaled - ((2 * lower + 1) * divisor) ** 2
+    if gap > 0 or (gap == 0 and lower % 2):
+        lower += 1
+    return center, math.ldexp(lower, -shift)
+
+
 class _FeatureWindow:
     """Maintain flow-window metrics as events enter and leave the trailing window."""
 
@@ -145,6 +164,7 @@ class _FeatureWindow:
         self.domain_characters = 0
         self.unknown_names = 0
         self.gaps: deque[tuple[int, int]] = deque()
+        self.gap_total = self.gap_squares = 0
         self.gap_min: deque[tuple[int, int]] = deque()
         self.gap_max: deque[tuple[int, int]] = deque()
         self.next_gap_id = 0
@@ -187,6 +207,8 @@ class _FeatureWindow:
         gap_id = self.next_gap_id
         self.next_gap_id += 1
         self.gaps.append((gap_id, gap))
+        self.gap_total += gap
+        self.gap_squares += gap * gap
         while self.gap_min and self.gap_min[-1][1] > gap:
             self.gap_min.pop()
         self.gap_min.append((gap_id, gap))
@@ -202,7 +224,9 @@ class _FeatureWindow:
 
     def _remove_oldest(self) -> None:
         if len(self.flows) > 1:
-            gap_id, _ = self.gaps.popleft()
+            gap_id, gap = self.gaps.popleft()
+            self.gap_total -= gap
+            self.gap_squares -= gap * gap
             if self.gap_min and self.gap_min[0][0] == gap_id:
                 self.gap_min.popleft()
             if self.gap_max and self.gap_max[0][0] == gap_id:
@@ -218,9 +242,7 @@ class _FeatureWindow:
         """Return incrementally maintained aggregates, computing ordered gap statistics once."""
         gaps = len(self.gaps)
         if gaps:
-            gap_values = [gap for _, gap in self.gaps]
-            interval_mean = mean(gap_values)
-            interval_std = pstdev(gap_values)
+            interval_mean, interval_std = _integer_moments(gaps, self.gap_total, self.gap_squares)
             interval_min, interval_max = self.gap_min[0][1], self.gap_max[0][1]
         else:
             interval_mean = interval_std = interval_min = interval_max = None
@@ -326,9 +348,11 @@ class _BaselineWindow:
     def __init__(self, maximum: int) -> None:
         self.maximum = maximum
         self.records: deque[dict] = deque()
+        self._stats = lru_cache(maxsize=512, typed=True)(_metric_stats)
 
     def clear(self) -> None:
         self.records.clear()
+        self._stats.cache_clear()
 
     def append(self, record: dict) -> None:
         if len(self.records) == self.maximum:
@@ -336,7 +360,21 @@ class _BaselineWindow:
         self.records.append(record)
 
     def baseline(self, current: dict) -> dict:
-        return _baselines_reference(current, self.records)
+        result = {}
+        for key, value in current.items():
+            past = [record[key] for record in self.records if record[key] is not None]
+            center, deviation = self._stats(*past) if past else (None, None)
+            delta = value - center if value is not None and center is not None else None
+            result[key] = {"samples": len(past), "mean": center, "std": deviation,
+                           "deviation": delta if delta is not None and math.isfinite(delta) else None}
+        return result
+
+
+def _metric_stats(*values: int | float) -> tuple[int | float, float]:
+    """Reuse identical metric windows without conflating integer and floating-point series."""
+    if all(type(v) is int for v in values):
+        return _integer_moments(len(values), sum(values), sum(v * v for v in values))
+    return mean(values), pstdev(values)
 
 
 def _baselines(current: dict, history: _BaselineWindow) -> dict:
@@ -360,22 +398,49 @@ def _baseline_metrics(vector: dict) -> dict:
     return metrics
 
 
-def _persist(db: sqlite3.Connection, cid: int, start: int, end: int, vector: dict, stats: FeatureStats) -> None:
-    payload = json.dumps(vector, allow_nan=False, separators=(",", ":"), sort_keys=True)
-    old = db.execute("""SELECT id,window_start_ms,window_end_ms,features_json FROM feature_vectors
-                        WHERE correlated_event_id=? AND schema_version=? ORDER BY id LIMIT 1""",
-                     (cid, SCHEMA_VERSION)).fetchone()
-    if old is None:
-        db.execute("""INSERT INTO feature_vectors
+def _publish(db: sqlite3.Connection, stats: FeatureStats, revision: int | None) -> None:
+    """Publish complete staged vectors atomically, preserving IDs and rejecting stale inputs."""
+    with write_transaction(db):
+        db.execute("BEGIN IMMEDIATE")
+        if revision is not None and db.execute("PRAGMA data_version").fetchone()[0] != revision:
+            raise FeatureError("Telemetry changed during feature replay. Retry on a stable snapshot.")
+        if revision is None:
+            # A live bucket can grow while JSON is being computed. Retry it next pass.
+            db.execute("""DELETE FROM staged_vectors WHERE NOT EXISTS (
+                SELECT 1 FROM correlated_events c JOIN network_events n ON n.id=c.network_event_id
+                WHERE c.id=staged_vectors.cid AND c.observed_at_ms=staged_vectors.stop
+                    AND n.last_seen_ms=staged_vectors.stop)""")
+        stats.updated = db.execute("""UPDATE feature_vectors AS f
+            SET window_start_ms=s.start,window_end_ms=s.stop,features_json=s.payload
+            FROM staged_vectors s WHERE f.id=s.old_id""").rowcount
+        stats.inserted = db.execute("""INSERT INTO feature_vectors
             (correlated_event_id,window_start_ms,window_end_ms,schema_version,features_json)
-            VALUES (?,?,?,?,?)""", (cid, start, end, SCHEMA_VERSION, payload))
-        stats.inserted += 1
-    elif (old["window_start_ms"], old["window_end_ms"], old["features_json"]) != (start, end, payload):
-        db.execute("UPDATE feature_vectors SET window_start_ms=?,window_end_ms=?,features_json=? WHERE id=?",
-                   (start, end, payload, old["id"]))
-        stats.updated += 1
-    else:
-        stats.unchanged += 1
+            SELECT cid,start,stop,?,payload FROM staged_vectors s WHERE old_id IS NULL
+            AND NOT EXISTS (SELECT 1 FROM feature_vectors f INDEXED BY ix_features_event_time
+                            WHERE f.correlated_event_id=s.cid
+                            AND f.schema_version=?) ORDER BY s.rowid""",
+            (SCHEMA_VERSION, SCHEMA_VERSION)).rowcount
+
+
+def _stage(db: sqlite3.Connection, pending: list[tuple[int, int, int, str]], stats: FeatureStats) -> None:
+    """Fetch existing payloads once per batch and spool only changed rows to SQLite temp storage."""
+    ids = [row[0] for row in pending]
+    marks = ",".join("?" for _ in ids)
+    previous = {}
+    for old in db.execute(f"""SELECT correlated_event_id,id,window_start_ms,window_end_ms,features_json
+            FROM feature_vectors INDEXED BY ix_features_event_time
+            WHERE correlated_event_id IN ({marks}) AND schema_version=?
+            ORDER BY id""", (*ids, SCHEMA_VERSION)):
+        previous.setdefault(old[0], old)
+    changes = []
+    for cid, start, stop, payload in pending:
+        old = previous.get(cid)
+        if old is not None and old[2:] == (start, stop, payload):
+            stats.unchanged += 1
+        else:
+            changes.append((cid, start, stop, payload, old[1] if old is not None else None))
+    db.executemany("INSERT INTO staged_vectors VALUES (?,?,?,?,?)", changes)
+    pending.clear()
 
 
 def build_feature_vectors(database_path: Path | str, *, window_seconds: int = 60,
@@ -388,12 +453,14 @@ def build_feature_vectors(database_path: Path | str, *, window_seconds: int = 60
         SELECT c.id AS cid,c.observed_at_ms,n.* FROM correlated_events c
         JOIN network_events n ON n.id=c.network_event_id
         WHERE c.id=(SELECT MIN(c2.id) FROM correlated_events c2 WHERE c2.network_event_id=n.id)
-        AND n.last_seen_ms>=?
+        AND n.last_seen_ms>=? AND c.observed_at_ms>=?
         ORDER BY n.host_id,c.observed_at_ms,n.id
     """
-    # Live passes need only the configured network window; prior baseline samples come from saved vectors.
-    first = 0 if since_ms is None else since_ms - window_seconds * 1000
-    pending: list[tuple[int, int, int, dict]] = []
+    # The first baseline sample itself needs a complete trailing window.
+    # Older samples can be read from the persisted vectors.
+    warmup = 0 if since_ms is None else since_ms - window_seconds * 1000
+    first = 0 if since_ms is None else warmup - window_seconds * 1000
+    pending: list[tuple[int, int, int, str]] = []
     stats = FeatureStats()
     window = _FeatureWindow()
     recent: deque[_Flow] = deque(maxlen=10)
@@ -401,9 +468,10 @@ def build_feature_vectors(database_path: Path | str, *, window_seconds: int = 60
     host = None
     try:
         with connect(database_path) as db:
-            if since_ms is None:
-                db.execute("BEGIN IMMEDIATE")
-            for row in db.execute(query, (first,)):
+            db.execute("CREATE TEMP TABLE staged_vectors(cid INTEGER,start INTEGER,stop INTEGER,payload TEXT,old_id INTEGER)")
+            db.execute("BEGIN")
+            revision = db.execute("PRAGMA data_version").fetchone()[0] if since_ms is None else None
+            for row in db.execute(query, (first, first)):
                 if host != row["host_id"]:
                     window.clear()
                     recent.clear()
@@ -415,20 +483,21 @@ def build_feature_vectors(database_path: Path | str, *, window_seconds: int = 60
                             JOIN network_events n ON n.id=c.network_event_id
                             WHERE n.host_id=? AND c.id=(SELECT MIN(c2.id) FROM correlated_events c2
                                                        WHERE c2.network_event_id=n.id)
-                              AND c.observed_at_ms<?
-                            ORDER BY c.observed_at_ms DESC,n.id DESC LIMIT 9
+                              AND n.last_seen_ms<? AND c.observed_at_ms=n.last_seen_ms
+                            ORDER BY n.last_seen_ms DESC,n.id DESC LIMIT 9
                         """, (host, first)).fetchall()
                         for prior_flow in reversed(prior_flows):
                             recent.append(_flow(db, prior_flow))
                         prior = db.execute("""
-                            SELECT f.features_json FROM feature_vectors f
-                            JOIN correlated_events c ON c.id=f.correlated_event_id
-                            JOIN network_events n ON n.id=c.network_event_id
-                            WHERE n.host_id=? AND f.schema_version=? AND c.observed_at_ms<?
+                            SELECT f.features_json FROM network_events n
+                            JOIN correlated_events c ON c.network_event_id=n.id
+                            JOIN feature_vectors f ON f.correlated_event_id=c.id
+                            WHERE n.host_id=? AND f.schema_version=? AND n.last_seen_ms<?
+                              AND c.observed_at_ms=n.last_seen_ms AND f.window_end_ms=n.last_seen_ms
                               AND f.id=(SELECT MIN(f2.id) FROM feature_vectors f2
                                         WHERE f2.correlated_event_id=c.id AND f2.schema_version=?)
-                            ORDER BY c.observed_at_ms DESC,n.id DESC LIMIT ?
-                        """, (host, SCHEMA_VERSION, first, SCHEMA_VERSION, baseline_windows)).fetchall()
+                            ORDER BY n.last_seen_ms DESC,n.id DESC LIMIT ?
+                        """, (host, SCHEMA_VERSION, warmup, SCHEMA_VERSION, baseline_windows)).fetchall()
                         for saved in reversed(prior):
                             history.append(_baseline_metrics(json.loads(saved["features_json"])))
                 if row["last_seen_ms"] != row["observed_at_ms"]:
@@ -441,6 +510,8 @@ def build_feature_vectors(database_path: Path | str, *, window_seconds: int = 60
                 window.expire(start)
                 window.append(event)
                 recent.append(event)
+                if event.ts < warmup:
+                    continue
                 network, dns = _network_dns(window, window_seconds)
                 process = _process(db, row, correlation_seconds * 1000)
                 metrics = {k: v for k, v in network.items() if k != "interval_ms"}
@@ -451,20 +522,20 @@ def build_feature_vectors(database_path: Path | str, *, window_seconds: int = 60
                                mean_interval_ms=network["interval_ms"]["mean"],
                                cpu_percent=process["cpu_percent"], rss_bytes=process["rss_bytes"],
                                socket_count=process["socket_count"])
-                vector = {"window_seconds": window_seconds, "baseline_windows": baseline_windows,
-                          "network": network, "dns": dns, "process": process,
-                          "baseline": _baselines(metrics, history), "sequence": _sequence(tuple(recent))}
-                if since_ms is None:
-                    _persist(db, event.cid, max(0, start), event.ts, vector, stats)
-                elif event.ts >= since_ms:
-                    pending.append((event.cid, max(0, start), event.ts, vector))
+                if since_ms is None or event.ts >= since_ms:
+                    vector = {"window_seconds": window_seconds, "baseline_windows": baseline_windows,
+                              "network": network, "dns": dns, "process": process,
+                              "baseline": _baselines(metrics, history), "sequence": _sequence(tuple(recent))}
+                    payload = json.dumps(vector, allow_nan=False, separators=(",", ":"), sort_keys=True)
+                    pending.append((event.cid, max(0, start), event.ts, payload))
+                    if len(pending) == 128:
+                        _stage(db, pending, stats)
                 history.append(metrics)
             if pending:
-                # Computation is finished, so the write lock is held only while saving.
-                with write_transaction(db):
-                    db.execute("BEGIN IMMEDIATE")
-                    for item in pending:
-                        _persist(db, *item, stats)
+                _stage(db, pending, stats)
+            db.commit()
+            if db.execute("SELECT 1 FROM staged_vectors LIMIT 1").fetchone():
+                _publish(db, stats, revision)
     except (sqlite3.Error, ValueError, ArithmeticError, TypeError, KeyError) as exc:
         LOG.error("Feature replay failed (%s)", type(exc).__name__)
         raise FeatureError("Could not build SQLite feature vectors.") from None
