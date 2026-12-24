@@ -135,6 +135,45 @@ def match_process(db: sqlite3.Connection, flow: sqlite3.Row, window: int, *, pas
     return row["id"] if row is not None else None
 
 
+def _decisions(db: sqlite3.Connection, cursor: int, end_id: int, since_ms: int | None,
+               window_ms: int) -> list[tuple[sqlite3.Row, int | None]]:
+    """Read one bounded input batch and its first persisted decisions in ID order."""
+    sql = """SELECT n.*, c.id AS decision, c.process_event_id AS previous, c.observed_at_ms AS stamp
+             FROM network_events n LEFT JOIN correlated_events c ON c.id=(
+                 SELECT MIN(id) FROM correlated_events WHERE network_event_id=n.id)
+             WHERE n.id>? AND n.id<=?"""
+    params = [cursor, end_id]
+    if since_ms is not None:
+        sql += " AND n.last_seen_ms>=?"
+        params.append(since_ms)
+    rows = db.execute(sql + " ORDER BY n.id LIMIT ?", (*params, _BATCH_SIZE))
+    return [(row, match_process(db, row, window_ms)) for row in rows]
+
+
+def _save_decisions(db: sqlite3.Connection, batch: list[tuple[sqlite3.Row, int | None]],
+                    stats: CorrelationStats) -> None:
+    """Write only changes, preserving IDs and the existing order of new decisions."""
+    inserts, updates = [], []
+    for flow, process in batch:
+        stamp, flow_id = flow["last_seen_ms"], flow["id"]
+        if process is None:
+            stats.unresolved += 1
+        else:
+            stats.matched += 1
+        if flow["decision"] is None:
+            inserts.append((flow_id, process, stamp))
+        elif (flow["previous"], flow["stamp"]) != (process, stamp):
+            updates.append((process, stamp, flow_id))
+    if inserts:
+        db.executemany("""INSERT INTO correlated_events
+            (network_event_id,process_event_id,observed_at_ms) VALUES (?,?,?)""", inserts)
+    if updates:
+        db.executemany("""UPDATE correlated_events SET process_event_id=?,observed_at_ms=?
+                          WHERE network_event_id=?""", updates)
+    stats.inserted += len(inserts)
+    stats.updated += len(updates)
+
+
 def correlate_events(database_path: Path | str, window_seconds: int, *, since_ms: int | None = None) -> CorrelationStats:
     """Reconcile persisted flows in short transactions, preserving event IDs across replays."""
     if window_seconds <= 0:
@@ -153,38 +192,25 @@ def correlate_events(database_path: Path | str, window_seconds: int, *, since_ms
                 return stats
             cursor, end_id = bounds[0] - 1, bounds[1]
             while cursor < end_id:
-                with write_transaction(db):
-                    # Serialize the decision with its input snapshot and competing correlation writers.
-                    db.execute("BEGIN IMMEDIATE")
-                    sql = "SELECT * FROM network_events WHERE id > ? AND id <= ?"
-                    params = [cursor, end_id]
-                    if since_ms is not None:
-                        sql += " AND last_seen_ms >= ?"
-                        params.append(since_ms)
-                    flows = db.execute(sql + " ORDER BY id LIMIT ?", (*params, _BATCH_SIZE)).fetchall()
-                    if not flows:
-                        break
-                    for flow in flows:
-                        process = match_process(db, flow, window_seconds * 1000)
-                        stamp, flow_id = flow["last_seen_ms"], flow["id"]
-                        if process is None:
-                            stats.unresolved += 1
-                        else:
-                            stats.matched += 1
-                        existing = db.execute("""
-                            SELECT process_event_id, observed_at_ms FROM correlated_events
-                            WHERE network_event_id=? ORDER BY id LIMIT 1
-                        """, (flow_id,)).fetchone()
-                        if existing is None:
-                            db.execute("""INSERT INTO correlated_events
-                                (network_event_id, process_event_id, observed_at_ms) VALUES (?, ?, ?)""",
-                                       (flow_id, process, stamp))
-                            stats.inserted += 1
-                        elif tuple(existing) != (process, stamp):
-                            db.execute("""UPDATE correlated_events SET process_event_id=?, observed_at_ms=?
-                                          WHERE network_event_id=?""", (process, stamp, flow_id))
-                            stats.updated += 1
-                    cursor = flows[-1]["id"]
+                with db:
+                    db.execute("BEGIN")
+                    revision = db.execute("PRAGMA data_version").fetchone()[0]
+                    batch = _decisions(db, cursor, end_id, since_ms, window_seconds * 1000)
+                if not batch:
+                    break
+                if all(r["decision"] is not None and r["previous"] == owner
+                       and r["stamp"] == r["last_seen_ms"] for r, owner in batch):
+                    _save_decisions(db, batch, stats)  # Counts only, no writer lock.
+                else:
+                    with write_transaction(db):
+                        db.execute("BEGIN IMMEDIATE")
+                        if revision != db.execute("PRAGMA data_version").fetchone()[0]:
+                            # Another writer committed. Re-read just this batch under the lock.
+                            batch = _decisions(db, cursor, end_id, since_ms, window_seconds * 1000)
+                            if not batch:
+                                break
+                        _save_decisions(db, batch, stats)
+                cursor = batch[-1][0]["id"]
     except sqlite3.Error as exc:
         name = getattr(exc, "sqlite_errorname", "SQLITE_ERROR")
         if (getattr(exc, "sqlite_errorcode", 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):

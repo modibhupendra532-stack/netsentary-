@@ -158,6 +158,51 @@ def test_sliding_windows_are_ordered_and_host_local(path):
 
 
 
+def test_migration_restores_lookup_indexes_without_changing_decisions(path: Path) -> None:
+    """Upgrading an existing database twice must keep IDs and bound the IPv6 lookup."""
+    with connect(path) as db:
+        flow(db)
+        evidence(db)
+        db.execute("DROP INDEX ix_process_port_time")
+        db.execute("DROP INDEX ix_network_scan_source_target_time")
+    correlate_events(path, 5)
+    before = decisions(path)
+    initialize_database(path)
+    initialize_database(path)
+    assert correlate_events(path, 5).updated == 0
+    assert decisions(path) == before
+    with connect(path) as db:
+        plan = db.execute("""EXPLAIN QUERY PLAN SELECT pid FROM process_events
+            WHERE host_id=? AND local_port=? AND protocol=? AND observed_at_ms BETWEEN ? AND ?""",
+            ("host", 5500, "TCP", 0, 20000)).fetchall()
+        assert any("ix_process_port_time" in row[3] for row in plan)
+        assert "ix_network_scan_source_target_time" in {
+            row[1] for row in db.execute("PRAGMA index_list(network_events)")}
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+def test_concurrent_commit_rechecks_new_decisions(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A writer changing the flow after the snapshot must invalidate the pending decision."""
+    with connect(path) as db:
+        flow(db)
+    original = correlate._decisions
+    calls = []
+
+    def change_after_read(*args):
+        rows = original(*args)
+        calls.append(len(rows))
+        if len(calls) == 1:
+            with connect(path) as writer:
+                flow(writer, ts=10_100)
+        return rows
+
+    monkeypatch.setattr(correlate, "_decisions", change_after_read)
+    assert correlate_events(path, 5).inserted == 1
+    assert calls == [1, 1]
+    with connect(path) as db:
+        assert db.execute("SELECT observed_at_ms FROM correlated_events").fetchone()[0] == 10_100
+
+
 def test_live_correlation_recovers_from_busy_database(path, monkeypatch):
     now = time_ns() // 1_000_000
     with connect(path) as db:
