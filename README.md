@@ -151,6 +151,20 @@ Startup creates the schema tables in one transaction. Repeated startup preserves
 
 At startup, and once per day during collection, retention removes telemetry and its derived records older than 90 days in small transactions. Expired prevention actions are removed from the leaves of their history chains; if a recent action still depends on an older action, its linked alert evidence is retained until the chain expires. Deleted SQLite pages are reused, but the database file is not automatically compacted.
 
+Run `python run_netsentry.py --health` to see database, WAL, shared memory and reusable page sizes in bytes alongside component heartbeats. Retention also logs these sizes. Reusable space is already part of the database file. A WAL file can remain allocated after a successful checkpoint.
+
+### Offline performance checks
+
+Run these from the project root. The historical benchmark opens the input read-only and applies schema changes, replay and integrity checks to an isolated temporary backup. Allow disk space for the copy, indexes, temporary features and WAL. The live benchmark feeds header-only packets to the application queue in memory.
+
+```powershell
+python scripts\bench_replay.py --db data\netsentry.db
+python scripts\bench_live.py --queue 10000 --rate 1000
+python scripts\bench_live.py --queue 12000 --rate 0
+```
+
+The first command measures correlation, feature generation, the configured detectors and risk scoring. It prints aggregate statistics and SHA-256 fingerprints of the ordered results. The queue checks measure application drops. Adapter losses require separate capture measurements. See [Part 2 performance results](./docs/PART2_PERFORMANCE.md) for the tested workload, compatibility checks and limits.
+
 | Table | Purpose |
 |---|---|
 | `network_events` | Flow metadata and observed traffic counts |
