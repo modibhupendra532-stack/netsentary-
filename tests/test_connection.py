@@ -16,6 +16,29 @@ def test_connections_use_wal_with_normal_sync(tmp_path):
         assert db.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL
 
 
+def test_growth_and_passive_checkpoint_with_reader(tmp_path: Path) -> None:
+    """A pinned WAL reader keeps a consistent view until its transaction ends."""
+    from netsentry.database import storage_usage
+
+    path = tmp_path / "growth.db"
+    initialize_database(path)
+    with connect(path) as db, connect(path, read_only=True) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT COUNT(*) FROM process_events").fetchone()[0] == 0
+        db.execute("INSERT INTO process_events(host_id,observed_at_ms) VALUES('lab',1)")
+        db.commit()
+        sizes = storage_usage(path)
+        assert sizes["database_bytes"] > 0 and sizes["wal_bytes"] > 0
+        assert sizes["reusable_bytes"] >= 0
+        busy, frames, copied = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        assert busy == 0 and copied < frames
+        assert reader.execute("SELECT COUNT(*) FROM process_events").fetchone()[0] == 0
+        reader.commit()
+        busy, frames, copied = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        assert busy == 0 and copied == frames
+        assert reader.execute("SELECT COUNT(*) FROM process_events").fetchone()[0] == 1
+
+
 def test_slow_write_lock_is_reported(tmp_path, caplog):
     import logging
     import threading

@@ -57,6 +57,14 @@ def test_retention_prunes_expired_graph_and_preserves_recent_action_chain(tmp_pa
                                risk_score,title,explanation,evidence_json)
             VALUES(?,?,?,'medium',50,'old alert','test','[]')
         """, (old_vector_id, old_forecast_id, old_stamp)).lastrowid
+        db.execute("INSERT INTO session_events VALUES ('test','192.0.2.1',?,'port_scan',50,?)",
+                   (old_stamp, old_alert_id))
+        db.execute("""INSERT INTO forecasts_v2(alert_id,session_key,issued_at_ms,status,
+                      next_steps_json,confidence,model_version)
+                      VALUES (?,'test',?,'not_trained','[]',0,'test')""",
+                   (old_alert_id, old_stamp))
+        db.executemany("INSERT INTO host_baseline VALUES ('host',?,1,64,1,1)",
+                       [(old_stamp,), (now_ms - 90 * DAY_MS - 1,), (recent_stamp,)])
         root_action_id = db.execute("""
             INSERT INTO actions(alert_id,recorded_at_ms,action_type,target,status,actor)
             VALUES(?,?,'block','8.8.8.8','applied','test')
@@ -78,6 +86,8 @@ def test_retention_prunes_expired_graph_and_preserves_recent_action_chain(tmp_pa
         """, (recent_vector_id, recent_forecast_id, recent_stamp))
 
     protected = purge_expired(path, now_ms=now_ms)
+    assert protected["session_events"] == protected["forecasts_v2"] == 0
+    assert protected["host_baseline"] == 1
     assert protected["network_events"] == 0
     assert protected["process_events"] == 1
     assert protected["host_network_counters"] == 1
@@ -88,6 +98,7 @@ def test_retention_prunes_expired_graph_and_preserves_recent_action_chain(tmp_pa
 
     removed = purge_expired(path, now_ms=now_ms)
     assert removed["actions"] == 2
+    assert removed["session_events"] == removed["forecasts_v2"] == 1
     assert removed["alerts"] == 1
     assert removed["forecasts"] == 1
     assert removed["feature_vectors"] == 1
@@ -98,6 +109,8 @@ def test_retention_prunes_expired_graph_and_preserves_recent_action_chain(tmp_pa
     assert not any(purge_expired(path, now_ms=now_ms).values())
 
     with connect(path) as db:
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert db.execute("SELECT COUNT(*) FROM host_baseline").fetchone()[0] == 2
         assert db.execute("SELECT COUNT(*) FROM network_events").fetchone()[0] == 1
         assert db.execute("SELECT packet_count FROM traffic_totals WHERE direction='outbound'").fetchone()[0] == 1
         assert db.execute("SELECT COUNT(*) FROM alerts").fetchone()[0] == 1

@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
 from netsentry import prevention
 from netsentry.correlate import CorrelationError, build_sequences, correlate_events, follow_correlations
-from netsentry.database import initialize_database
+from netsentry.database import initialize_database, storage_usage
 from netsentry.detect import DetectionError, run_detection
 from netsentry.features import FeatureError, build_feature_vectors
 from netsentry.forecast import ForecastError, run_forecasting
@@ -291,6 +291,7 @@ def main() -> int:
         tuning.configure(settings.detection.thresholds)
         initialize_database(settings.database.path)
         if args.health:
+            print("SQLite | " + " | ".join(f"{k}={v}" for k, v in storage_usage(settings.database.path).items()))
             reports = health_report(settings.database.path)
             if not reports:
                 print("No component heartbeats recorded.")

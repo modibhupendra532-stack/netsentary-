@@ -100,6 +100,7 @@ CREATE TABLE IF NOT EXISTS network_events (
     byte_count INTEGER NOT NULL CHECK (byte_count >= 0)
 );
 CREATE INDEX IF NOT EXISTS ix_network_host_time ON network_events(host_id, last_seen_ms);
+CREATE INDEX IF NOT EXISTS ix_network_last_seen ON network_events(last_seen_ms);
 CREATE INDEX IF NOT EXISTS ix_network_scan_source_target_time
     ON network_events(src_ip, dst_ip, last_seen_ms, dst_port);
 
@@ -113,6 +114,7 @@ CREATE TABLE IF NOT EXISTS session_events (
     PRIMARY KEY (session_key, alert_id)
 );
 CREATE INDEX IF NOT EXISTS ix_session_events_source_time ON session_events(src_ip, ts);
+CREATE INDEX IF NOT EXISTS ix_session_events_alert ON session_events(alert_id);
 
 CREATE TABLE IF NOT EXISTS forecasts_v2 (
     id INTEGER PRIMARY KEY,
@@ -179,6 +181,10 @@ CREATE TABLE IF NOT EXISTS process_events (
 );
 CREATE INDEX IF NOT EXISTS ix_process_socket_time
     ON process_events(host_id, local_ip, local_port, observed_at_ms);
+-- IPv6 match candidates cannot be restricted by the textual form of local_ip.
+CREATE INDEX IF NOT EXISTS ix_process_port_time
+    ON process_events(host_id, local_port, protocol, observed_at_ms) WHERE local_port IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_process_observed ON process_events(observed_at_ms);
 CREATE INDEX IF NOT EXISTS ix_process_identity
     ON process_events(host_id, pid, process_start_ms, observed_at_ms);
 
@@ -192,6 +198,7 @@ CREATE TABLE IF NOT EXISTS host_network_counters (
     packets_recv INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_host_network_time ON host_network_counters(host_id, observed_at_ms);
+CREATE INDEX IF NOT EXISTS ix_host_counters_observed ON host_network_counters(observed_at_ms);
 
 CREATE TABLE IF NOT EXISTS correlated_events (
     id INTEGER PRIMARY KEY,
@@ -201,6 +208,7 @@ CREATE TABLE IF NOT EXISTS correlated_events (
 );
 CREATE INDEX IF NOT EXISTS ix_correlation_network ON correlated_events(network_event_id);
 CREATE INDEX IF NOT EXISTS ix_correlation_process ON correlated_events(process_event_id);
+CREATE INDEX IF NOT EXISTS ix_correlation_time ON correlated_events(observed_at_ms);
 
 CREATE TABLE IF NOT EXISTS feature_vectors (
     id INTEGER PRIMARY KEY,
@@ -212,6 +220,7 @@ CREATE TABLE IF NOT EXISTS feature_vectors (
 );
 CREATE INDEX IF NOT EXISTS ix_features_event_time
     ON feature_vectors(correlated_event_id, window_end_ms);
+CREATE INDEX IF NOT EXISTS ix_features_time_version ON feature_vectors(window_end_ms, schema_version);
 
 CREATE TABLE IF NOT EXISTS forecasts (
     id INTEGER PRIMARY KEY,
@@ -276,6 +285,21 @@ def connect(path: Path | str, *, read_only: bool = False) -> Iterator[sqlite3.Co
             yield connection
     finally:
         connection.close()
+
+
+def storage_usage(path: Path | str) -> dict[str, int]:
+    """Report SQLite file growth and reusable space without forcing a checkpoint."""
+    database = Path(path)
+    with connect(database, read_only=True) as db:
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+        free_pages = db.execute("PRAGMA freelist_count").fetchone()[0]
+        sizes = {"database_bytes": database.stat().st_size, "reusable_bytes": free_pages * page_size}
+        for suffix in ("wal", "shm"):
+            try:
+                sizes[suffix + "_bytes"] = Path(str(database) + "-" + suffix).stat().st_size
+            except FileNotFoundError:
+                sizes[suffix + "_bytes"] = 0
+    return sizes
 
 
 def initialize_database(path: Path | str) -> None:

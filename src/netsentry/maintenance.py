@@ -1,11 +1,12 @@
 """Periodic retention of expired telemetry and its derived records."""
 
 import logging
+import sqlite3
 import time
 from pathlib import Path
 from threading import Event
 
-from .database import connect, write_transaction
+from .database import connect, storage_usage, write_transaction
 
 
 LOG = logging.getLogger(__name__)
@@ -33,6 +34,38 @@ def _drain(database_path: Path | str, sql: str, cutoff_ms: int, *,
             return deleted
 
 
+def _purge_alerts(path: Path | str, cutoff_ms: int) -> dict[str, int]:
+    """Remove expired alert graphs in batches, retaining all audit-linked context."""
+    counts = {"session_events": 0, "forecasts_v2": 0, "alerts": 0}
+    cursor = None
+    with connect(path) as db:
+        while True:
+            with write_transaction(db):
+                db.execute("BEGIN IMMEDIATE")
+                ids = [r[0] for r in db.execute("""
+                    SELECT a.id FROM alerts AS a
+                    LEFT JOIN feature_vectors AS f ON f.id=a.feature_vector_id
+                    LEFT JOIN correlated_events AS c ON c.id=f.correlated_event_id
+                    LEFT JOIN network_events AS n ON n.id=c.network_event_id
+                    WHERE (? IS NULL OR a.id>?)
+                      AND (a.created_at_ms < ? OR f.window_end_ms < ? OR c.observed_at_ms < ?
+                           OR n.last_seen_ms < ?)
+                      AND NOT EXISTS (SELECT 1 FROM actions WHERE actions.alert_id=a.id)
+                    ORDER BY a.id LIMIT ?
+                """, (cursor, cursor, cutoff_ms, cutoff_ms, cutoff_ms, cutoff_ms, BATCH_SIZE))]
+                if not ids:
+                    break
+                marks = ",".join("?" for _ in ids)
+                for table, key in (("session_events", "alert_id"), ("forecasts_v2", "alert_id"),
+                                   ("alerts", "id")):
+                    counts[table] += db.execute(
+                        f"DELETE FROM {table} WHERE {key} IN ({marks})", ids).rowcount
+                cursor = ids[-1]
+            if len(ids) < BATCH_SIZE:
+                break
+    return counts
+
+
 def purge_expired(database_path: Path | str, *, now_ms: int | None = None) -> dict[str, int]:
     """Delete records older than 90 days in FK-safe batches; preserve chains with recent actions."""
     cutoff_ms = (int(time.time() * 1000) if now_ms is None else now_ms) - RETENTION_DAYS * _DAY_MS
@@ -48,18 +81,13 @@ def purge_expired(database_path: Path | str, *, now_ms: int | None = None) -> di
             LIMIT ?
         )
     """, cutoff_ms, repeat=True)
-    deleted["alerts"] = _drain(database_path, """
-        DELETE FROM alerts WHERE id IN (
-            SELECT a.id FROM alerts AS a
-            LEFT JOIN feature_vectors AS f ON f.id=a.feature_vector_id
-            LEFT JOIN correlated_events AS c ON c.id=f.correlated_event_id
-            LEFT JOIN network_events AS n ON n.id=c.network_event_id
-            WHERE (a.created_at_ms < ? OR f.window_end_ms < ? OR c.observed_at_ms < ?
-                   OR n.last_seen_ms < ?)
-              AND NOT EXISTS (SELECT 1 FROM actions WHERE actions.alert_id=a.id)
-            LIMIT ?
+    deleted.update(_purge_alerts(database_path, cutoff_ms))
+    # A partially retained hour can still contain samples at or above the cutoff.
+    deleted["host_baseline"] = _drain(database_path, """
+        DELETE FROM host_baseline WHERE rowid IN (
+            SELECT rowid FROM host_baseline WHERE hour_start_ms < ? LIMIT ?
         )
-    """, cutoff_ms, cutoff_count=4, repeat=True)
+    """, cutoff_ms - 3_600_000 + 1)
     deleted["forecasts"] = _drain(database_path, """
         DELETE FROM forecasts WHERE id IN (
             SELECT r.id FROM forecasts AS r
@@ -121,6 +149,11 @@ def purge_expired(database_path: Path | str, *, now_ms: int | None = None) -> di
     """, cutoff_ms)
     if any(deleted.values()):
         LOG.info("90-day retention removed records: %s", deleted)
+    if LOG.isEnabledFor(logging.INFO):
+        try:
+            LOG.info("SQLite storage after retention: %s", storage_usage(database_path))
+        except (OSError, sqlite3.Error) as exc:
+            LOG.warning("Could not measure SQLite storage (%s)", type(exc).__name__)
     return deleted
 
 
