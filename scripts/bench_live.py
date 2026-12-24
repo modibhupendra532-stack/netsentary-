@@ -4,8 +4,10 @@ import argparse
 import cProfile
 import pstats
 import tempfile
+from dataclasses import asdict
 from pathlib import Path
-from time import perf_counter
+from threading import Event, Thread
+from time import perf_counter, sleep
 
 import sys
 
@@ -69,7 +71,53 @@ def benchmark(profile: bool = False) -> None:
         run_stage("detect", lambda: run_live_detection(path, SINCE_MS), profile)
 
 
+def benchmark_queue(count: int, rate: int, capacity: int = 4096) -> dict:
+    """Feed header-only packets to the real callback and writer entirely in memory."""
+    from scapy.layers.inet import IP, UDP
+    from netsentry.capture import CaptureStats, _Inbox, _write_flows
+
+    if count <= 0 or rate < 0 or capacity <= 0:
+        raise ValueError("Count and capacity must be positive, and rate cannot be negative")
+    with tempfile.TemporaryDirectory(prefix="netsentry-queue-") as directory:
+        path = Path(directory) / "queue.db"
+        initialize_database(path)
+        stats = CaptureStats()
+        inbox = _Inbox(capacity, {"192.0.2.1"}, stats)
+        done, failed = Event(), Event()
+        writer = Thread(target=_write_flows, args=(inbox, path, "bench", "offline", done, failed))
+        packet = IP(bytes(IP(src="192.0.2.1", dst="192.0.2.2") / UDP(sport=40000, dport=123)))
+        writer.start()
+        start, high_water = perf_counter(), 0
+        try:
+            for i in range(count):
+                if rate:
+                    delay = start + i / rate - perf_counter()
+                    if delay > 0:
+                        sleep(delay)
+                packet.time = (START_MS + i) / 1000
+                packet[UDP].sport = 40000 + i % 1000
+                inbox.receive(packet)
+                high_water = max(high_water, inbox.queue.qsize())
+        finally:
+            done.set()
+            writer.join()
+        elapsed = perf_counter() - start
+        with connect(path, read_only=True) as db:
+            stored = db.execute("SELECT COALESCE(SUM(packet_count),0) FROM network_events").fetchone()[0]
+        if (failed.is_set() or stored != stats.stored_packets
+                or stored + stats.queue_drops + stats.malformed_packets != count):
+            raise RuntimeError("Queue counters do not match persisted packets")
+        return {**asdict(stats), "capacity": capacity, "peak_sampled": high_water,
+                "elapsed_seconds": elapsed, "stored_per_second": stored / elapsed}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", action="store_true", help="print cProfile top-25 tables per stage")
-    benchmark(parser.parse_args().profile)
+    parser.add_argument("--queue", type=int, help="benchmark this many offline callback packets")
+    parser.add_argument("--rate", type=int, default=1000, help="packets per second, 0 for an unpaced burst")
+    args = parser.parse_args()
+    if args.queue is None:
+        benchmark(args.profile)
+    else:
+        print(benchmark_queue(args.queue, args.rate))
