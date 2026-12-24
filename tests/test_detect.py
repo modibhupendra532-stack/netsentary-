@@ -167,6 +167,53 @@ def normal_metrics(rng):
             "outbound_packets":rng.randint(30,75), "inbound_packets":rng.randint(35,95)}
 
 
+def test_forest_batch_matches_scalar_across_refits(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Batch prediction must preserve every causal score, rule exclusion and refit."""
+    from sklearn.ensemble import IsolationForest
+    from netsentry.detect import DetectionStats, _events, _Forest
+
+    rng = random.Random(195)
+    with connect(path) as db:
+        for i in range(260):
+            values = normal_metrics(rng)
+            if i in (100, 101, 200, 201):
+                values = {key: n * 1000 for key, n in values.items()}
+            if i == 125:
+                values["byte_count"] = None
+            add(db, 100_000 + i * 70_000, network=values)
+        events = _events(db)
+    calls = []
+    original = IsolationForest.score_samples
+
+    def counted(model, samples):
+        calls.append(len(samples))
+        return original(model, samples)
+
+    monkeypatch.setattr(IsolationForest, "score_samples", counted)
+    scalar, batch = _Forest(), _Forest()
+    left, right = DetectionStats(), DetectionStats()
+    expected = [scalar.assess(e, i % 7 == 0, left) for i, e in enumerate(events)]
+    scalar_calls = len(calls)
+    calls.clear()
+    actual = [batch.assess(e, i % 7 == 0, right, events, i) for i, e in enumerate(events)]
+    assert any(expected) and actual == expected and left == right
+    assert batch.reference == scalar.reference and batch.pending == scalar.pending
+    assert len(calls) < scalar_calls // 3
+
+
+def test_risk_replay_does_not_lock_unchanged_rows(path: Path) -> None:
+    """Scoring an unchanged snapshot should not require a second writer slot."""
+    with connect(path) as db:
+        populate(db, "data_exfiltration")
+    run_detection(path, anomaly=False)
+    assert run_risk_scoring(path).updated == 1
+    before = alerts(path)
+    with connect(path) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert run_risk_scoring(path).unchanged == 1
+    assert alerts(path) == before
+
+
 def test_actual_forest_scores_normal_holdout_and_corroborated_outliers(path):
     rng = random.Random(1981)
     start = 1_000_000

@@ -138,6 +138,21 @@ def test_slow_scan_does_not_duplicate_a_fast_port_scan(db_path):
     assert _rule_names(db_path) == ["port_scan"]
 
 
+def test_live_slow_scan_uses_only_active_saved_exclusions(db_path: Path) -> None:
+    """Prior fast scans outside live history are excluded until their alert is withdrawn."""
+    with connect(db_path) as db:
+        _add_slow_scan_rows(db, 1_000_000, 14, 1000)
+    run_detection(db_path, anomaly=False)
+    with connect(db_path) as db:
+        _add_slow_scan_rows(db, 3_000_000, 20, 1_200_000, first_port=2014)
+    last = 3_000_000 + 19 * 1_200_000
+    assert run_live_detection(db_path, last) == 0
+    with connect(db_path) as db:
+        db.execute("UPDATE alerts SET evidence_json=json_set(evidence_json, '$[0].state', 'withdrawn')")
+    assert run_live_detection(db_path, last) == 1
+    assert "slow_scan" in _rule_names(db_path)
+
+
 def test_live_analyzer_persists_session_and_forecast_v2(db_path):
     with connect(db_path) as db:
         _add_slow_scan_rows(db, 1_000_000, 14, 1_000)
@@ -167,6 +182,7 @@ def test_health_report_and_health_cli_show_stale_and_ok(db_path, monkeypatch, ca
     monkeypatch.setattr(sys, "argv", ["run_netsentry.py", "--health"])
     assert run_netsentry.main() == 0
     output = capsys.readouterr().out
+    assert "SQLite | database_bytes=" in output and "wal_bytes=" in output and "reusable_bytes=" in output
     assert "analyzer | age=" in output and " | OK" in output
     assert "collector | age=" in output and " | STALE" in output
 

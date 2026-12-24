@@ -205,7 +205,7 @@ def reconcile_detection_alerts(db: sqlite3.Connection, desired: dict[tuple[int, 
     for row in db.execute("""
         SELECT *, json_extract(evidence_json,'$[0].detector') AS detector FROM alerts
         WHERE json_extract(evidence_json,'$[0].source')='netsentry.detect.v1'
-    """):
+    """) if enabled else ():
         if row["detector"] in enabled:
             existing[row["feature_vector_id"], row["detector"]] = row
     inserted = updated = unchanged = withdrawn = 0

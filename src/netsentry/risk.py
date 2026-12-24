@@ -4,7 +4,7 @@ import json
 import logging
 import math
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from time import time_ns
 
@@ -69,15 +69,20 @@ class Signal:
     reason: str
 
 
-def _detections(db: sqlite3.Connection) -> dict[int, list[sqlite3.Row]]:
-    """Read only active, detector-owned alerts grouped by their exact feature ID."""
-    rows = db.execute("""SELECT a.*,f.window_end_ms FROM alerts a JOIN feature_vectors f
-        ON f.id=a.feature_vector_id WHERE json_extract(a.evidence_json,'$[0].source')='netsentry.detect.v1'
-        AND json_extract(a.evidence_json,'$[0].state')='active' ORDER BY a.id""")
+def _risk_inputs(db: sqlite3.Connection) -> tuple[dict[int, list[sqlite3.Row]], dict[int, sqlite3.Row]]:
+    """Read detector evidence and forecast-only alerts in a single ordered pass."""
+    rows = db.execute("""SELECT a.*,f.window_end_ms,json_extract(a.evidence_json,'$[0].source') AS source
+        FROM alerts a JOIN feature_vectors f ON f.id=a.feature_vector_id
+        WHERE source=? OR (source='netsentry.detect.v1'
+        AND json_extract(a.evidence_json,'$[0].state')='active') ORDER BY a.id""", (RISK_SOURCE,))
     result: dict[int, list[sqlite3.Row]] = {}
+    standalone = {}
     for row in rows:
-        result.setdefault(row["feature_vector_id"], []).append(row)
-    return result
+        if row["source"] == RISK_SOURCE:
+            standalone[row["feature_vector_id"]] = row
+        else:
+            result.setdefault(row["feature_vector_id"], []).append(row)
+    return result, standalone
 
 
 def _primary_forecasts(db: sqlite3.Connection) -> dict[int, Signal]:
@@ -119,10 +124,30 @@ def _detection_signal(row: sqlite3.Row, evidence: list[dict], raw: dict) -> tupl
     return "rule", Signal(aid, name, value, reason)
 
 
-def _store_anchor(db: sqlite3.Connection, fid: int, alerts: list[sqlite3.Row],
-                  forecast: Signal | None, standalone: sqlite3.Row | None, stats: RiskStats,
-                  weights: dict[str, float]) -> None:
+@dataclass
+class _Changes:
+    """Compute explanations outside the SQLite write lock, keeping only changed rows."""
+
+    stats: RiskStats = field(default_factory=RiskStats)
+    inserts: list[tuple] = field(default_factory=list)
+    updates: list[tuple] = field(default_factory=list)
+    withdrawals: list[tuple] = field(default_factory=list)
+
+    def apply(self, db: sqlite3.Connection) -> None:
+        """Publish the verified assessment set in the caller's transaction."""
+        db.executemany("""INSERT INTO alerts(feature_vector_id,created_at_ms,title,primary_forecast_id,
+            risk_score,severity,explanation,evidence_json) VALUES(?,?,?,?,?,?,?,?)""", self.inserts)
+        db.executemany("""UPDATE alerts SET title=?,primary_forecast_id=?,risk_score=?,severity=?,
+            explanation=?,evidence_json=? WHERE id=?""", self.updates)
+        db.executemany("""UPDATE alerts SET primary_forecast_id=NULL,risk_score=0,severity='low',
+            explanation=?,evidence_json=? WHERE id=?""", self.withdrawals)
+
+
+def _plan_anchor(changes: _Changes, fid: int, alerts: list[sqlite3.Row],
+                 forecast: Signal | None, standalone: sqlite3.Row | None,
+                 weights: dict[str, float]) -> None:
     """Update original detection alerts, or maintain a single forecast-only alert at this anchor."""
+    stats = changes.stats
     sources: dict[str, Signal] = {}
     targets = []
     for row in alerts:
@@ -159,14 +184,11 @@ def _store_anchor(db: sqlite3.Connection, fid: int, alerts: list[sqlite3.Row],
             title = old["title"] if raw is not None else f"Forecast risk: {forecast.name}"
             fields = (title, primary, score, severity, explanation, payload)
             if old is None:
-                db.execute("""INSERT INTO alerts(feature_vector_id,created_at_ms,title,primary_forecast_id,
-                    risk_score,severity,explanation,evidence_json) VALUES(?,?,?,?,?,?,?,?)""",
-                           (fid, time_ns() // 1_000_000, *fields))
+                changes.inserts.append((fid, time_ns() // 1_000_000, *fields))
                 stats.inserted += 1
             elif tuple(old[k] for k in ("title", "primary_forecast_id", "risk_score", "severity",
                                         "explanation", "evidence_json")) != fields:
-                db.execute("""UPDATE alerts SET title=?,primary_forecast_id=?,risk_score=?,severity=?,
-                    explanation=?,evidence_json=? WHERE id=?""", (*fields, old["id"]))
+                changes.updates.append((*fields, old["id"]))
                 stats.updated += 1
             else:
                 stats.unchanged += 1
@@ -176,25 +198,37 @@ def _store_anchor(db: sqlite3.Connection, fid: int, alerts: list[sqlite3.Row],
             evidence[0]["state"] = "withdrawn"
             reason = ("Assessment is now attached to the detection alert." if alerts
                       else "The primary horizon forecast is no longer active at this anchor.")
-            db.execute("""UPDATE alerts SET primary_forecast_id=NULL,risk_score=0,severity='low',
-                explanation=?,evidence_json=? WHERE id=?""", (reason, _json(evidence), standalone["id"]))
+            changes.withdrawals.append((reason, _json(evidence), standalone["id"]))
             stats.withdrawn += 1
+
+
+def _plan(db: sqlite3.Connection, weights: dict[str, float]) -> _Changes:
+    """Validate and score a single consistent snapshot."""
+    alerts, standalone = _risk_inputs(db)
+    primary = _primary_forecasts(db)
+    changes = _Changes()
+    for fid in sorted(alerts.keys() | primary.keys() | standalone.keys()):
+        _plan_anchor(changes, fid, alerts.get(fid, []), primary.get(fid),
+                     standalone.get(fid), weights)
+    return changes
 
 
 def run_risk_scoring(database_path: str | Path, weights: dict[str, float] | None = None) -> RiskStats:
     """Atomically score saved detections and forecasts, preserving alert IDs on replay."""
     try:
         weights = load_settings().risk.weights if weights is None else weights
-        with connect(database_path) as db, write_transaction(db):
-            db.execute("BEGIN IMMEDIATE")
-            alerts, primary = _detections(db), _primary_forecasts(db)
-            standalone = {r["feature_vector_id"]: r for r in db.execute(
-                "SELECT * FROM alerts WHERE json_extract(evidence_json,'$[0].source')=?", (RISK_SOURCE,))}
-            stats = RiskStats()
-            for fid in sorted(alerts.keys() | primary.keys() | standalone.keys()):
-                _store_anchor(db, fid, alerts.get(fid, []), primary.get(fid),
-                              standalone.get(fid), stats, weights)
-            return stats
+        with connect(database_path) as db:
+            with db:
+                db.execute("BEGIN")
+                revision = db.execute("PRAGMA data_version").fetchone()[0]
+                changes = _plan(db, weights)
+            if changes.inserts or changes.updates or changes.withdrawals:
+                with write_transaction(db):
+                    db.execute("BEGIN IMMEDIATE")
+                    if db.execute("PRAGMA data_version").fetchone()[0] != revision:
+                        changes = _plan(db, weights)
+                    changes.apply(db)
+            return changes.stats
     except RiskError:
         LOG.error("Inconsistent persisted risk inputs")
         raise

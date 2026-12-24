@@ -113,9 +113,10 @@ def _events(db: sqlite3.Connection, since_ms: int | None = None) -> list[Event]:
                     f.features_json,n.* FROM feature_vectors f
              JOIN correlated_events c ON c.id=f.correlated_event_id
              JOIN network_events n ON n.id=c.network_event_id
-             WHERE f.schema_version=? AND n.last_seen_ms>=? ORDER BY n.host_id,f.window_end_ms,n.id,f.id"""
+             WHERE f.schema_version=? AND n.last_seen_ms>=? AND f.window_end_ms>=?
+             ORDER BY n.host_id,f.window_end_ms,n.id,f.id"""
     result = []
-    for r in db.execute(sql, (SCHEMA_VERSION, since_ms or 0)).fetchall():
+    for r in db.execute(sql, (SCHEMA_VERSION, since_ms or 0, since_ms or 0)):
         if r["window_end_ms"] != r["last_seen_ms"] or r["observed_at_ms"] != r["last_seen_ms"]:
             if since_ms is not None:
                 continue  # A flow that is still growing is evaluated on the next live pass.
@@ -272,15 +273,9 @@ def _slow_scan(e: Event, db: sqlite3.Connection) -> Finding | None:
                  AND n.last_seen_ms>w.window_start_ms AND n.last_seen_ms<=w.window_end_ms
              )
              AND NOT EXISTS (
-               SELECT 1 FROM alerts a
-               JOIN json_each(a.evidence_json) evidence
-               JOIN feature_vectors f ON f.id=a.feature_vector_id
-               JOIN correlated_events c ON c.id=f.correlated_event_id
-               JOIN network_events fast ON fast.id=c.network_event_id
-               WHERE json_extract(evidence.value,'$.detector')='port_scan'
-                 AND json_extract(evidence.value,'$.state')='active'
-                 AND fast.src_ip=n.src_ip AND fast.dst_ip=n.dst_ip
-                 AND n.last_seen_ms>f.window_start_ms AND n.last_seen_ms<=fast.last_seen_ms
+               SELECT 1 FROM temp.saved_scan_windows fast
+               WHERE fast.src_ip=n.src_ip AND fast.dst_ip=n.dst_ip
+                 AND n.last_seen_ms>fast.window_start_ms AND n.last_seen_ms<=fast.last_seen_ms
                  AND n.tcp_flags IS NOT NULL AND (
                    ((n.tcp_flags & 2)!=0 AND (n.tcp_flags & 16)=0
                     AND n.packet_count<=? AND n.byte_count<=?)
@@ -602,12 +597,23 @@ def _indexed_finding(kind: str, event: Event, scope: tuple, candidates: _Candida
 
 
 def _prepare_fast_scan_windows(db: sqlite3.Connection) -> None:
-    """Create a connection-local SQL index for fast-scan flows produced in this replay."""
+    """Parse stored alert evidence once per pass and index both sources of exclusions."""
+    db.execute("""CREATE TEMP TABLE saved_scan_windows AS
+        SELECT fast.src_ip,fast.dst_ip,f.window_start_ms,fast.last_seen_ms
+        FROM alerts a JOIN feature_vectors f ON f.id=a.feature_vector_id
+        JOIN correlated_events c ON c.id=f.correlated_event_id
+        JOIN network_events fast ON fast.id=c.network_event_id
+        WHERE EXISTS (SELECT 1 FROM json_each(a.evidence_json) evidence
+                      WHERE json_extract(evidence.value,'$.detector')='port_scan'
+                        AND json_extract(evidence.value,'$.state')='active')""")
+    db.execute("""CREATE INDEX temp.saved_scan_lookup ON saved_scan_windows
+                  (src_ip,dst_ip,last_seen_ms,window_start_ms)""")
     db.execute("""CREATE TEMP TABLE fast_scan_windows (
         host_id TEXT NOT NULL,interface TEXT NOT NULL,src_ip TEXT NOT NULL,dst_ip TEXT NOT NULL,
         window_start_ms INTEGER NOT NULL,window_end_ms INTEGER NOT NULL,
-        PRIMARY KEY(host_id,interface,src_ip,dst_ip,window_start_ms,window_end_ms)
+        PRIMARY KEY(host_id,interface,src_ip,dst_ip,window_end_ms,window_start_ms)
     ) WITHOUT ROWID""")
+    db.execute("CREATE INDEX temp.expired_scan_windows ON fast_scan_windows(window_end_ms)")
 
 
 def _with_slow_scan(e: Event, findings: list[Finding], db: sqlite3.Connection | None) -> list[Finding]:
@@ -688,8 +694,10 @@ class _Forest:
         self.ref_end = 0
         self.ref_count = 0
         self.first: Event | None = None
+        self._scores: dict[int, float] = {}
 
     def _fit(self) -> None:
+        self._scores.clear()
         reference = list(self.reference)
         holdout = max(16, len(reference) // 4)
         train = [values for _, values in reference[:-holdout]]
@@ -707,22 +715,46 @@ class _Forest:
         self.ref_end = reference[-1][0]
         self.ref_count = len(reference)
 
-    def assess(self, e: Event, rule_hit: bool, stats: DetectionStats) -> Finding | None:
+    @staticmethod
+    def _values(event: Event) -> tuple | None:
+        """Extract eligible numeric model inputs without changing streaming state."""
+        values = tuple(event.network.get(key) for key in _AXES)
+        if all(type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 1e30 for v in values):
+            return values
+        return None
+
+    def _score(self, e: Event, values: tuple, events: list[Event] | None, index: int) -> float:
+        """Vectorize inference for this frozen model only. Refit discards unused scores."""
+        if e.fid not in self._scores:
+            inputs = {e.fid: values}
+            if events is not None:
+                for candidate in events[index + 1:index + 64]:
+                    if candidate.host != e.host:
+                        break
+                    vector = self._values(candidate)
+                    if vector is not None:
+                        inputs[candidate.fid] = vector
+            scores = self.model.score_samples(list(inputs.values()))
+            self._scores = {fid: -float(score) for fid, score in zip(inputs, scores, strict=True)}
+        return self._scores.pop(e.fid)
+
+    def assess(self, e: Event, rule_hit: bool, stats: DetectionStats,
+               events: list[Event] | None = None, index: int = 0) -> Finding | None:
         """Score later windows and require two disjoint, materially elevated outliers."""
         while self.pending and self.pending[0][0] < e.start:
             self.reference.append(self.pending.popleft())
             self.added += 1
         if len(self.reference) >= 64 and self.added >= 64:
             self._fit()
-        values = tuple(e.network.get(key) for key in _AXES)
-        if not all(type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 1e30 for v in values):
+        values = self._values(e)
+        if values is None:
             self.first = None
             return None
         elevated = {}
         score = 0.0
         if self.model is not None:
             stats.model_scored += 1
-            score = -float(self.model.score_samples([values])[0])
+            score = self._score(e, values, events, index)
             for (name, margin), value, maximum in zip(_AXES.items(), values, self.maxima):
                 if value > max(maximum * 1.5, maximum + margin):
                     elevated[name] = (value, maximum)
@@ -764,13 +796,14 @@ def run_detection(database_path: Path | str, *, rules: bool = True, anomaly: boo
                 revision = db.execute("PRAGMA data_version").fetchone()[0]
                 events = _events(db)
             events_by_vector = {event.fid: event for event in events}
-            _prepare_fast_scan_windows(db)
+            if rules:
+                _prepare_fast_scan_windows(db)
             host = None
             history: deque[Event] = deque()
             last_alert = {}
             forest = None
             probes = None
-            for event in events:
+            for index, event in enumerate(events):
                 if event.host != host:
                     host = event.host
                     history.clear()
@@ -784,7 +817,7 @@ def run_detection(database_path: Path | str, *, rules: bool = True, anomaly: boo
                     probes.advance(event)
                 hits = _rules_with_slow_scan(event, history, probes, db) if rules else []
                 if forest is not None:
-                    extra = forest.assess(event, bool(hits), stats)
+                    extra = forest.assess(event, bool(hits), stats, events, index)
                     if extra is not None:
                         hits.append(extra)
                 for hit in hits:
