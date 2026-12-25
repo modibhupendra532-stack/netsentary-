@@ -271,7 +271,9 @@ def _write_flows(inbox: _Inbox, path: Path, host: str, interface: str,
             while True:
                 deadline = monotonic() + 0.25
                 batch = []
-                while len(batch) < 256:
+                # Drain backlogs in larger transactions without extending the ordinary flush deadline.
+                limit = min(2048, max(256, inbox.queue.qsize() // 256 * 256))
+                while len(batch) < limit:
                     try:
                         if finished.is_set():
                             batch.append(inbox.queue.get_nowait())
@@ -501,7 +503,7 @@ def run_capture(settings: CaptureSettings, database_path: Path,
             try:
                 for iface in adapters.values():
                     futures.append(pool.submit(_adapter, iface, database_path,
-                                               settings.queue_capacity, stop, duplicates))
+                                               settings.queue_limit, stop, duplicates))
                 LOG.info("Live capture started on %d adapter(s)", len(adapters))
                 for future in as_completed(futures):
                     future.result()

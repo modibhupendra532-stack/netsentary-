@@ -41,7 +41,9 @@ Each SQLite row represents one direction of a five-tuple per host, interface and
 
 Scapy decodes frames in memory. Only selected fields enter the queue. DNS questions and visible TLS ClientHello server names are normalized. HTTP/1 request paths keep common static route segments and redact other segments. Query strings and fragments are discarded. Encrypted or split application headers can leave fields NULL. A row keeps the last available DNS, HTTP and TLS metadata in capture order.
 
-The writer commits batches while capture runs. A full queue drops the newest observation and counts it. The configured capacity is 4096 by default, with an upper limit of 5000 per adapter.
+Each adapter uses a single ordered queue. The shipped configuration allows 4,096 regular observations plus 16,384 extra slots for bursts, up to 20,480 queued observations per adapter. Memory grows with actual use. The writer drains up to 2,048 observations per transaction when a backlog builds. If the queue fills, the collector counts each rejected observation in `queue_drops` and keeps listening.
+
+`capture.queue_capacity` accepts 1 to 5,000 and `capture.burst_reserve` accepts 0 to 32,768. Omitting the reserve in an older configuration preserves the old limit. To enable burst handling there, add `burst_reserve: 16384` under `capture` and restart the collector. Watch `--health` for queue and driver drops independently.
 
 Live capture also updates `connection_sessions` in the same transaction. A session spans minute boundaries. Check `initiator_basis` before treating the first endpoint as the initiator. TCP uses the opening SYN, UDP uses first-observed direction, and midstream TCP remains unknown. Duration measures first through last observed packet. The end reason distinguishes transport closure from a timeout or interrupted observation. See [Part 3 verification and limits](docs/PART3_CAPTURE.md).
 
@@ -172,9 +174,10 @@ Run these from the project root. The historical benchmark opens the input read-o
 python scripts\bench_replay.py --db data\netsentry.db
 python scripts\bench_live.py --queue 10000 --rate 1000
 python scripts\bench_live.py --queue 12000 --rate 0
+python scripts\bench_live.py --queue 12000 --rate 0 --capacity 4096
 ```
 
-The first command measures correlation, feature generation, the configured detectors and risk scoring. It prints aggregate statistics and SHA-256 fingerprints of the ordered results. The queue checks measure application drops. Adapter losses require separate capture measurements. See [Part 2 performance results](./docs/PART2_PERFORMANCE.md) for the tested workload, compatibility checks and limits.
+The first command measures correlation, feature generation, the configured detectors and risk scoring. It prints aggregate statistics and SHA-256 fingerprints of the ordered results. The queue checks use the configured total capacity unless `--capacity` overrides it for a comparison. They check stored counts against sessions, bytes and directional totals. Adapter losses require separate capture measurements. See [Part 2 performance results](./docs/PART2_PERFORMANCE.md) and the [Part 3 burst verification](./docs/PART3_CAPTURE.md#burst-fix-verification).
 
 | Table | Purpose |
 |---|---|

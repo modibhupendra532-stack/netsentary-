@@ -14,7 +14,7 @@ from .tracking import Session
 
 LOG = logging.getLogger(__name__)
 SLOW_BATCH_SECONDS = 1.0
-_ROWS_PER_STATEMENT = 40  # 40 rows x 16 columns stays under SQLite's older 999 variable limit
+_ROWS_PER_STATEMENT = 40  # Up to 18 columns per row stays below SQLite's older 999 variable limit.
 
 
 @dataclass(frozen=True)
@@ -87,6 +87,31 @@ def _upsert_flows(connection: sqlite3.Connection, rows: list[list], *, returning
                               [value for row in rows for value in row])
 
 
+_SESSION_INSERT = """
+    INSERT INTO connection_sessions (
+        session_id,host_id,interface,protocol,first_ip,first_port,peer_ip,peer_port,
+        first_direction,initiator_basis,first_seen_ms,last_seen_ms,forward_packets,
+        reverse_packets,state,handshake_complete,suspected_retransmissions,end_reason
+    ) VALUES """
+_SESSION_UPDATE = """
+    ON CONFLICT(session_id) DO UPDATE SET
+        first_seen_ms=excluded.first_seen_ms,last_seen_ms=excluded.last_seen_ms,
+        forward_packets=excluded.forward_packets,reverse_packets=excluded.reverse_packets,
+        state=excluded.state,handshake_complete=excluded.handshake_complete,
+        suspected_retransmissions=excluded.suspected_retransmissions,end_reason=excluded.end_reason
+"""
+
+
+def _upsert_sessions(connection: sqlite3.Connection, host_id: str, interface: str,
+                     sessions: Sequence[Session]) -> None:
+    """Apply multiple snapshots per SQLite step, including during shutdown and idle expiry."""
+    row = "(" + ",".join(["?"] * 18) + ")"
+    for start in range(0, len(sessions), _ROWS_PER_STATEMENT):
+        chunk = sessions[start:start + _ROWS_PER_STATEMENT]
+        connection.execute(_SESSION_INSERT + ",".join([row] * len(chunk)) + _SESSION_UPDATE,
+                           [value for session in chunk for value in session.values(host_id, interface)])
+
+
 def store_observations(connection: sqlite3.Connection, host_id: str, interface: str,
                        batch: Sequence[Observation], *, replies: Sequence[bool] | None = None,
                        sessions: Sequence[Session] = ()) -> None:
@@ -127,18 +152,7 @@ def store_observations(connection: sqlite3.Connection, host_id: str, interface: 
         if pending:
             _upsert_flows(connection, pending)
         if sessions:
-            connection.executemany("""
-                INSERT INTO connection_sessions (
-                    session_id,host_id,interface,protocol,first_ip,first_port,peer_ip,peer_port,
-                    first_direction,initiator_basis,first_seen_ms,last_seen_ms,forward_packets,
-                    reverse_packets,state,handshake_complete,suspected_retransmissions,end_reason
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(session_id) DO UPDATE SET
-                    first_seen_ms=excluded.first_seen_ms,last_seen_ms=excluded.last_seen_ms,
-                    forward_packets=excluded.forward_packets,reverse_packets=excluded.reverse_packets,
-                    state=excluded.state,handshake_complete=excluded.handshake_complete,
-                    suspected_retransmissions=excluded.suspected_retransmissions,end_reason=excluded.end_reason
-            """, (session.values(host_id, interface) for session in sessions))
+            _upsert_sessions(connection, host_id, interface, sessions)
 
 
 class ProcessEvent(NamedTuple):

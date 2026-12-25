@@ -40,3 +40,13 @@ def test_offline_packet_accounting() -> None:
     assert totals["peak_sampled"] <= 512
     with pytest.raises(ValueError):
         benchmark_queue(0, 10)
+
+
+def test_unpaced_capture_burst_reconciles_every_packet(monkeypatch):
+    """Replay the original failure with production settings and a real SQLite writer."""
+    monkeypatch.delenv("NETSENTRY_CONFIG", raising=False)
+    result = benchmark_queue(12_000, 0)
+    assert result["stored_packets"] == result["received_packets"] == result["tracked_packets"] == 12_000
+    assert result["queue_drops"] == result["malformed_packets"] == 0
+    assert result["peak_sampled"] <= result["capacity"]
+    assert result["drain_seconds"] >= 0

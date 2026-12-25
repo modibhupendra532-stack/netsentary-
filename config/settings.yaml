@@ -9,6 +9,8 @@ capture:
   enabled: false
   interface: null
   queue_capacity: 4096
+  # Extra metadata slots per adapter for short bursts. Set to 0 to disable.
+  burst_reserve: 16384
   store_payload: false
 
 host_collection:

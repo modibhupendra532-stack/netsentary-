@@ -71,11 +71,14 @@ def benchmark(profile: bool = False) -> None:
         run_stage("detect", lambda: run_live_detection(path, SINCE_MS), profile)
 
 
-def benchmark_queue(count: int, rate: int, capacity: int = 4096) -> dict:
-    """Feed header-only packets to the real callback and writer entirely in memory."""
+def benchmark_queue(count: int, rate: int, capacity: int | None = None) -> dict:
+    """Exercise the configured live FIFO or an explicit hard limit, without sending traffic."""
     from scapy.layers.inet import IP, UDP
     from netsentry.capture import CaptureStats, _Inbox, _write_flows
+    from netsentry.settings import load_settings
 
+    if capacity is None:
+        capacity = load_settings().capture.queue_limit
     if count <= 0 or rate < 0 or capacity <= 0:
         raise ValueError("Count and capacity must be positive, and rate cannot be negative")
     with tempfile.TemporaryDirectory(prefix="netsentry-queue-") as directory:
@@ -98,16 +101,24 @@ def benchmark_queue(count: int, rate: int, capacity: int = 4096) -> dict:
                 packet[UDP].sport = 40000 + i % 1000
                 inbox.receive(packet)
                 high_water = max(high_water, inbox.queue.qsize())
+            feed_seconds = perf_counter() - start
         finally:
             done.set()
             writer.join()
         elapsed = perf_counter() - start
         with connect(path, read_only=True) as db:
-            stored = db.execute("SELECT COALESCE(SUM(packet_count),0) FROM network_events").fetchone()[0]
+            stored, size = db.execute("""SELECT COALESCE(SUM(packet_count),0), COALESCE(SUM(byte_count),0)
+                                        FROM network_events""").fetchone()
+            tracked = db.execute("""SELECT COALESCE(SUM(forward_packets+reverse_packets),0)
+                                    FROM connection_sessions""").fetchone()[0]
+            totals = db.execute("SELECT SUM(packet_count),SUM(byte_count) FROM traffic_totals").fetchone()
         if (failed.is_set() or stored != stats.stored_packets
+                or tracked != stored or size != stored * len(packet.original)
+                or (totals[0] or 0, totals[1] or 0) != (stored, size)
                 or stored + stats.queue_drops + stats.malformed_packets != count):
             raise RuntimeError("Queue counters do not match persisted packets")
         return {**asdict(stats), "capacity": capacity, "peak_sampled": high_water,
+                "tracked_packets": tracked, "feed_seconds": feed_seconds, "drain_seconds": elapsed - feed_seconds,
                 "elapsed_seconds": elapsed, "stored_per_second": stored / elapsed}
 
 
@@ -116,8 +127,9 @@ if __name__ == "__main__":
     parser.add_argument("--profile", action="store_true", help="print cProfile top-25 tables per stage")
     parser.add_argument("--queue", type=int, help="benchmark this many offline callback packets")
     parser.add_argument("--rate", type=int, default=1000, help="packets per second, 0 for an unpaced burst")
+    parser.add_argument("--capacity", type=int, help="override the configured total queue limit for comparison")
     args = parser.parse_args()
     if args.queue is None:
         benchmark(args.profile)
     else:
-        print(benchmark_queue(args.queue, args.rate))
+        print(benchmark_queue(args.queue, args.rate, args.capacity))

@@ -37,11 +37,19 @@ class CaptureSettings:
     interface: str | None
     queue_capacity: int
     store_payload: bool
+    burst_reserve: int = field(default_factory=int, metadata={"allow_zero": True})
+
+    @property
+    def queue_limit(self) -> int:
+        """Keep normal and reserve slots in one ordered, lazily allocated FIFO."""
+        return self.queue_capacity + self.burst_reserve
 
     def __post_init__(self) -> None:
         """Reject unsafe capture settings for YAML and programmatic callers."""
         if not 1 <= self.queue_capacity <= 5000:
             raise SettingsError("'capture.queue_capacity' must be between 1 and 5000")
+        if type(self.burst_reserve) is not int or not 0 <= self.burst_reserve <= 32768:
+            raise SettingsError("'capture.burst_reserve' must be between 0 and 32768")
         if self.store_payload:
             raise SettingsError("'capture.store_payload' must be false")
 
@@ -194,8 +202,12 @@ def _section(document: dict, name: str, model: type[T], config_dir: Path) -> T:
                 value = (config_dir / Path(value).expanduser()).resolve()
         elif kind is bool and type(value) is not bool:
             raise SettingsError(f"'{key}' must be true or false")
-        elif kind is int and (type(value) is not int or value <= 0):
-            raise SettingsError(f"'{key}' must be a positive integer")
+        elif kind is int:
+            if field.metadata.get("allow_zero"):
+                if type(value) is not int or value < 0:
+                    raise SettingsError(f"'{key}' must be a non-negative integer")
+            elif type(value) is not int or value <= 0:
+                raise SettingsError(f"'{key}' must be a positive integer")
         values[field.name] = value
     unknown = raw.keys() - values.keys()
     if unknown:

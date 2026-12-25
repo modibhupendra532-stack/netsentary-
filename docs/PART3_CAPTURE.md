@@ -43,7 +43,7 @@ Each sample was replayed through Part 2 and Part 3 correlation, feature generati
 
 An offline fixture used 40 ordinary client connections to one HTTPS port. The client SYN and server SYN-ACK shared a millisecond timestamp on each connection. The final client ACK followed one millisecond later. The tracker recorded 40 handshakes and identified 40 server replies. Part 2 produced one port-scan alert on the return traffic. Part 3 produced zero on the same 80 directional flows. The regression tests also verify that mixed buckets remain eligible and genuine initiating flows still trigger the existing detectors. This is one reproducible false-positive case.
 
-## Queue comparison
+## Original queue comparison before the burst fix
 
 The Part 2 and Part 3 callback and SQLite writer processed the same offline UDP workload with capacity 4,096. Other tests shared the machine. The results describe these runs only.
 
@@ -70,3 +70,32 @@ The isolated final run used `python -m pytest -q` with the native firewall opt-i
 ```
 
 The two skips cover opt-in native Windows Firewall rollback. The focused capture and tracker rerun passed all 18 tests. No native firewall action was executed.
+
+## Burst fix verification
+
+The follow-up compared `d89b07e` with the revised writer on the same Windows laptop. The original benchmark sent no traffic over the network. It fed decoded UDP headers to the capture callback and wrote to temporary SQLite databases. Rate 0 means the producer ran without sleeps. These results measure the callback, session tracker and database writer.
+
+The shipped per-adapter queue now has 4,096 base slots and a reserve of 16,384. Both share one FIFO so a new packet cannot overtake buffered packets. The callback still uses non-blocking admission. The writer takes batches of 256 to 2,048 depending on backlog, and writes up to 40 session snapshots per SQLite statement. Session and flow updates continue to commit together.
+
+| Offline workload | Runs | Packets saved per run | Queue drops per run | Largest sampled backlog |
+| --- | ---: | ---: | ---: | ---: |
+| Original 12,000 unpaced, 4,096 slots | 5 | 4,352 | 7,648 | 4,096 |
+| Revised 12,000 unpaced, 20,480 slots | 5 | 12,000 | 0 | 11,232 |
+| Revised 20,000 unpaced | 3 | 20,000 | 0 | 19,232 |
+| Revised 10,000 at 1,000/s | 1 | 10,000 | 0 | 41 |
+| Revised 60,000 at 10,000/s | 1 | 60,000 | 0 | 2,612 |
+| Revised ten bursts of 12,000, 1.2 s apart, same writer | 1 | 120,000 | 0 | 11,231 |
+
+The extra capacity absorbed the short burst. At the old 4,096 limit, even the revised writer dropped 6,112 to 7,392 packets in three 12,000-packet runs. With both versions set to 20,480 slots, both saved every packet. Median elapsed time for three runs at that equal capacity was 1.615 s before and 1.022 s after the batching change. Other tests shared the laptop.
+
+The ten-burst run took 11.782 s and produced 1,000 flows of exactly 120 packets each. Two concurrent offline listeners also stored 12,000 TCP and 12,000 UDP packets in a shared database with 3,000 completed TCP handshakes and 6,000 UDP sessions. No observations were dropped. Checks reconciled stored counts with session totals.
+
+With a stopped writer, Python allocation tracing measured 1.57 MiB at 4,096 queued header-only UDP observations and 7.89 MiB at 20,480. The next observation was rejected and counted. Actual memory depends on metadata and the number of adapters. Continuous input above processing capacity can still exhaust the queue.
+
+During a separate 30-second passive check, Wi-Fi stored 883 packets and virtual Ethernet 2 stored 8. Two non-IP frames were ignored. The 891 IP packets and 260,771 bytes matched the traffic counters. All 889 eligible transport packets matched session counts. Both listeners reported zero sampled kernel drops and zero queue drops. This normal-traffic check does not establish a maximum live network rate. Physical Ethernet testing remains deferred.
+
+The focused suite passed 31 tests. The isolated full run of `python -m pytest -q` used matching source and configuration files. The two skips cover the same native firewall rollback checks.
+
+```text
+264 passed, 2 skipped in 164.35s (0:02:44)
+```

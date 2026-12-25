@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from netsentry import capture
 from netsentry.database import SCHEMA, connect, initialize_database
-from netsentry.settings import CaptureSettings, SettingsError
+from netsentry.settings import DEFAULT_CONFIG, CaptureSettings, SettingsError, load_settings
 from netsentry.storage import Observation, store_observations
 
 
@@ -268,3 +268,64 @@ def test_link_recovery_separates_sessions_and_refreshes_addresses(tmp_path, monk
         assert [tuple(row) for row in db.execute(
             "SELECT first_direction,end_reason FROM connection_sessions ORDER BY first_seen_ms"
         )] == [("outbound", "disconnect"), ("inbound", "capture_stop")]
+
+
+def test_burst_reserve_settings(tmp_path):
+    """Old configs keep their explicit size. Zero turns the reserve off."""
+    import yaml
+
+    config = yaml.safe_load(DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    path = tmp_path / "settings.yaml"
+    config["capture"].pop("burst_reserve")
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert load_settings(path).capture.queue_limit == config["capture"]["queue_capacity"]
+    for value in (0, 500, 32768):
+        config["capture"]["burst_reserve"] = value
+        path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        assert load_settings(path).capture.queue_limit == config["capture"]["queue_capacity"] + value
+    for value in (-1, True, 32769, 1.5):
+        with pytest.raises(SettingsError):
+            CaptureSettings(True, None, 4096, False, burst_reserve=value)
+
+
+def test_stalled_writer_uses_bounded_reserve_in_capture_order(tmp_path, monkeypatch):
+    """Hold the first commit while the listener fills all slots, then check drain and loss."""
+    path = tmp_path / "busy.db"
+    initialize_database(path)
+    busy, resume, stop = Event(), Event(), Event()
+    original = capture.store_observations
+    batches = []
+
+    def slow(*args, **kwargs):
+        batches.append(len(args[3]))
+        busy.set()
+        assert resume.wait(10)
+        original(*args, **kwargs)
+
+    listener = SimpleNamespace(closed=False, close=lambda: None)
+    iface = SimpleNamespace(name="test-burst", ips={4: ["192.0.2.1"]}, l2listen=lambda: lambda **kw: listener)
+
+    def sniff(**kwargs):
+        receive = kwargs["prn"]
+        pkt = decoded(IP(src="192.0.2.1", dst="192.0.2.2") / UDP(sport=40000, dport=123))
+        try:
+            receive(pkt)
+            assert busy.wait(10)
+            for port in range(40001, 41204):
+                pkt[UDP].sport = port
+                receive(pkt)
+        finally:
+            stop.set()
+            resume.set()
+
+    monkeypatch.setattr(capture, "_interface", lambda _: iface)
+    monkeypatch.setattr(capture, "sniff", sniff)
+    monkeypatch.setattr(capture, "store_observations", slow)
+    stats = capture.run_capture(CaptureSettings(True, None, 200, False, burst_reserve=1000), path, stop)
+    assert stats.received_packets == 1204 and stats.stored_packets == 1201 and stats.queue_drops == 3
+    assert max(batches) > 256
+    with connect(path) as db:
+        assert [row[0] for row in db.execute("SELECT src_port FROM network_events ORDER BY id")] == list(
+            range(40000, 41201))
+        assert db.execute("SELECT COUNT(*) FROM connection_sessions").fetchone()[0] == 1201
+        assert db.execute("SELECT SUM(packet_count) FROM traffic_totals").fetchone()[0] == 1201
