@@ -71,6 +71,12 @@ def purge_expired(database_path: Path | str, *, now_ms: int | None = None) -> di
     cutoff_ms = (int(time.time() * 1000) if now_ms is None else now_ms) - RETENTION_DAYS * _DAY_MS
     deleted: dict[str, int] = {}
 
+    deleted["connection_sessions"] = _drain(database_path, """
+        DELETE FROM connection_sessions WHERE rowid IN (
+            SELECT rowid FROM connection_sessions WHERE last_seen_ms < ? LIMIT ?
+        )
+    """, cutoff_ms)
+
     deleted["actions"] = _drain(database_path, """
         DELETE FROM actions WHERE id IN (
             SELECT old.id FROM actions AS old

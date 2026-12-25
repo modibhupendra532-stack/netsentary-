@@ -13,6 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from netsentry import api
 from netsentry.database import connect, initialize_database
+from netsentry.storage import Observation, store_observations
+from netsentry.tracking import ConnectionTracker
 
 pytestmark = pytest.mark.anyio
 NOW = 1_230_000
@@ -59,7 +61,7 @@ def add_forecast(db, fid, stamp, kind, status, primary=False):
 
 
 async def test_empty_api_and_documented_json_schemas(client):
-    for route in ("events", "alerts", "forecasts", "actions", "forecasts/horizon"):
+    for route in ("events", "connections", "alerts", "forecasts", "actions", "forecasts/horizon"):
         response = await client.get("/api/" + route)
         assert response.status_code == 200 and response.json() == []
         assert response.headers["content-type"] == "application/json"
@@ -70,6 +72,21 @@ async def test_empty_api_and_documented_json_schemas(client):
     assert overview["latest_alert"] is None and overview["recent_events"] == []
     assert (await client.get("/api/dashboard")).json() == overview
     assert "/api/forecasts/horizon" in (await client.get("/openapi.json")).json()["paths"]
+
+
+async def test_connection_history(client, path):
+    tracker = ConnectionTracker()
+    items = [Observation(100, "192.0.2.1", 40001, "192.0.2.2", 53, "UDP", 70, "outbound"),
+             Observation(108, "192.0.2.2", 53, "192.0.2.1", 40001, "UDP", 80, "inbound")]
+    replies = [tracker.observe(item) for item in items]
+    with connect(path) as db:
+        store_observations(db, "host", "wifi", items, replies=replies, sessions=tracker.updates())
+    session, = (await client.get("/api/connections?limit=1")).json()
+    assert session["initiator_basis"] == "first_seen" and session["duration_ms"] == 8
+    assert session["reverse_packets"] == 1 and session["state"] == "bidirectional"
+    assert "tcp_seq" not in session
+    assert (await client.get("/api/events")).json()[0]["reply_count"] == 1
+    assert (await client.get("/api/connections?limit=201")).status_code == 422
 
 
 async def test_event_paging_process_and_dashboard_counters(client, path):

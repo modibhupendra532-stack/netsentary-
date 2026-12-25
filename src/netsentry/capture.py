@@ -1,26 +1,31 @@
 """Passive Scapy capture. Only normalized metadata leaves the packet callback."""
 
 import errno
+import json
 import logging
 import re
 import socket
 import sqlite3
-from dataclasses import dataclass
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass
 from ipaddress import ip_address
 from pathlib import Path
 from queue import Empty, Full, Queue
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, sleep
 
+import psutil
 from scapy.all import DNS, IP, IPv6, TCP, UDP, conf, sniff
 from scapy.interfaces import NetworkInterface, resolve_iface
 from scapy.layers.inet6 import IPv6ExtHdrFragment
 from scapy.packet import Packet, Raw
 
 from .database import connect
-from .health import Heartbeat
+from .health import Heartbeat, record_heartbeat
 from .settings import CaptureSettings
 from .storage import Observation, store_observations
+from .tracking import ConnectionTracker
 
 
 LOG = logging.getLogger(__name__)
@@ -46,6 +51,12 @@ class CaptureStats:
     stored_packets: int = 0
     queue_drops: int = 0
     malformed_packets: int = 0
+    received_packets: int = 0
+    ignored_packets: int = 0
+    duplicates: int = 0
+    disconnects: int = 0
+    reconnects: int = 0
+    driver_drops: int | None = None
 
 
 def _hostname(raw: bytes) -> str | None:
@@ -124,6 +135,8 @@ def _observation(packet: Packet, local_ips: set[str]) -> Observation | None:
     if not layer:
         return None
     source, target = ip_address(layer.src), ip_address(layer.dst)
+    source = getattr(source, "ipv4_mapped", None) or source
+    target = getattr(target, "ipv4_mapped", None) or target
     src, dst = str(source), str(target)
     src_local = src in local_ips or source.is_loopback
     dst_local = dst in local_ips or target.is_loopback
@@ -131,7 +144,7 @@ def _observation(packet: Packet, local_ips: set[str]) -> Observation | None:
         direction = "local"
     elif src_local:
         direction = "outbound"
-    elif dst_local:
+    elif dst_local or target.is_multicast or dst == "255.255.255.255":
         direction = "inbound"
     else:
         direction = "unknown"
@@ -156,6 +169,8 @@ def _observation(packet: Packet, local_ips: set[str]) -> Observation | None:
         raise ValueError("invalid capture metadata")
     sport = dport = flags = query = method = path = sni = None
     questions = response_size = None
+    seq = ack = None
+    length = 0
     if not fragmented and proto in (6, 17):
         if not isinstance(transport, TCP if proto == 6 else UDP):
             raise ValueError("incomplete transport header")
@@ -163,6 +178,9 @@ def _observation(packet: Packet, local_ips: set[str]) -> Observation | None:
         app = transport.payload
         if proto == 6:
             flags = int(transport.flags)
+            seq, ack = int(transport.seq), int(transport.ack)
+            # The dissected TCP segment excludes Ethernet padding.
+            length = max(0, len(transport.original) - 4 * int(transport.dataofs or 5))
             data = app.original or (app.load if isinstance(app, Raw) else b"")
             if data:
                 method, path = _http_request(data)
@@ -178,23 +196,61 @@ def _observation(packet: Packet, local_ips: set[str]) -> Observation | None:
                 if size_hint is not None and 12 <= size_hint <= available:
                     response_size = size_hint
     return Observation(timestamp, src, sport, dst, dport, _PROTOCOL.get(proto, str(proto)),
-                       size, direction, flags, query, method, path, sni, questions, response_size)
+                       size, direction, flags, query, method, path, sni, questions, response_size,
+                       seq, ack, length)
+
+
+class _Duplicates:
+    """Suppress exact timestamp/header matches across adapters only, after successful enqueue."""
+
+    def __init__(self) -> None:
+        self.seen: OrderedDict[tuple, set[str]] = OrderedDict()
+        self.lock = Lock()
+
+    def enqueue(self, packet: Packet, item: Observation, inbox: "_Inbox") -> bool:
+        """Avoid conflating retransmissions or repeated packets from the same interface."""
+        if item.src_port is None or item.direction not in ("inbound", "outbound"):
+            inbox.queue.put_nowait(item)
+            return True
+        segment = packet[TCP if item.protocol == "TCP" else UDP]
+        signature = (packet.time, item.src_ip, item.dst_ip, item.src_port, item.dst_port,
+                     item.direction, item.protocol, item.size, item.tcp_seq, item.tcp_ack,
+                     item.tcp_flags, segment.chksum)
+        with self.lock:
+            sources = self.seen.get(signature)
+            if sources and inbox.interface not in sources:
+                sources.add(inbox.interface)
+                return False
+            inbox.queue.put_nowait(item)
+            self.seen[signature] = {inbox.interface}
+            if len(self.seen) > 4096:
+                self.seen.popitem(last=False)
+            return True
 
 
 class _Inbox:
     """Bound the packet callback's work and queue only immutable observations."""
 
-    def __init__(self, capacity: int, local_ips: set[str], stats: CaptureStats) -> None:
+    def __init__(self, capacity: int, local_ips: set[str], stats: CaptureStats,
+                 interface: str = "", duplicates: _Duplicates | None = None) -> None:
         self.queue: Queue[Observation] = Queue(maxsize=capacity)
         self.local_ips = local_ips
         self.stats = stats
+        self.interface = interface
+        self.duplicates = duplicates
+        self.end_reason = "capture_stop"
 
     def receive(self, packet: Packet) -> None:
         """Ignore non-IP traffic and count parse failures and drop-newest overflow."""
+        self.stats.received_packets += 1
         try:
             observation = _observation(packet, self.local_ips)
-            if observation is not None:
+            if observation is None:
+                self.stats.ignored_packets += 1
+            elif self.duplicates is None:
                 self.queue.put_nowait(observation)
+            elif not self.duplicates.enqueue(packet, observation, self):
+                self.stats.duplicates += 1
         except Full:
             self.stats.queue_drops += 1
             if self.stats.queue_drops == 1:
@@ -209,8 +265,10 @@ def _write_flows(inbox: _Inbox, path: Path, host: str, interface: str,
                  finished: Event, failed: Event) -> None:
     """Batch writes on a dedicated connection until the producer stops and drains."""
     try:
+        tracker = ConnectionTracker()
+        last_activity = monotonic()
         with connect(path) as db:
-            while not (finished.is_set() and inbox.queue.empty()):
+            while True:
                 deadline = monotonic() + 0.25
                 batch = []
                 while len(batch) < 256:
@@ -224,10 +282,21 @@ def _write_flows(inbox: _Inbox, path: Path, host: str, interface: str,
                             batch.append(inbox.queue.get(timeout=remaining))
                     except Empty:
                         break
-                if batch:
+                replies = [tracker.observe(item) for item in batch]
+                drained = finished.is_set() and inbox.queue.empty()
+                if drained:
+                    tracker.finish(inbox.end_reason)
+                elif batch:
+                    last_activity = monotonic()
+                else:
+                    now = monotonic()
+                    tracker.expire(tracker.clock + int((now - last_activity) * 1000))
+                    last_activity = now
+                sessions = tracker.updates()
+                if batch or sessions:
                     for attempt in range(60):
                         try:
-                            store_observations(db, host, interface, batch)
+                            store_observations(db, host, interface, batch, replies=replies, sessions=sessions)
                             break
                         except sqlite3.OperationalError as exc:
                             if "locked" not in str(exc) or attempt == 59:
@@ -235,6 +304,8 @@ def _write_flows(inbox: _Inbox, path: Path, host: str, interface: str,
                             LOG.warning("SQLite busy. Retrying capture batch")
                             sleep(1)
                     inbox.stats.stored_packets += len(batch)
+                if drained:
+                    break
     except Exception:
         failed.set()
         LOG.error("Capture writer failed. Check SQLite access and available disk space")
@@ -251,50 +322,198 @@ def _interface(name: str | None) -> NetworkInterface:
         raise CaptureError("Capture interface unavailable. Check the adapter name and driver.") from None
 
 
-def run_capture(settings: CaptureSettings, database_path: Path,
-                stop_event: Event | None = None) -> CaptureStats:
-    """Capture until stopped, close the listener, drain accepted events and join the writer."""
-    stop = stop_event if stop_event is not None else Event()
-    iface = _interface(settings.interface)
-    local_ips = {str(ip_address(str(addr).split("%")[0]))
-                 for family in (4, 6) for addr in iface.ips.get(family, [])}
-    stats = CaptureStats()
-    inbox = _Inbox(settings.queue_capacity, local_ips, stats)
+def _local_ips(iface: NetworkInterface) -> set[str]:
+    """Refresh assigned addresses, stripping IPv6 scope identifiers before comparison."""
+    try:
+        current = psutil.net_if_addrs().get(iface.name)
+    except (OSError, psutil.Error):
+        current = None
+    addresses = ([a.address for a in current if a.family in (socket.AF_INET, socket.AF_INET6)]
+                 if current is not None else [a for f in (4, 6) for a in iface.ips.get(f, [])])
+    result = set()
+    for address in addresses:
+        parsed = ip_address(str(address).split("%")[0])
+        result.add(str(getattr(parsed, "ipv4_mapped", None) or parsed))
+    return result
+
+
+def _link_up(name: str) -> bool | None:
+    """Unknown status is common for pcap-only adapters. Let the listener decide then."""
+    try:
+        status = psutil.net_if_stats().get(name)
+        return status.isup if status else None
+    except (psutil.Error, OSError):
+        return None
+
+
+def _driver_drops(listener: object) -> int | None:
+    """Read libpcap's cumulative kernel drops while this thread still owns the open handle."""
+    handle = getattr(getattr(listener, "pcap_fd", None), "pcap", None)
+    if not handle or listener.closed:
+        return None
+    try:
+        from ctypes import byref
+        from scapy.libs.winpcapy import pcap_stat, pcap_stats
+
+        counters = pcap_stat()
+        if pcap_stats(handle, byref(counters)) == 0:
+            return int(counters.ps_drop)
+    except (ImportError, AttributeError, OSError, TypeError):
+        pass
+    return None
+
+
+def _report(path: Path, name: str, stats: CaptureStats, status: str) -> None:
+    """Publish loss and link health independently of application traffic."""
+    try:
+        record_heartbeat(path, f"capture:{name}", status=status,
+                         detail=json.dumps({"link": status, **asdict(stats)}, separators=(",", ":")))
+    except sqlite3.Error:
+        LOG.warning("Could not publish adapter counters")
+
+
+def _denied(exc: Exception) -> bool:
+    """Some capture drivers return text errors without a permission error code."""
+    return (isinstance(exc, PermissionError) or getattr(exc, "errno", None) in (errno.EACCES, errno.EPERM)
+            or getattr(exc, "winerror", None) == 5
+            or any(word in str(exc).lower() for word in ("permission", "access is denied", "permitted")))
+
+
+def _listen(iface: NetworkInterface, path: Path, capacity: int, stop: Event,
+            stats: CaptureStats, duplicates: _Duplicates | None) -> None:
+    """Run one socket lifetime. Drain and retire its tracker before reopening."""
+    name = iface.name
+    inbox = _Inbox(capacity, _local_ips(iface), stats, name, duplicates)
     finished, failed = Event(), Event()
     writer = Thread(target=_write_flows, name="netsentry-sqlite",
-                    args=(inbox, database_path, socket.gethostname(), iface.name, finished, failed))
-    heartbeat = Heartbeat(database_path, "collector")
-    heartbeat.start()
+                    args=(inbox, path, socket.gethostname(), name, finished, failed))
+    listener = iface.l2listen()(iface=iface, promisc=False)
+    previous = stats.driver_drops or 0
+    if stats.disconnects:
+        stats.reconnects += 1
     try:
-        listener = iface.l2listen()(iface=iface, promisc=False)
+        writer.start()
+        link_known = _link_up(name) is not None
+        next_report = next_link = 0.0
         try:
-            writer.start()
-            try:
-                LOG.info("Live capture started")
-                while not (stop.is_set() or failed.is_set()):
-                    sniff(opened_socket=listener, prn=inbox.receive, store=False,
-                          timeout=0.4, chainCC=True)
-                    if listener.closed:
-                        raise CaptureError("Capture socket disconnected. Check the interface and driver.")
-            except KeyboardInterrupt:
-                pass
-            finally:
-                finished.set()
-                writer.join()
+            while not (stop.is_set() or failed.is_set()):
+                now = monotonic()
+                if now >= next_link:
+                    link = _link_up(name)
+                    if link is False or (link_known and link is None):
+                        break
+                    link_known = link is not None
+                    inbox.local_ips = _local_ips(iface)
+                    next_link = now + 2
+                if now >= next_report:
+                    drops = _driver_drops(listener)
+                    stats.driver_drops = None if drops is None else previous + drops
+                    _report(path, name, stats, "ok")
+                    next_report = now + 10
+                try:
+                    sniff(opened_socket=listener, prn=inbox.receive, store=False, timeout=0.4, chainCC=True)
+                except OSError as exc:
+                    if _denied(exc):
+                        raise
+                    break
+                if listener.closed:
+                    break
         finally:
-            listener.close()
+            if not stop.is_set():
+                inbox.end_reason = "disconnect"
+            finished.set()
+            writer.join()
+            if failed.is_set():
+                raise CaptureError("SQLite write failed. Some accepted observations could not be saved.")
+            drops = _driver_drops(listener)
+            if drops is not None:
+                stats.driver_drops = previous + drops
+    finally:
+        listener.close()
+
+
+_RETRY_SECONDS = 1.0
+
+
+def _adapter(iface: NetworkInterface, path: Path, capacity: int, stop: Event,
+             duplicates: _Duplicates | None) -> CaptureStats:
+    """Reconnect a dropped adapter without interrupting the other listeners."""
+    stats = CaptureStats()
+    name = iface.name
+    status = "failed"
+    waiting = False
+    next_report = 0.0
+    try:
+        while not stop.is_set():
+            available = _link_up(name) is not False
+            if available and waiting:
+                try:
+                    iface = _interface(name)
+                except CaptureError:
+                    available = False
+            if available:
+                try:
+                    _listen(iface, path, capacity, stop, stats, duplicates)
+                    if stop.is_set():
+                        break
+                    waiting = False
+                except OSError as exc:
+                    if _denied(exc) or not waiting:
+                        raise
+            if not waiting:
+                stats.disconnects += 1
+                LOG.warning("Capture link down. Waiting for the selected adapter")
+                waiting = True
+                next_report = 0.0
+            if monotonic() >= next_report:
+                _report(path, name, stats, "disconnected")
+                next_report = monotonic() + 10
+            stop.wait(_RETRY_SECONDS)
+        status = "stopped"
+        return stats
     except CaptureError:
         raise
     except Exception as exc:
-        # Npcap/libpcap may return a text error rather than an OS permission code.
-        message = str(exc).lower()
-        if (isinstance(exc, PermissionError) or getattr(exc, "errno", None) in (errno.EACCES, errno.EPERM)
-                or getattr(exc, "winerror", None) == 5 or "permission" in message
-                or "access is denied" in message or "permitted" in message):
-            raise CaptureError("Capture permission denied. Check the VM's capture privileges.") from None
+        if _denied(exc):
+            raise CaptureError("Capture permission denied. Check the endpoint's capture privileges.") from None
         raise CaptureError("Cannot capture on this interface. Check adapter status and the capture driver.") from None
     finally:
+        _report(path, name, stats, status)
+
+
+def run_capture(settings: CaptureSettings, database_path: Path,
+                stop_event: Event | None = None) -> CaptureStats:
+    """Capture on each distinct selected adapter and return totals after all writers drain."""
+    stop = stop_event if stop_event is not None else Event()
+    names = [None] if settings.interface is None else settings.interface.split(",")
+    adapters = {}
+    for name in names:
+        if name is not None and not name.strip():
+            raise CaptureError("Empty capture interface name.")
+        iface = _interface(name.strip() if name is not None else None)
+        adapters.setdefault(getattr(iface, "network_name", None) or iface.name, iface)
+    duplicates = _Duplicates() if len(adapters) > 1 else None
+    heartbeat = Heartbeat(database_path, "collector")
+    heartbeat.start()
+    try:
+        with ThreadPoolExecutor(max_workers=len(adapters), thread_name_prefix="netsentry-adapter") as pool:
+            futures = []
+            try:
+                for iface in adapters.values():
+                    futures.append(pool.submit(_adapter, iface, database_path,
+                                               settings.queue_capacity, stop, duplicates))
+                LOG.info("Live capture started on %d adapter(s)", len(adapters))
+                for future in as_completed(futures):
+                    future.result()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                stop.set()
+        results = [asdict(future.result()) for future in futures]
+        totals = {}
+        for key in results[0]:
+            counts = [result[key] for result in results]
+            totals[key] = None if None in counts else sum(counts)
+        return CaptureStats(**totals)
+    finally:
         heartbeat.stop()
-    if failed.is_set():
-        raise CaptureError("SQLite write failed. Some accepted observations could not be saved.")
-    return stats

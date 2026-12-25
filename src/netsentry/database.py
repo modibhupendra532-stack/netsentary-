@@ -104,6 +104,26 @@ CREATE INDEX IF NOT EXISTS ix_network_last_seen ON network_events(last_seen_ms);
 CREATE INDEX IF NOT EXISTS ix_network_scan_source_target_time
     ON network_events(src_ip, dst_ip, last_seen_ms, dst_port);
 
+CREATE TABLE IF NOT EXISTS connection_sessions (
+    session_id TEXT PRIMARY KEY,
+    host_id TEXT NOT NULL,
+    interface TEXT NOT NULL,
+    protocol TEXT NOT NULL CHECK(protocol IN ('TCP','UDP')),
+    first_ip TEXT NOT NULL, first_port INTEGER NOT NULL,
+    peer_ip TEXT NOT NULL, peer_port INTEGER NOT NULL,
+    first_direction TEXT NOT NULL,
+    initiator_basis TEXT NOT NULL CHECK(initiator_basis IN ('syn','first_seen','unknown')),
+    first_seen_ms INTEGER NOT NULL,
+    last_seen_ms INTEGER NOT NULL CHECK(last_seen_ms >= first_seen_ms),
+    duration_ms INTEGER GENERATED ALWAYS AS (last_seen_ms-first_seen_ms) VIRTUAL,
+    forward_packets INTEGER NOT NULL, reverse_packets INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    handshake_complete INTEGER NOT NULL,
+    suspected_retransmissions INTEGER NOT NULL,
+    end_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_connections_last_seen ON connection_sessions(last_seen_ms);
+
 CREATE TABLE IF NOT EXISTS session_events (
     session_key TEXT NOT NULL,
     src_ip TEXT NOT NULL,
@@ -325,6 +345,7 @@ def initialize_database(path: Path | str) -> None:
             ("http_method", "TEXT"), ("http_path", "TEXT"), ("tls_sni", "TEXT"),
             ("process_id", "INTEGER"), ("syn_count", "INTEGER"), ("dns_query_count", "INTEGER"),
             ("dns_response_count", "INTEGER"), ("dns_response_bytes", "INTEGER"),
+            ("reply_count", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if name not in columns:
                 connection.execute(f"ALTER TABLE network_events ADD COLUMN {name} {sql_type}")

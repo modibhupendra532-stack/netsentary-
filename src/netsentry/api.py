@@ -38,6 +38,7 @@ class Event(BaseModel):
     protocol: str
     direction: str | None
     packet_count: int
+    reply_count: int
     byte_count: int
     tcp_flags: int | None
     dns_query: str | None
@@ -46,6 +47,30 @@ class Event(BaseModel):
     tls_sni: str | None
     pid: int | None
     process_name: str | None
+
+
+class Connection(BaseModel):
+    """Observed transport session. Initiator certainty is explicit for partial and UDP flows."""
+
+    session_id: str
+    host_id: str
+    interface: str
+    protocol: Literal["TCP", "UDP"]
+    first_ip: str
+    first_port: int
+    peer_ip: str
+    peer_port: int
+    first_direction: str
+    initiator_basis: Literal["syn", "first_seen", "unknown"]
+    first_seen_ms: int
+    last_seen_ms: int
+    duration_ms: int
+    forward_packets: int
+    reverse_packets: int
+    state: str
+    handshake_complete: bool
+    suspected_retransmissions: int
+    end_reason: str | None
 
 
 class Alert(BaseModel):
@@ -123,7 +148,7 @@ class Dashboard(BaseModel):
 
 
 _EVENTS = """SELECT n.id,n.host_id,n.interface,n.first_seen_ms,n.last_seen_ms,n.src_ip,n.src_port,
-    n.dst_ip,n.dst_port,n.protocol,n.direction,n.packet_count,n.byte_count,n.tcp_flags,n.dns_query,
+    n.dst_ip,n.dst_port,n.protocol,n.direction,n.packet_count,n.reply_count,n.byte_count,n.tcp_flags,n.dns_query,
     n.http_method,n.http_path,n.tls_sni,COALESCE(p.pid,n.process_id) AS pid,p.process_name
     FROM network_events n LEFT JOIN correlated_events c ON c.id=(
         SELECT MIN(other.id) FROM correlated_events other WHERE other.network_event_id=n.id)
@@ -211,6 +236,13 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
                 db.execute(sql + " LIMIT 0")
             latest = db.execute("SELECT MAX(last_seen_ms) FROM network_events").fetchone()[0]
         return Health(status="ok", app_name=settings.app.name, environment=settings.app.environment, latest_flow_ms=latest)
+
+    @api.get("/api/connections")
+    def connections(limit: Limit = 50, offset: Offset = 0) -> list[Connection]:
+        """List observed sessions in order of most recent activity."""
+        with connect(path, read_only=True) as db:
+            return _rows(db, Connection, """SELECT * FROM connection_sessions
+                ORDER BY last_seen_ms DESC, rowid DESC LIMIT ? OFFSET ?""", (limit, offset))
 
     @api.get("/api/events")
     def events(limit: Limit = 50, offset: Offset = 0) -> list[Event]:

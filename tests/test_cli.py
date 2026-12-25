@@ -10,6 +10,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from run_netsentry import _parse_args
 
 
+def test_multiple_capture_interfaces():
+    args = _parse_args(["--collect", "--interface", "Wi-Fi", "--interface", "Ethernet 2"])
+    assert args.interface == "Wi-Fi,Ethernet 2"
+
+
 @pytest.mark.parametrize(("arguments", "mode"), [
     (["--live", "--interface", "Ethernet"], "live"),
     (["--collect", "--interface", "Ethernet"], "collect"),

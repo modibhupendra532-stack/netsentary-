@@ -10,6 +10,7 @@ from typing import NamedTuple
 
 from .database import write_transaction
 from .severity import severity_for
+from .tracking import Session
 
 LOG = logging.getLogger(__name__)
 SLOW_BATCH_SECONDS = 1.0
@@ -35,20 +36,25 @@ class Observation:
     tls_sni: str | None = None
     dns_questions: tuple[str, ...] | None = None
     dns_response_size: int | None = None
+    tcp_seq: int | None = None
+    tcp_ack: int | None = None
+    tcp_length: int = 0
 
 
 _UPSERT_HEAD = """
 INSERT INTO network_events (
     host_id, interface, first_seen_ms, last_seen_ms, src_ip, src_port, dst_ip, dst_port,
     protocol, packet_count, byte_count, direction, tcp_flags, dns_query, http_method,
-    http_path, tls_sni, process_id, syn_count, dns_query_count, dns_response_count, dns_response_bytes
+    http_path, tls_sni, process_id, syn_count, dns_query_count, dns_response_count, dns_response_bytes,
+    reply_count
 ) VALUES """
-_UPSERT_ROW = "(?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)"
+_UPSERT_ROW = "(?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)"
 _UPSERT_TAIL = """
 ON CONFLICT DO UPDATE SET
     first_seen_ms = MIN(first_seen_ms, excluded.first_seen_ms),
     last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms),
     packet_count = packet_count + 1,
+    reply_count = reply_count + excluded.reply_count,
     byte_count = byte_count + excluded.byte_count,
     syn_count = syn_count + excluded.syn_count,
     dns_query_count = dns_query_count + excluded.dns_query_count,
@@ -61,7 +67,7 @@ ON CONFLICT DO UPDATE SET
     http_path = CASE WHEN excluded.http_method IS NULL THEN http_path ELSE excluded.http_path END,
     tls_sni = COALESCE(excluded.tls_sni, tls_sni)
 """
-_FLOW_ROWS_PER_STATEMENT = 40  # 20 values per row stays under SQLite's older 999 variable limit
+_FLOW_ROWS_PER_STATEMENT = 40  # 21 values per row stays under SQLite's older 999 variable limit
 
 
 def _flow_values(values: dict) -> list:
@@ -70,7 +76,8 @@ def _flow_values(values: dict) -> list:
             values["src_ip"], values["src_port"], values["dst_ip"], values["dst_port"], values["protocol"],
             values["size"], values["direction"], values["tcp_flags"], values["dns_query"],
             values["http_method"], values["http_path"], values["tls_sni"], values["syn_count"],
-            values["dns_query_count"], values["dns_response_count"], values["dns_response_bytes"]]
+            values["dns_query_count"], values["dns_response_count"], values["dns_response_bytes"],
+            values["reply_count"]]
 
 
 def _upsert_flows(connection: sqlite3.Connection, rows: list[list], *, returning: bool = False):
@@ -81,16 +88,20 @@ def _upsert_flows(connection: sqlite3.Connection, rows: list[list], *, returning
 
 
 def store_observations(connection: sqlite3.Connection, host_id: str, interface: str,
-                       batch: Sequence[Observation]) -> None:
+                       batch: Sequence[Observation], *, replies: Sequence[bool] | None = None,
+                       sessions: Sequence[Session] = ()) -> None:
     """Merge one batch atomically. SQLite's unique flow index also covers absent ports."""
+    if replies is not None and len(replies) != len(batch):
+        raise ValueError("One reply classification is required per observation")
     context = {"host_id": host_id, "interface": interface}
     with write_transaction(connection):
         pending: list[list] = []
-        for item in batch:
+        for index, item in enumerate(batch):
             names = item.dns_questions
             if names is None and item.dns_query is not None:
                 names = (item.dns_query,)
             values = vars(item) | context | {
+                "reply_count": int(replies[index]) if replies is not None else 0,
                 "syn_count": int(bool((item.tcp_flags or 0) & 2)) if item.protocol == "TCP" else 0,
                 "dns_query_count": int(names is not None),
                 "dns_response_count": int(item.dns_response_size is not None),
@@ -115,6 +126,19 @@ def store_observations(connection: sqlite3.Connection, host_id: str, interface: 
                     pending = []
         if pending:
             _upsert_flows(connection, pending)
+        if sessions:
+            connection.executemany("""
+                INSERT INTO connection_sessions (
+                    session_id,host_id,interface,protocol,first_ip,first_port,peer_ip,peer_port,
+                    first_direction,initiator_basis,first_seen_ms,last_seen_ms,forward_packets,
+                    reverse_packets,state,handshake_complete,suspected_retransmissions,end_reason
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    first_seen_ms=excluded.first_seen_ms,last_seen_ms=excluded.last_seen_ms,
+                    forward_packets=excluded.forward_packets,reverse_packets=excluded.reverse_packets,
+                    state=excluded.state,handshake_complete=excluded.handshake_complete,
+                    suspected_retransmissions=excluded.suspected_retransmissions,end_reason=excluded.end_reason
+            """, (session.values(host_id, interface) for session in sessions))
 
 
 class ProcessEvent(NamedTuple):

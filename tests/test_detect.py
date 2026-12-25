@@ -60,6 +60,21 @@ def alerts(path):
                 for r in db.execute("SELECT * FROM alerts ORDER BY id")]
 
 
+@pytest.mark.parametrize("direction", ["inbound", "outbound"])
+def test_server_responses_are_not_new_connections(path, direction):
+    """Exercise the indexed and reference paths with partial and complete reply evidence."""
+    with connect(path) as db:
+        for i in range(45):
+            add(db, 1000000 + i, direction=direction, sport=443, port=40000+i,
+                packets=2, size=120, flags=18)
+        db.execute("UPDATE network_events SET reply_count=packet_count")
+    assert run_detection(path, anomaly=False).active == 0
+    with connect(path) as db:
+        db.execute("UPDATE network_events SET reply_count=1")
+    assert run_detection(path, anomaly=False).active >= 1
+    assert any(record[3][0]["detector"] == "port_scan" for record in alerts(path))
+
+
 def populate(db, kind):
     start = 1_000_000
     if kind == "port_scan":

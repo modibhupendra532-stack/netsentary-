@@ -105,6 +105,7 @@ class Event:
     dns: dict
     baseline: dict
     names: dict[str, int]
+    reply_only: bool = False
 
 
 def _events(db: sqlite3.Connection, since_ms: int | None = None) -> list[Event]:
@@ -136,6 +137,7 @@ def _events(db: sqlite3.Connection, since_ms: int | None = None) -> list[Event]:
             r["first_seen_ms"], r["src_ip"], r["dst_ip"], r["src_port"], r["dst_port"], r["protocol"],
             r["direction"], r["packet_count"], r["byte_count"], r["tcp_flags"] or 0, _zone(r["dst_ip"]), owner,
             data["network"], data.get("dns") or {}, (data.get("baseline") or {}).get("byte_count") or {}, names,
+            0 < r["reply_count"] == r["packet_count"],
         ))
     return result
 
@@ -233,7 +235,7 @@ def _scan(e: Event, window: list[Event]) -> Finding | None:
     endpoint = (e.src, e.dst)
     strict = [f for f in window if f.direction == e.direction and f.iface == e.iface
               and (f.src, f.dst) == endpoint and f.protocol == "TCP" and f.port
-              and f.flags & 2 and not f.flags & 16 and f.packets <= t["max_probe_packets"]
+              and not f.reply_only and f.flags & 2 and not f.flags & 16 and f.packets <= t["max_probe_packets"]
               and f.size <= t["max_probe_bytes"]]
     reverse_first: dict[tuple, int] = {}
     for f in window:
@@ -242,7 +244,7 @@ def _scan(e: Event, window: list[Event]) -> Finding | None:
             reverse_first[key] = min(reverse_first.get(key, f.first), f.first)
     completed = [f for f in window if f.direction == e.direction and f.iface == e.iface
                  and (f.src, f.dst) == endpoint and f.protocol == "TCP" and f.port
-                 and f.flags & 2 and f.flags & 16 and f.packets <= t["max_connect_packets"]
+                 and not f.reply_only and f.flags & 2 and f.flags & 16 and f.packets <= t["max_connect_packets"]
                  and f.size <= t["max_connect_bytes"]
                  and reverse_first.get((f.dst, f.src, f.port, f.sport), f.first) >= f.first]
     keep = {f.flow for f in strict} | {f.flow for f in completed}
@@ -256,7 +258,7 @@ def _scan(e: Event, window: list[Event]) -> Finding | None:
 
 def _slow_scan(e: Event, db: sqlite3.Connection) -> Finding | None:
     """Count distinct TCP destination ports in SQL over the configured long window."""
-    if e.direction not in ("inbound", "outbound") or e.protocol != "TCP" or not e.port:
+    if e.reply_only or e.direction not in ("inbound", "outbound") or e.protocol != "TCP" or not e.port:
         return None
     thresholds = tuning.current["slow_scan"]
     fast = tuning.current["port_scan"]
@@ -265,6 +267,7 @@ def _slow_scan(e: Event, db: sqlite3.Connection) -> Finding | None:
         """SELECT COUNT(DISTINCT n.dst_port) AS ports,COUNT(*) AS flows
            FROM network_events n
            WHERE n.src_ip=? AND n.dst_ip=? AND n.protocol='TCP' AND n.dst_port IS NOT NULL
+             AND (n.reply_count=0 OR n.reply_count<n.packet_count)
              AND n.last_seen_ms>? AND n.last_seen_ms<=?
              AND NOT EXISTS (
                SELECT 1 FROM temp.fast_scan_windows w
@@ -327,7 +330,7 @@ def _brute(e: Event, window: list[Event]) -> Finding | None:
         return None
     attempts = [f for f in window if f.direction == e.direction and f.iface == e.iface
                 and (f.src, f.dst, f.port) == (e.src, e.dst, e.port) and f.protocol == "TCP"
-                and f.flags & 2 and f.sport and f.size <= t["max_attempt_bytes"]]
+                and not f.reply_only and f.flags & 2 and f.sport and f.size <= t["max_attempt_bytes"]]
     count = len({f.sport for f in attempts})
     if attempts and attempts[-1].fid == e.fid and count >= t["min_attempts"]:
         return _finding("brute_force", e, (e.iface, e.src, e.dst, e.port), attempts, strength=count / t["min_attempts"],
@@ -340,6 +343,7 @@ def _beacon(e: Event, history: deque[Event]) -> Finding | None:
         return None
     t = tuning.current["c2_beaconing"]
     sessions = [f for f in history if f.direction == "outbound" and f.protocol == "TCP" and f.flags & 2
+                and not f.reply_only
                 and (f.iface, f.src, f.dst, f.port, f.owner) == (e.iface, e.src, e.dst, e.port, e.owner)
                 and f.first >= e.end - _history_ms()]
     sessions = sorted(sessions, key=lambda f: (f.first, f.flow))[-(t["min_sessions"] + 2):]
@@ -422,7 +426,7 @@ def _lateral(e: Event, outbound: list[Event], window: list[Event]) -> Finding | 
     for f in outbound:
         reverse = replies.get((f.src, f.dst, f.sport, f.port))
         if (f.zone == "internal" and f.owner and f.protocol == "TCP" and f.port in ADMIN_PORTS
-                and f.flags & 16 and not f.flags & 4 and reverse):
+                and not f.reply_only and f.flags & 16 and not f.flags & 4 and reverse):
             pairs.append((f, reverse))
             if e.fid in (f.fid, reverse.fid):
                 owner = f.owner
@@ -518,14 +522,14 @@ class _ProbeWindow:
     def _tcp_strict(event: Event) -> bool:
         t = tuning.current["port_scan"]
         return (event.direction in ("inbound", "outbound") and event.protocol == "TCP"
-                and bool(event.port) and event.flags & 2 and not event.flags & 16
+                and not event.reply_only and bool(event.port) and event.flags & 2 and not event.flags & 16
                 and event.packets <= t["max_probe_packets"] and event.size <= t["max_probe_bytes"])
 
     @staticmethod
     def _tcp_completed(event: Event) -> bool:
         t = tuning.current["port_scan"]
         return (event.direction in ("inbound", "outbound") and event.protocol == "TCP"
-                and bool(event.port) and event.flags & 2 and event.flags & 16
+                and not event.reply_only and bool(event.port) and event.flags & 2 and event.flags & 16
                 and event.packets <= t["max_connect_packets"] and event.size <= t["max_connect_bytes"])
 
     @staticmethod

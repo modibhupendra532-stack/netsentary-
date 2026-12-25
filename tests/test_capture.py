@@ -1,9 +1,10 @@
 """Offline checks for capture, privacy, flow storage and shutdown."""
 
+import json
 import sqlite3
 import sys
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 from types import SimpleNamespace
 
 import pytest
@@ -191,3 +192,79 @@ def test_phase_zero_upgrade_preserves_rows(tmp_path: Path) -> None:
         assert tuple(db.execute("SELECT direction,packet_count,byte_count FROM traffic_totals").fetchone()) == (
             "unknown", 1, 48
         )
+
+
+def test_parallel_interfaces_aliases_and_duplicate_packets(tmp_path, monkeypatch):
+    path = tmp_path / "multi.db"
+    initialize_database(path)
+    stop, barrier = Event(), Barrier(2, timeout=10)
+    opened = []
+
+    def resolve(name):
+        adapter = "test-wifi" if name == "alias" else name
+
+        def listener(**kwargs):
+            assert not kwargs["promisc"]
+            opened.append(adapter)
+            return SimpleNamespace(name=adapter, closed=False, close=lambda: None)
+
+        return SimpleNamespace(name=adapter, ips={4: ["192.0.2.1"]}, l2listen=lambda: listener)
+
+    def sniff(**kwargs):
+        send = kwargs["prn"]
+        barrier.wait()
+        send(decoded(IP(src="192.0.2.1", dst="192.0.2.2") / TCP(sport=4000, dport=80)))
+        barrier.wait()
+        port = 1001 if kwargs["opened_socket"].name == "test-wifi" else 1002
+        for _ in range(2):
+            send(decoded(IP(src="192.0.2.1", dst="192.0.2.2") / UDP(sport=port, dport=53)))
+        barrier.wait()
+        stop.set()
+
+    monkeypatch.setattr(capture, "_interface", resolve)
+    monkeypatch.setattr(capture, "sniff", sniff)
+    monkeypatch.setattr(capture, "_driver_drops", lambda _: 3)
+    stats = capture.run_capture(CaptureSettings(True, "test-wifi, alias,test-virtual", 12, False), path, stop)
+    assert sorted(opened) == ["test-virtual", "test-wifi"]
+    assert stats.driver_drops == 6 and stats.duplicates == 1
+    assert stats.received_packets == 6 and stats.stored_packets == 5
+    with connect(path) as db:
+        assert tuple(db.execute("SELECT COUNT(*),SUM(packet_count),COUNT(DISTINCT interface) "
+                                "FROM network_events").fetchone()) == (3, 5, 2)
+        reports = [json.loads(row[0]) for row in db.execute(
+            "SELECT detail FROM component_heartbeat WHERE component LIKE 'capture:%'")]
+        assert len(reports) == 2 and sum(report["driver_drops"] for report in reports) == 6
+
+
+def test_link_recovery_separates_sessions_and_refreshes_addresses(tmp_path, monkeypatch):
+    path = tmp_path / "reconnect.db"
+    initialize_database(path)
+    stop, opened = Event(), []
+
+    def open_listener(**kwargs):
+        listener = SimpleNamespace(closed=False)
+        listener.close = lambda: setattr(listener, "closed", True)
+        opened.append(listener)
+        return listener
+
+    def resolve(name):
+        ip = "192.0.2.2" if opened else "192.0.2.1"
+        return SimpleNamespace(name="test-wired", ips={4: [ip]}, l2listen=lambda: open_listener)
+
+    def sniff(**kwargs):
+        kwargs["prn"](decoded(IP(src="192.0.2.1", dst="192.0.2.2") / TCP(flags="S"),
+                              seconds=60 * len(opened)))
+        if len(opened) == 1:
+            raise OSError("lost link")
+        stop.set()
+
+    monkeypatch.setattr(capture, "_interface", resolve)
+    monkeypatch.setattr(capture, "_RETRY_SECONDS", 0.001)
+    monkeypatch.setattr(capture, "sniff", sniff)
+    stats = capture.run_capture(CaptureSettings(True, "test-wired", 10, False), path, stop)
+    assert stats.disconnects == stats.reconnects == 1 and stats.stored_packets == 2
+    assert all(listener.closed for listener in opened)
+    with connect(path) as db:
+        assert [tuple(row) for row in db.execute(
+            "SELECT first_direction,end_reason FROM connection_sessions ORDER BY first_seen_ms"
+        )] == [("outbound", "disconnect"), ("inbound", "capture_stop")]

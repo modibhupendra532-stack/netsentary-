@@ -41,7 +41,9 @@ def _capture(settings: CaptureSettings, path: Path, stop: Event) -> None:
     except CaptureError as exc:
         raise RuntimeError(f"Capture failed: {exc}") from None
     print(f"Capture stopped | stored_packets={stats.stored_packets} "
-          f"queue_drops={stats.queue_drops} malformed_packets={stats.malformed_packets}")
+          f"queue_drops={stats.queue_drops} malformed_packets={stats.malformed_packets} "
+          f"driver_drops={stats.driver_drops} duplicates={stats.duplicates} "
+          f"disconnects={stats.disconnects} reconnects={stats.reconnects}")
 
 
 def _host(settings: HostSettings, path: Path, stop: Event) -> None:
@@ -174,7 +176,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="Path to a NetSentry YAML configuration")
     parser.add_argument("--capture", action="store_true", help="Start live network capture")
-    parser.add_argument("--interface", help="Capture on this Scapy adapter (implies --capture)")
+    parser.add_argument("--interface", action="append",
+                        help="Scapy adapter name. Repeat for simultaneous capture (implies --capture)")
     parser.add_argument("--live", action="store_true", help="Raise rule alerts while capture runs (implies --capture)")
     parser.add_argument("--collect", action="store_true", help="Run network capture and host telemetry only")
     parser.add_argument("--analyze", action="store_true", help="Run live correlation, features, detection and risk only")
@@ -189,6 +192,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--prevention", choices=("decide", "watch", "audit", "approve", "deny", "execute", "rollback"))
     parser.add_argument("--request-id", type=int, help="Root prevention request ID from the audit trail")
     args = parser.parse_args(argv)
+    if args.interface:
+        args.interface = ",".join(args.interface)
     if args.health and any((args.capture, args.interface, args.live, args.collect, args.analyze, args.host,
                             args.correlate, args.features, args.detect, args.forecast, args.forecast_labels,
                             args.risk, args.prevention, args.request_id)):
@@ -296,7 +301,8 @@ def main() -> int:
             if not reports:
                 print("No component heartbeats recorded.")
             for item in reports:
-                print(f"{item.component} | age={item.age_seconds:.1f}s | {item.status}")
+                detail = f" | {item.detail}" if item.component.startswith("capture:") and item.detail else ""
+                print(f"{item.component} | age={item.age_seconds:.1f}s | {item.status}{detail}")
             return 0
         removed = purge_expired(settings.database.path)
     except (SettingsError, tuning.TuningError, OSError, sqlite3.Error) as exc:

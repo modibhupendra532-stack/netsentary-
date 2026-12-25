@@ -28,11 +28,22 @@ python run_netsentry.py --capture --interface "Ethernet"
 
 Use the adapter's Scapy name in place of `Ethernet`. A null interface selects Scapy's default. Set `capture.enabled` to true to capture on startup. Press Ctrl+C to close the listener, commit queued observations and print the counters.
 
+Repeat `--interface` for simultaneous capture. For example, on a monitored laptop with Wi-Fi and a virtual network adapter, run
+
+```powershell
+python run_netsentry.py --collect --interface "Wi-Fi" --interface "Ethernet 2"
+python run_netsentry.py --health
+```
+
+Run the health command in a second terminal. For configured capture, `capture.interface` accepts a comma-separated string. The collector resolves aliases once, refreshes local addresses and retries disconnected links independently. Each adapter has its own bounded queue and transport state. Health rows named `capture:<adapter>` include link state, received and stored packets, ignored non-IP frames, suspected duplicates, malformed input, queue overflow, reconnects and kernel drops. A null driver drop count means unavailable.
+
 Each SQLite row represents one direction of a five-tuple per host, interface and UTC minute. Timestamps are epoch milliseconds. Byte counts use observed on-wire lengths when available. TCP flags are combined across packets. Direction is relative to the interface IPs and can be inbound, outbound, local or unknown. Process ID stays NULL until process attribution exists.
 
 Scapy decodes frames in memory. Only selected fields enter the queue. DNS questions and visible TLS ClientHello server names are normalized. HTTP/1 request paths keep common static route segments and redact other segments. Query strings and fragments are discarded. Encrypted or split application headers can leave fields NULL. A row keeps the last available DNS, HTTP and TLS metadata in capture order.
 
-The writer commits batches while capture runs. A full queue drops the newest observation and counts it. The configured capacity is 4096 by default, with an upper limit of 5000. The shutdown counters cover application queue drops and malformed packets; the adapter may also drop frames before Scapy receives them.
+The writer commits batches while capture runs. A full queue drops the newest observation and counts it. The configured capacity is 4096 by default, with an upper limit of 5000 per adapter.
+
+Live capture also updates `connection_sessions` in the same transaction. A session spans minute boundaries. Check `initiator_basis` before treating the first endpoint as the initiator. TCP uses the opening SYN, UDP uses first-observed direction, and midstream TCP remains unknown. Duration measures first through last observed packet. The end reason distinguishes transport closure from a timeout or interrupted observation. See [Part 3 verification and limits](docs/PART3_CAPTURE.md).
 
 Run `python -m pytest tests/test_capture.py -q` for offline checks. For a live check, ping the VM gateway during capture, then stop with Ctrl+C. The following read-only query shows recent flows.
 
@@ -250,6 +261,7 @@ From the project root, initialize SQLite with `python run_netsentry.py`. Start t
 | `/api/health` | Database readiness and latest recorded flow time |
 | `/api/dashboard/live` or `/api/dashboard` | Overview metrics, ten latest flows, latest active alert and current primary forecast |
 | `/api/events`, `/api/events/{event_id}` | Flow metadata and matched process identity when known |
+| `/api/connections` | Recent TCP and UDP sessions, observed direction, handshake, duration, direction counts and ending |
 | `/api/alerts`, `/api/alerts/{alert_id}` | Alert severity, explanation and evidence. The list accepts `state=active`, `withdrawn` or `all` |
 | `/api/forecasts` | Recorded predictions, optionally filtered by `kind=next_event` or `horizon_risk` |
 | `/api/forecasts/next-event`, `/api/forecasts/horizon` | Latest next-event prediction (optional `host_id`) and unexpired horizon forecasts |
