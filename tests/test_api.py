@@ -200,6 +200,23 @@ def dashboard_config(path, monkeypatch):
     return path
 
 
+def test_alert_investigation_shows_evidence_and_supporting_flows(dashboard_config):
+    from streamlit.testing.v1 import AppTest
+    from netsentry.detect import run_detection
+    from tests.test_detect import populate
+
+    with connect(dashboard_config) as db:
+        populate(db, "port_scan")
+    assert run_detection(dashboard_config, anomaly=False).active == 1
+    app = AppTest.from_string(
+        "from netsentry import dashboard\ndashboard.alerts(dashboard.load_settings())",
+        default_timeout=25).run()
+    assert not app.exception and not app.error
+    assert any("confidence" in caption.value for caption in app.caption)
+    assert len(app.dataframe[1].value) == 14
+    assert "Replies" in app.dataframe[1].value.columns
+
+
 def test_dashboard_home_updates_latest_ten(dashboard_config):
     """Exercise Home, its bounded table and chart across a committed database change."""
     from streamlit.testing.v1 import AppTest

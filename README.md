@@ -118,24 +118,24 @@ Live feature passes read the configured network window and seed baselines/sequen
 
 Run `python run_netsentry.py --detect` on saved vectors, or add `--features` to refresh them first. During capture, detection runs after the queues drain. `detection.enabled` opts in at startup. The independent `rules_enabled` and `anomaly_model_enabled` switches select the engines.
 
-Evidence records feature and flow IDs, measurements and thresholds. PID and process creation time distinguish process identities. Legitimate administration, backups and scheduled connections can resemble these patterns.
+Evidence records feature and flow IDs, measurements and thresholds. In **Alerts**, select **Inspect alert** and open **Investigate supporting flows**. Compare the adapter, time, ports, direction, packet and reply counts with the expected application activity. Use the listed IDs in Live Events to inspect process identity. The rule confidence grade describes support for a traffic pattern. It is separate from risk scoring and does not estimate the probability of an attack. See [Part 4 verification and investigation](./docs/PART4_DETECTION.md).
 
 | Rule | Required direction | Meaning |
 |---|---|---|
-| `port_scan` | inbound or outbound | Short SYN flows reach many ports on one peer. |
-| `slow_scan` | inbound or outbound | One source reaches many TCP destination ports per destination over 24 hours. |
-| `udp_scan` | inbound or outbound | Small UDP datagrams reach many ports on one peer. |
-| `brute_force` | inbound or outbound | Many connections hit one login service on one peer. |
-| `c2_beaconing` | outbound | One process opens small external connections at regular intervals. |
-| `dns_tunneling` | outbound | Many distinct, long DNS labels share one parent domain. |
-| `data_exfiltration` | outbound | External upload volume exceeds the host baseline and return traffic. |
-| `lateral_movement` | outbound or reverse-confirmed inbound | Administrative traffic reaches several internal peers under one process. |
+| `port_scan` | inbound or outbound | Short SYN flows reach 12 ports, or at least 3 ports each receive single SYNs from 10 distinct source ports. |
+| `slow_scan` | inbound or outbound | One endpoint pair reaches many TCP destination ports over 24 hours with evidence of initiation. |
+| `udp_scan` | inbound or outbound | Small UDP datagrams reach many ports after excluding observed responses. |
+| `brute_force` | inbound or outbound | Repeated connections to one login service. Short inbound ACK exchanges can also contribute when the opening was missed. |
+| `c2_beaconing` | outbound | One process opens small external connections at regular intervals. Recognized health requests lower confidence. |
+| `dns_tunneling` | outbound | Distinct high-entropy labels account for a large share of questions to a parent domain. |
+| `data_exfiltration` | outbound | Uploads grouped by peer, protocol and observed process exceed baseline and matched response volume. |
+| `lateral_movement` | outbound or reverse-confirmed inbound | One process exchanges administrative traffic with several internal peers. Conflicting process identities invalidate a pair. |
 
 Isolation Forest uses at least 64 prior eligible vectors per host. Training and calibration precede the scored window. A model alert needs two disjoint outlying windows with substantial increases in multiple measurements. Cold-start or incomplete vectors can remain unscored. The learned baseline can contain previously undetected abnormal activity.
 
 Replay preserves alert IDs and groups repeat findings by scope over five minutes. Superseded detector alerts retain their evidence with a withdrawn status. To inspect active detection alerts, filter `alerts` by `json_extract(evidence_json,'$[0].source')='netsentry.detect.v1'` and `json_extract(evidence_json,'$[0].state')='active'`.
 
-The slow-scan defaults (24-hour window, 30 distinct ports, six-hour cooldown) are hand-set heuristics, not thresholds derived from measured data. Slow scans use SQL over retained flow metadata; TCP probe flows in the active fast `port_scan` alert's evidence window are excluded.
+The slow-scan defaults (24-hour window, 30 distinct ports, six-hour cooldown) remain hand-set heuristics. The detector advances an ordered window per host, adapter, direction and endpoint pair. It excludes return traffic and fast-scan intervals. Live detection and replay use detector-specific scopes for cooldown. Escalation preserves the initial anchor and records the latest stronger observation in `latest_window_ms`.
 
 ## Known limitations
 

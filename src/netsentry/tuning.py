@@ -12,12 +12,14 @@ DEFAULTS: dict[str, dict] = {
     "general": {"cooldown_seconds": 300, "history_seconds": 900},
     "session": {"idle_gap_seconds": 1800},
     "port_scan": {"min_ports": 12, "max_probe_packets": 4, "max_probe_bytes": 512,
+                  "min_repeated_ports": 3, "min_sources_per_port": 10,
                   "max_connect_packets": 8, "max_connect_bytes": 4096, "base_score": 72, "max_score": 95},
     "slow_scan": {"window_seconds": 86400, "min_distinct_ports": 30, "cooldown_seconds": 21600,
                   "base_score": 48, "max_score": 65},
     "udp_scan": {"min_ports": 12, "max_probe_packets": 4, "max_probe_bytes": 512,
                  "base_score": 60, "max_score": 90},
     "brute_force": {"min_attempts": 15, "max_attempt_bytes": 8192, "base_score": 74, "max_score": 95,
+                    "min_exchange_packets": 3, "max_exchange_ms": 30000,
                     "service_ports": [21, 22, 23, 25, 110, 143, 445, 1433, 3306, 3389, 5432, 5900, 5985, 5986]},
     "c2_beaconing": {"min_sessions": 6, "min_interval_ms": 5000, "max_interval_ms": 180000,
                      "max_interval_cv": 0.12, "max_session_bytes": 2048, "base_score": 72, "max_score": 92},
@@ -52,6 +54,9 @@ def merged(overrides: dict | None) -> dict[str, dict]:
                 continue
             if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
                 raise TuningError(f"'{section}.{key}' must be a positive number")
+            if key in {"min_sessions", "min_repeated_ports", "min_sources_per_port"} and (
+                    type(value) is not int or value < 2):
+                raise TuningError(f"'{section}.{key}' must be an integer of at least two")
             result[section][key] = value
     for section, values in result.items():
         if "base_score" in values:

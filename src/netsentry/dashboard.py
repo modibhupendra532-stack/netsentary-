@@ -213,6 +213,27 @@ def alerts(settings: Settings) -> None:
         by_id = {r.id:r for r in records}
         record = by_id[st.selectbox("Inspect alert",list(by_id))]
         st.text(record.explanation)
+        head = record.evidence[0] if record.evidence else {}
+        if head.get("rule_confidence") in ("low", "moderate", "high"):
+            st.caption(f"Rule evidence · {head['rule_confidence']} confidence · "
+                       f"{head.get('supporting_flow_count', 0)} supporting flows")
+            st.text(head.get("review", "Review the supporting flows."))
+            if head.get("latest_window_ms"):
+                st.caption(f"Latest escalation (UTC) · {utc(head['latest_window_ms'])}")
+            ids = [i for i in head.get("supporting_flow_ids", []) if type(i) is int and i > 0][-16:]
+            if ids:
+                with st.expander("Investigate supporting flows"):
+                    rows = query(settings.database.path, """
+                        SELECT id,last_seen_ms,interface,direction,protocol,src_port,dst_port,
+                               packet_count,reply_count,byte_count,tcp_flags
+                        FROM network_events WHERE id IN (""" + ",".join("?" for _ in ids) +
+                        ") ORDER BY last_seen_ms,id", tuple(ids))
+                    table(rows, {"id":"Flow", "last_seen_ms":"Seen (UTC)", "interface":"Adapter",
+                          "direction":"Direction", "protocol":"Protocol", "src_port":"From port",
+                          "dst_port":"To port", "packet_count":"Packets", "reply_count":"Replies",
+                          "byte_count":"Bytes", "tcp_flags":"TCP flags"}, "Supporting flows have expired.")
+                    st.caption("Compare direction and replies with the application schedule. "
+                               "Check the flow IDs in Live Events before classifying the alert.")
         with st.expander("Evidence"):
             st.json(record.evidence)
 
