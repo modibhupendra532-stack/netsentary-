@@ -208,6 +208,21 @@ CREATE INDEX IF NOT EXISTS ix_process_observed ON process_events(observed_at_ms)
 CREATE INDEX IF NOT EXISTS ix_process_identity
     ON process_events(host_id, pid, process_start_ms, observed_at_ms);
 
+CREATE TABLE IF NOT EXISTS process_lifecycle (
+    id INTEGER PRIMARY KEY,
+    host_id TEXT NOT NULL,
+    observed_at_ms INTEGER NOT NULL,
+    pid INTEGER NOT NULL,
+    process_start_ms INTEGER NOT NULL,
+    event_type TEXT NOT NULL CHECK(event_type IN ('baseline','created','discovered','terminated')),
+    parent_pid INTEGER,
+    parent_start_ms INTEGER,
+    process_name TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_lifecycle_time ON process_lifecycle(observed_at_ms);
+CREATE INDEX IF NOT EXISTS ix_lifecycle_identity
+    ON process_lifecycle(host_id, pid, process_start_ms, event_type, observed_at_ms);
+
 CREATE TABLE IF NOT EXISTS host_network_counters (
     id INTEGER PRIMARY KEY,
     host_id TEXT NOT NULL,
@@ -334,6 +349,10 @@ def initialize_database(path: Path | str) -> None:
         setup.close()
     with connect(database_path) as connection:
         connection.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+        decisions = {row["name"] for row in connection.execute("PRAGMA table_info(correlated_events)")}
+        for name, default in (("match_reason", "legacy"), ("identity_confidence", "unknown")):
+            if name not in decisions:
+                connection.execute(f"ALTER TABLE correlated_events ADD COLUMN {name} TEXT NOT NULL DEFAULT '{default}'")
         forecast_columns = {row["name"] for row in connection.execute("PRAGMA table_info(forecasts)")}
         if "details_json" not in forecast_columns:
             connection.execute("""ALTER TABLE forecasts ADD COLUMN details_json TEXT

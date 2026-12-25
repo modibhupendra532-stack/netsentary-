@@ -57,6 +57,7 @@ def _host(settings: HostSettings, path: Path, stop: Event) -> None:
     except HostError as exc:
         raise RuntimeError(f"Host telemetry failed: {exc}") from None
     print(f"Host stopped | polls={stats.polls} processes={stats.processes} sockets={stats.sockets} "
+          f"discovery_polls={stats.discovery_polls} lifecycle_events={stats.lifecycle_events} "
           f"network_counters={stats.counters} queue_drops={stats.queue_drops} "
           f"restricted={stats.restricted} vanished={stats.vanished} read_errors={stats.read_errors}")
 
@@ -72,6 +73,9 @@ def _reconcile(settings: Settings, *, features: bool = False) -> int:
         return 1
     print(f"Correlation | matched={stats.matched} unresolved={stats.unresolved} "
           f"inserted={stats.inserted} updated={stats.updated} sequences={count} length={length}")
+    rate = "n/a" if stats.match_percent is None else f"{stats.match_percent:.2f}%"
+    print(f"Attribution | eligible={stats.eligible} matched_of_eligible={rate} "
+          + " ".join(f"{reason}={count}" for reason, count in sorted(stats.reasons.items())))
     if features:
         try:
             vectors = build_feature_vectors(path, correlation_seconds=settings.correlation.window_seconds)

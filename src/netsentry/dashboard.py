@@ -20,6 +20,7 @@ if not __package__:
     if source_root not in sys.path:
         sys.path.insert(0, source_root)
 
+from netsentry import attribution
 from netsentry.database import connect
 from netsentry.settings import Settings, SettingsError, load_settings
 
@@ -81,7 +82,8 @@ def table(rows: Sequence[dict], fields: dict[str, str], empty: str) -> None:
 
 EVENT_FIELDS = {"id":"ID", "last_seen_ms":"Seen (UTC)", "direction":"Direction", "src_ip":"Source IP",
                 "src_port":"Source port", "dst_ip":"Destination IP", "dst_port":"Destination port",
-                "protocol":"Protocol", "process_name":"Process", "packet_count":"Packets"}
+                "protocol":"Protocol", "process_name":"Process", "packet_count":"Packets",
+                "match_reason":"Attribution", "identity_confidence":"Identity confidence"}
 
 
 def update_samples(samples: list[CounterSample], stamp: int, counts: tuple[int, ...]) -> list[CounterSample]:
@@ -268,16 +270,71 @@ def forecasts(settings: Settings) -> None:
 
 def processes(settings: Settings) -> None:
     """Explore recorded process identities and their sampled socket observations."""
-    mode = st.radio("Process view",["Processes","Sockets"],horizontal=True)
+    mode = st.radio("Process view",["Processes","Sockets","Attribution","Applications",
+                                    "Process traffic","Lifecycle"],horizontal=True)
+    path = settings.database.path
+    if mode == "Attribution":
+        with connect(path, read_only=True) as db:
+            report = attribution.coverage(db)
+            health = attribution.sample_health(db, time_ns()//1_000_000, settings.host_collection.interval_seconds)
+        status = " · ".join(f"{name} {state}" for name, state in health.items())
+        if any(state != "fresh" for state in health.values()):
+            st.warning(status + ". Check host collection and permissions.")
+        else:
+            st.caption(status)
+        a,b,c = st.columns(3)
+        a.metric("Eligible flows",f"{report['eligible']:,}")
+        b.metric("Matched",f"{report['matched']:,}")
+        c.metric("Match rate","—" if report["percent"] is None else f"{report['percent']:.2f}%")
+        st.caption("Eligible flows have TCP or UDP endpoints, direction and any required IPv6 scope. "
+                   "Missing samples count against coverage. Pending and legacy decisions await replay.")
+        table(report["reasons"],{"reason":"Decision","confidence":"Identity confidence","flows":"Flows",
+                                 "bytes":"Wire bytes"},"No flows recorded.")
+        return
     search_col, page_col = st.columns([4, 1])
     term = search_col.text_input("Search host, PID or process name",key="process_search").strip().lower()
     with page_col:
-        skip = offset("process")
+        skip = offset("process_" + mode)
+    if mode in ("Applications","Process traffic"):
+        by_process = mode == "Process traffic"
+        with connect(path, read_only=True) as db:
+            rows = attribution.traffic(db, by_process=by_process, term=term, limit=PAGE_SIZE, offset=skip)
+        fields = {"host_id":"Host","process_name":"Application","ownership":"Attribution"}
+        if by_process:
+            fields.update(pid="PID",process_start_ms="Started (UTC)")
+        fields.update(upload="Upload (B)",download="Download (B)",local_bytes="Local (B)",
+                      other_bytes="Unknown direction (B)",packets="Packets",flows="Flows",last_ms="Last (UTC)")
+        st.caption("All recorded wire bytes, including headers and retransmissions. "
+                   "Application totals combine same-name processes on each host.")
+        table(rows,fields,"No matching flows.")
+        return
     search = """instr(lower(host_id || ' ' || COALESCE(pid,'') || ' ' || COALESCE(process_name,'')),?)>0"""
+    if mode == "Lifecycle":
+        rows = query(path,"SELECT * FROM process_lifecycle WHERE " + search +
+                     " ORDER BY observed_at_ms DESC,id DESC LIMIT ? OFFSET ?",(term,PAGE_SIZE,skip))
+        fields = {"id":"Event","observed_at_ms":"Observed (UTC)","event_type":"Transition",
+                  "host_id":"Host","pid":"PID","process_name":"Process","process_start_ms":"Started (UTC)",
+                  "parent_pid":"Parent PID","parent_start_ms":"Parent started (UTC)"}
+        st.caption("Termination time is the first observed absence or replacement. Baseline marks existing processes.")
+        table(rows,fields,"No matching lifecycle observations.")
+        if rows:
+            event = st.selectbox("Trace parents from event",[r["id"] for r in rows])
+            with connect(path, read_only=True) as db:
+                chain = attribution.ancestry(db,event)
+            table(chain,{"pid":"PID","process_name":"Child to root","process_start_ms":"Started (UTC)"},
+                  "No retained ancestry.")
+        return
     if mode == "Processes":
-        sql = """WITH ranked AS (SELECT *,row_number() OVER (PARTITION BY host_id,pid,process_start_ms
-            ORDER BY observed_at_ms DESC,id DESC) AS position FROM process_events WHERE protocol IS NULL)
-            SELECT * FROM ranked WHERE position=1 AND """ + search
+        # Scan the covering identity index, then seek one process sample per identity.
+        # IS retains hosts with a restricted PID or birth time.
+        sql = """WITH identities AS (
+                SELECT DISTINCT host_id,pid,process_start_ms FROM process_events
+            ), latest AS (
+                SELECT p.* FROM identities i JOIN process_events p ON p.id=(
+                    SELECT id FROM process_events WHERE host_id=i.host_id AND pid IS i.pid
+                    AND process_start_ms IS i.process_start_ms AND protocol IS NULL
+                    ORDER BY observed_at_ms DESC,id DESC LIMIT 1)
+            ) SELECT * FROM latest WHERE """ + search
         fields = {"observed_at_ms":"Sampled (UTC)","host_id":"Host","pid":"PID","process_name":"Process",
                   "parent_pid":"Parent PID","cpu_percent":"CPU %","rss_bytes":"Memory (bytes)","executable_path":"Executable"}
     else:

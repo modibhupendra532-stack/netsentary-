@@ -58,6 +58,11 @@ class CaptureSettings:
 class HostSettings:
     enabled: bool
     interval_seconds: int
+    discovery_interval_ms: int = field(default_factory=lambda: 500)
+
+    def __post_init__(self) -> None:
+        if type(self.discovery_interval_ms) is not int or not 100 <= self.discovery_interval_ms <= 60_000:
+            raise SettingsError("'host_collection.discovery_interval_ms' must be between 100 and 60000")
 
 
 @dataclass(frozen=True)

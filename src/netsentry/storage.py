@@ -185,7 +185,19 @@ class NetworkCounters(NamedTuple):
     packets_recv: int
 
 
-HostEvent = ProcessEvent | NetworkCounters
+class ProcessLifecycle(NamedTuple):
+    """An observed transition with the parent identity if independently verified."""
+
+    observed_at_ms: int
+    pid: int
+    process_start_ms: int
+    event_type: str
+    parent_pid: int | None
+    parent_start_ms: int | None
+    process_name: str | None
+
+
+HostEvent = ProcessEvent | NetworkCounters | ProcessLifecycle
 
 
 def store_host_events(connection: sqlite3.Connection, host_id: str, batch: Sequence[HostEvent]) -> None:
@@ -193,7 +205,8 @@ def store_host_events(connection: sqlite3.Connection, host_id: str, batch: Seque
     started = inserted = monotonic()
     with write_transaction(connection):
         started = monotonic()  # The lock is ours now, so waiting for it is not counted below.
-        for model, table in ((ProcessEvent, "process_events"), (NetworkCounters, "host_network_counters")):
+        for model, table in ((ProcessEvent, "process_events"), (NetworkCounters, "host_network_counters"),
+                             (ProcessLifecycle, "process_lifecycle")):
             columns = ", ".join(("host_id", *model._fields))
             placeholders = ", ".join("?" for _ in range(len(model._fields) + 1))
             rows = [(host_id, *event) for event in batch if isinstance(event, model)]

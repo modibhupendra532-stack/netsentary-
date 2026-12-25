@@ -47,6 +47,9 @@ class Event(BaseModel):
     tls_sni: str | None
     pid: int | None
     process_name: str | None
+    process_start_ms: int | None = None
+    match_reason: str = "pending"
+    identity_confidence: str = "none"
 
 
 class Connection(BaseModel):
@@ -149,7 +152,8 @@ class Dashboard(BaseModel):
 
 _EVENTS = """SELECT n.id,n.host_id,n.interface,n.first_seen_ms,n.last_seen_ms,n.src_ip,n.src_port,
     n.dst_ip,n.dst_port,n.protocol,n.direction,n.packet_count,n.reply_count,n.byte_count,n.tcp_flags,n.dns_query,
-    n.http_method,n.http_path,n.tls_sni,COALESCE(p.pid,n.process_id) AS pid,p.process_name
+    n.http_method,n.http_path,n.tls_sni,p.pid,p.process_name,p.process_start_ms,
+    COALESCE(c.match_reason,'pending') AS match_reason,COALESCE(c.identity_confidence,'none') AS identity_confidence
     FROM network_events n LEFT JOIN correlated_events c ON c.id=(
         SELECT MIN(other.id) FROM correlated_events other WHERE other.network_event_id=n.id)
     LEFT JOIN process_events p ON p.id=c.process_event_id"""

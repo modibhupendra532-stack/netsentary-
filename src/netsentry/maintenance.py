@@ -148,6 +148,11 @@ def purge_expired(database_path: Path | str, *, now_ms: int | None = None) -> di
             LIMIT ?
         )
     """, cutoff_ms)
+    deleted["process_lifecycle"] = _drain(database_path, """
+        DELETE FROM process_lifecycle WHERE id IN (
+            SELECT id FROM process_lifecycle WHERE observed_at_ms < ? LIMIT ?
+        )
+    """, cutoff_ms)
     deleted["host_network_counters"] = _drain(database_path, """
         DELETE FROM host_network_counters WHERE id IN (
             SELECT id FROM host_network_counters WHERE observed_at_ms < ? LIMIT ?

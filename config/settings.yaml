@@ -16,6 +16,8 @@ capture:
 host_collection:
   enabled: false
   interval_seconds: 3
+  # Check new PIDs and connected sockets between full snapshots.
+  discovery_interval_ms: 500
 
 correlation:
   window_seconds: 5

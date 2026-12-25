@@ -64,7 +64,9 @@ python run_netsentry.py --host
 
 Set `host_collection.enabled` to true to enable polling on startup. The default interval is three seconds, configured by `host_collection.interval_seconds`. To collect both host and network metadata, use `--host --capture`. Ctrl+C drains the queues and prints the committed event counts.
 
-Each poll records process identity, executable path, account, RSS and CPU usage when available. CPU percentage uses two samples of the same PID and start time, so a new process initially has NULL CPU. Observations of Internet sockets include protocol, state and available endpoints. Restricted fields and unknown socket owners remain NULL. Host-wide network counters record cumulative bytes and packets sent and received. The collector reads only the listed metadata. Its queue holds up to 5,000 events and counts observations dropped on overflow.
+Each cycle records process identity, executable path, RSS and CPU usage when available. The collector leaves the legacy account column empty. CPU percentage uses two samples of the same PID and start time, so a new process initially has NULL CPU. Socket observations include protocol, state and available endpoints. Restricted fields and unknown socket owners remain NULL. Host-wide network counters record cumulative bytes and packets sent and received. The queue holds up to 50,000 events and counts observations dropped on overflow.
+
+Between regular polls, `host_collection.discovery_interval_ms` targets a 500 ms check for new processes and connected sockets. CPU and memory checks are spread across the cycle. In **Processes**, open **Lifecycle** to trace a process to its verified parents. **Applications** and **Process traffic** show directional byte totals. **Attribution** shows coverage, reasons for unresolved flows and freshness of process and socket samples. See [Part 5 verification and limitations](./docs/PART5_ATTRIBUTION.md).
 
 ## Split live collection and analysis
 
@@ -185,8 +187,9 @@ The first command measures correlation, feature generation, the configured detec
 | `traffic_totals` | Trigger-maintained directional packet and byte totals for the dashboard |
 | `flow_dns_domains` | Normalized DNS question names and observation counts per flow |
 | `process_events` | Process samples (NULL protocol) and TCP/UDP socket observations |
+| `process_lifecycle` | Observed births, baseline identities, later discoveries, inferred exits and verified parent links |
 | `host_network_counters` | Per-poll host-wide network I/O counters |
-| `correlated_events` | Link a flow with a process observation when available |
+| `correlated_events` | Flow owner when supported, decision reason and identity confidence |
 | `feature_vectors` | Features for an observation window |
 | `forecasts` | Next-event and horizon-risk outputs |
 | `alerts` | Detection evidence and severity |

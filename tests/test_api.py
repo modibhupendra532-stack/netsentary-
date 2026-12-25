@@ -100,6 +100,7 @@ async def test_event_paging_process_and_dashboard_counters(client, path):
         db.execute("INSERT INTO correlated_events(network_event_id,observed_at_ms) VALUES(2,?)", (NOW-1000,))
     result = (await client.get("/api/events", params={"limit":1,"offset":1})).json()
     assert len(result) == 1 and (result[0]["id"],result[0]["pid"],result[0]["process_name"]) == (2,42,"browser")
+    assert (result[0]["match_reason"], result[0]["identity_confidence"]) == ("legacy", "unknown")
     assert (await client.get("/api/events/2")).json() == result[0]
     dash = (await client.get("/api/dashboard/live")).json()
     assert (dash["total_flow_buckets"],dash["total_packets"],dash["total_bytes"]) == (3,12,1200)
@@ -198,6 +199,34 @@ def dashboard_config(path, monkeypatch):
     config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
     monkeypatch.setenv("NETSENTRY_CONFIG", str(config_path))
     return path
+
+
+def test_process_reports_and_tree(dashboard_config):
+    """Exercise each attribution tab against persisted data through Streamlit."""
+    from streamlit.testing.v1 import AppTest
+    from netsentry.correlate import correlate_events
+    from netsentry.storage import ProcessEvent, ProcessLifecycle, store_host_events
+
+    with connect(dashboard_config) as db:
+        add_event(db, "test", NOW)
+        store_host_events(db, "test", [ProcessLifecycle(NOW, 2, 400, "created", 1, 100, "child"),
+                                       ProcessLifecycle(NOW, 1, 100, "baseline", None, None, "root"),
+                                       ProcessEvent(NOW, 2, 400, process_name="old"),
+                                       ProcessEvent(NOW, 2, 400, process_name="child"),
+                                       ProcessEvent(NOW+1, 2, 400, protocol="TCP"),
+                                       ProcessEvent(NOW-1, 3, None, process_name="restricted")])
+    correlate_events(dashboard_config, 5)
+    app = AppTest.from_string(
+        "from netsentry import dashboard\ndashboard.processes(dashboard.load_settings())",
+        default_timeout=25).run()
+    assert app.dataframe[0].value["Process"].tolist() == ["child", "restricted"]
+    for mode in ("Attribution", "Applications", "Process traffic", "Lifecycle"):
+        app.radio[0].set_value(mode).run()
+        assert not app.exception and not app.error and app.dataframe
+        if mode == "Attribution":
+            assert app.warning and app.metric[2].value == "0.00%"
+    app.selectbox[0].set_value(1).run()
+    assert app.dataframe[1].value["PID"].tolist() == [2, 1]
 
 
 def test_alert_investigation_shows_evidence_and_supporting_flows(dashboard_config):
