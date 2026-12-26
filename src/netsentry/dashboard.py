@@ -20,7 +20,7 @@ if not __package__:
     if source_root not in sys.path:
         sys.path.insert(0, source_root)
 
-from netsentry import attribution, datasets, endpoint, memory
+from netsentry import attribution, datasets, endpoint, memory, statistical
 from netsentry import learning
 from netsentry.database import connect
 from netsentry.settings import Settings, SettingsError, load_settings
@@ -460,6 +460,42 @@ def endpoint_view(settings: Settings) -> None:
           "cursor":"Record cursor","resets":"Resets","skipped":"Skipped observations"},"Waiting for a poll.")
 
 
+def statistical_view(settings: Settings) -> None:
+    """Present observed trends separately from deviations against trusted history."""
+    path = learning.location(settings)
+    scope = st.selectbox("Activity", statistical.SCOPES, format_func=str.title)
+    factor = st.selectbox("Threshold multiplier for this view", statistical.FACTORS)
+    result = statistical.report(path, scope, factor=factor)
+    if scope != "network" and result["status"] == "ok":
+        chosen = st.selectbox("Active identity", result["entities"])
+        if chosen != result["subject"]:
+            result = statistical.report(path, scope, chosen, factor=factor)
+    if result["status"] != "ok":
+        st.info({"waiting":"Waiting for finalized Learning Mode observations.",
+                 "incomplete":"The latest minute is incomplete, excluded or awaiting a summary.",
+                 "unattributed":"No matching identity in the latest minute."}[result["status"]])
+        return
+    st.caption(f"Last finalized minute · {utc(result['minute'])} UTC · Review only. "
+               "Confidence describes the statistical evidence for change.")
+    if time_ns() // 1_000_000 - result["minute"] > 3*learning.MINUTE:
+        st.warning("Telemetry is stale. Check collector health.")
+    metrics = [dict(metric=name, **row) for name, row in result["metrics"].items()]
+    if metrics[0]["reference"] < statistical.MIN_HISTORY:
+        st.info(f"Waiting for {statistical.MIN_HISTORY} prior trusted minutes. Trends remain descriptive.")
+    st.subheader("Current activity")
+    table(metrics, {"metric":"Measure", "value":"Latest", "rolling_mean":"Rolling mean",
+                    "window":"Minutes", "slope":"Slope / min", "change":"Change",
+                    "confidence":"Confidence"}, "")
+    st.subheader("Reference and accumulated change")
+    st.caption("Bounds adapt to the trusted history. Hourly references use the same UTC hour on multiple days.")
+    table(metrics, {"metric":"Measure", "reference":"Trusted", "seasonal":"Hourly", "expected":"Typical",
+                    "lower":"Lower", "upper":"Upper", "z":"Log z", "ewma":"EWMA",
+                    "cusum_up":"CUSUM +", "cusum_down":"CUSUM −"}, "")
+    st.subheader("Flagged minutes in the last hour")
+    table(result["signals"][::-1], {"minute_ms":"Time (UTC)", "metric":"Measure", "change":"Change",
+                                   "z":"Log z", "confidence":"Confidence"}, "No statistical flags available.")
+
+
 def memory_view(settings: Settings) -> None:
     """Show observed activity separately from the earlier reviewed reference period."""
     path = learning.location(settings)
@@ -600,6 +636,7 @@ PAGES = (
     ("Learning","learning","school",learning_view),
     ("Endpoint","endpoint","devices",endpoint_view),
     ("Memory","memory","history",memory_view),
+    ("Statistics","statistics","monitoring",statistical_view),
     ("Datasets","datasets","dataset",dataset_view),
     ("System Health","system-health","monitor_heart",health),
 )
@@ -609,7 +646,8 @@ def make_page(title: str, slug: str, icon: str, view: Callable[[Settings],None],
     """Register a callable page so deep links and sidebar navigation share the same renderer."""
     def render() -> None:
         st.title("Live overview" if title == "Home" else title)
-        live(view, settings, settings.dashboard.refresh_seconds)
+        seconds = settings.dashboard.refresh_seconds
+        live(view, settings, max(30, seconds) if view is statistical_view else seconds)
         if title == "Home":
             live(latest_flows, settings, 2)
     return st.Page(render,title=title,icon=f":material/{icon}:",url_path=slug,default=title=="Home")
