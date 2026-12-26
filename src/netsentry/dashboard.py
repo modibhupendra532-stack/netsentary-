@@ -20,7 +20,7 @@ if not __package__:
     if source_root not in sys.path:
         sys.path.insert(0, source_root)
 
-from netsentry import attribution, datasets, memory
+from netsentry import attribution, datasets, endpoint, memory
 from netsentry import learning
 from netsentry.database import connect
 from netsentry.settings import Settings, SettingsError, load_settings
@@ -433,6 +433,33 @@ def learning_view(settings: Settings) -> None:
           "No application activity yet.")
 
 
+def endpoint_view(settings: Settings) -> None:
+    """Display channel visibility before interpreting missing evidence."""
+    result = endpoint.report(endpoint.location(settings))
+    if result["status"] == "not_started":
+        st.info("The local endpoint observer has not started.")
+        st.code("python scripts/endpoint.py start")
+        return
+    st.caption(f"Observer · {result['status']}    |    Last poll · {utc(result['last_ms'])} UTC")
+    limited = [r["source"] for r in result["health"] if r["status"] != "ok"]
+    if limited:
+        st.warning("Limited visibility · " + ", ".join(limited) +
+                   ". Missing records cannot rule out activity.")
+    a,b,c = st.columns(3)
+    a.metric("Retained events",result["events"])
+    b.metric("Review signals",result["signals"])
+    c.metric("Linked events",result["linked"])
+    st.caption(f"Recorded failed logons · {result['failures']}. Counts depend on audit coverage. "
+               "Review signals never trigger a firewall action.")
+    st.subheader("Recent activity")
+    table(result["recent"],{"id":"ID","at_ms":"Time (UTC)","source":"Source","code":"Event",
+          "category":"Activity","resource":"Resource class","account_ref":"Account alias",
+          "logon_type":"Logon type","signal":"Review","related_id":"Linked ID"},"No observations yet.")
+    st.subheader("Source health")
+    table(result["health"],{"source":"Source","status":"Status","at_ms":"Checked (UTC)",
+          "cursor":"Record cursor","resets":"Resets","skipped":"Skipped observations"},"Waiting for a poll.")
+
+
 def memory_view(settings: Settings) -> None:
     """Show observed activity separately from the earlier reviewed reference period."""
     path = learning.location(settings)
@@ -571,6 +598,7 @@ PAGES = (
     ("Flows","flows","swap_horiz",flows),
     ("Actions","actions","history",actions),
     ("Learning","learning","school",learning_view),
+    ("Endpoint","endpoint","devices",endpoint_view),
     ("Memory","memory","history",memory_view),
     ("Datasets","datasets","dataset",dataset_view),
     ("System Health","system-health","monitor_heart",health),

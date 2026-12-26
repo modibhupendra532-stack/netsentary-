@@ -29,6 +29,13 @@ learning:
   target_days: 15
   reserve_mb: 2048
 
+# Only scripts/endpoint.py starts this observer. Sysmon is read if already available.
+endpoint:
+  poll_seconds: 15
+  lookback_hours: 24
+  retention_days: 30
+  sysmon: true
+
 detection:
   enabled: false
   rules_enabled: true

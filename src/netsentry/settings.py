@@ -181,6 +181,22 @@ class LearningSettings:
 
 
 @dataclass(frozen=True)
+class EndpointSettings:
+    """Opt-in, read-only local endpoint monitoring."""
+
+    poll_seconds: int = field(default_factory=lambda: 15)
+    lookback_hours: int = field(default_factory=lambda: 24)
+    retention_days: int = field(default_factory=lambda: 30)
+    sysmon: bool = field(default_factory=lambda: True)
+
+    def __post_init__(self) -> None:
+        if not 5 <= self.poll_seconds <= 300 or not 1 <= self.retention_days <= 90:
+            raise SettingsError("Endpoint polling needs 5–300 seconds and retention of 1–90 days")
+        if not 1 <= self.lookback_hours <= min(720, self.retention_days*24):
+            raise SettingsError("Endpoint lookback must fit within retention and 720 hours")
+
+
+@dataclass(frozen=True)
 class Settings:
     app: AppSettings
     database: DatabaseSettings
@@ -194,6 +210,7 @@ class Settings:
     dashboard: DashboardSettings
     logging: LoggingSettings
     learning: LearningSettings = field(default_factory=LearningSettings)
+    endpoint: EndpointSettings = field(default_factory=EndpointSettings)
 
 
 def _section(document: dict, name: str, model: type[T], config_dir: Path) -> T:
@@ -252,6 +269,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
             raise SettingsError("top level must be a mapping")
         document.setdefault("risk", {})
         document.setdefault("learning", {})
+        document.setdefault("endpoint", {})
         sections = {field.name: _section(document, field.name, field.type, config_file.parent)
                     for field in fields(Settings)}
         unknown = document.keys() - sections.keys()

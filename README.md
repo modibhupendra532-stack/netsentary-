@@ -301,6 +301,10 @@ From the activated environment, use `python scripts/datasets.py list` to inspect
 
 The passive learning collector also maintains [Part 9 behavioural memory](./docs/PART9_MEMORY.md). Open **Memory** in the dashboard or run `python scripts/learn.py memory` in the active environment. Use `--scope application`, `process`, `user`, `destination` or `app_destination` for a narrower comparison. Reference statistics use earlier trusted minutes and reflect current review decisions. Observations alone cannot label normal activity.
 
+## Windows endpoint monitoring
+
+Run `python scripts/endpoint.py start` from the activated environment to observe available Windows logs and selected metadata during the current login. Use `python scripts/endpoint.py status` or the **Endpoint** dashboard page to check source visibility. Run `python scripts/endpoint.py stop` to stop only this observer. Network learning runs independently. The [Part 10 runbook](./docs/PART10_ENDPOINT.md) covers permissions, manual checks, event coverage and verified limitations.
+
 ## Offline forecast evaluation
 
 Use `python training\run_evaluation.py --db PATH --labels PATH --out FOLDER` for a chronological horizon sweep on an existing recordings JSON. Add `--with-rule-state` to include the causal rule-state ablation. To convert per-run metadata and produce a complete report from a read-only database copy, follow the [Forecast Lab Runbook](./docs/FORECAST_RUNBOOK.md) and run `python scripts\run_forecast_pipeline.py`.
