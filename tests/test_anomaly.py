@@ -258,3 +258,28 @@ def test_breadth_does_not_pool_unrelated_peers():
     assert limits["repeated_breadth"] == 5
     assert activity.peak(limits,(1,1,1,5))[0] == 1
     assert activity.peak(limits,(1,1,1,6))[0] > 1
+
+
+def test_compact_service_evidence_requires_the_same_pair_and_current_minute():
+    """Short multi-service exchanges can qualify without a previous alert or future context."""
+    from netsentry import activity
+    limits = activity.fit([(1,1,1,0,1)]*32, [(2,1,1,1,2)]*16)
+    group = activity.Contacts()
+    for port in (22,80,443):
+        group.observe("a","b","TCP",port,6,512)
+    for proto,port,packets,size in (("UDP",123,2,90),("TCP",1024,4,40),("TCP",25,9,500),
+                                    ("TCP",21,5,1025),("TCP",8080,1,0),("TCP",445,6,None)):
+        group.observe("a","b",proto,port,packets,size)
+    group.observe("b","a","TCP",445,5,60)
+    group.observe("a","c","TCP",21,5,60)
+    assert group.features(include_services=True)[4] == 3
+    assert not activity.PairHistory().step(T,1,group,limits)
+    group.observe("a","b","TCP",25,8,1024)
+    values = group.features(include_services=True)
+    assert activity.peak(limits,values)[1] == "compact_services"
+    assert activity.PairHistory().step(T,1,group,limits) == [(("a","b"),T,T,"direct")]
+    legacy = activity.fit([(1,1,1,0)]*32, [(2,1,1,1)]*16)
+    assert activity.peak(legacy,values) == activity.peak(legacy,values[:4])
+    assert not activity.PairHistory().step(T,1,group,legacy)
+    calibrated = activity.fit([(1,1,1,0,1)]*32, [(2,1,1,1,4)]*16)
+    assert not activity.PairHistory().step(T,1,group,calibrated)

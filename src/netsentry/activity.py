@@ -18,6 +18,7 @@ class Contacts:
         self.peers = defaultdict(set)
         self.repeats = Counter()
         self.observed = set()
+        self.services = defaultdict(set)
 
     def add(self, src: str, dst: str, port: int, packets: int) -> None:
         """Keep long contacts for linkage only. Only short ones contribute to breadth."""
@@ -28,12 +29,15 @@ class Contacts:
             self.peers[src, port].add(dst)
             self.repeats[src, dst, port] += 1
 
-    def observe(self, src: str, dst: str, protocol: str, port: int | None, packets: int) -> None:
+    def observe(self, src: str, dst: str, protocol: str, port: int | None, packets: int,
+                size: int | None = None) -> None:
         """Keep IP-pair continuity across protocols without inferring TCP ports for other traffic."""
         if packets > 0:
             self.observed.add((src, dst))
             if protocol == "TCP" and port:
                 self.add(src, dst, port, packets)
+                if 0 < port < 1024 and packets <= 8 and size is not None and 0 <= size <= 1024:
+                    self.services[src, dst].add(port)
 
     def counts(self) -> tuple[int, int, int]:
         """Return the largest distinct fan-outs and repeated contacts during this minute."""
@@ -50,9 +54,10 @@ class Contacts:
             result[pair] = max(k for k, n in enumerate(counts, 1) if n >= k)
         return result
 
-    def features(self) -> tuple:
+    def features(self, *, include_services: bool = False) -> tuple:
         """Only aggregate numbers are used for fitting and persistence."""
-        return (*self.counts(), max(self.breadth().values(), default=0))
+        base = (*self.counts(), max(self.breadth().values(), default=0))
+        return (*base, max(map(len,self.services.values()),default=0)) if include_services else base
 
 
 class PairHistory:
@@ -75,6 +80,9 @@ class PairHistory:
         strong = {pair for pair, h in group.breadth().items()
                   if h > limits["repeated_breadth"] or
                   math.log1p(len(group.ports[pair])) > limits["short_tcp_ports"][1]}
+        if "compact_services" in limits:
+            strong.update(pair for pair, ports in group.services.items()
+                          if len(ports) > limits["compact_services"])
         events = []
         for pair in group.observed:
             if pair in strong:
@@ -94,11 +102,11 @@ def collect(db: sqlite3.Connection, minute: int, expected: int) -> Contacts | No
     """Reject incomplete raw history. Replies cannot initiate a new contact."""
     contacts = Contacts()
     count = 0
-    for row in db.execute("""SELECT protocol,src_ip,dst_ip,dst_port,packet_count,reply_count
+    for row in db.execute("""SELECT protocol,src_ip,dst_ip,dst_port,packet_count,reply_count,byte_count
             FROM network_events WHERE last_seen_ms>=? AND last_seen_ms<?""", (minute, minute+MINUTE)):
         count += 1
         if row[4] > row[5]:
-            contacts.observe(row[1], row[2], row[0], row[3], row[4])
+            contacts.observe(row[1], row[2], row[0], row[3], row[4], row[6])
     return contacts if count == expected else None
 
 
@@ -120,9 +128,12 @@ def fit(train: list[tuple], validation: list[tuple]) -> dict:
         # Calibrate against the maximum seen in normal validation for each axis.
         upper = max(center+5*scale, max(math.log1p(r[i]) for r in validation))
         limits[key] = [center, upper]
-    if all(len(row) == 4 for row in train+validation):
+    if all(len(row) >= 4 for row in train+validation):
         limits["repeated_breadth"] = max(2, max(row[3] for row in train+validation))
         limits["breadth_center"] = median(row[3] for row in train)
+    if all(len(row) >= 5 for row in train+validation):
+        limits["compact_services"] = max(3, max(row[4] for row in train+validation))
+        limits["service_center"] = median(row[4] for row in train)
     return limits
 
 
@@ -132,7 +143,9 @@ def peak(model: dict, counts: tuple) -> tuple[float, str, int, float]:
     for key, count in zip(NAMES, counts):
         center, upper = model[key]
         result.append(((math.log1p(count)-center)/(upper-center), key, count, round(math.expm1(center), 1)))
-    if "repeated_breadth" in model and len(counts) == 4:
+    if "repeated_breadth" in model and len(counts) >= 4:
         limit = model["repeated_breadth"]
         result.append((counts[3]/limit, "repeated_breadth", counts[3], model["breadth_center"]))
+    if "compact_services" in model and len(counts) >= 5:
+        result.append((counts[4]/model["compact_services"], "compact_services", counts[4], model["service_center"]))
     return max(result)

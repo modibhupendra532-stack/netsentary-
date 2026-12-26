@@ -226,7 +226,7 @@ def _cic(path: Path, contacts: dict[int, activity.Contacts] | None = None,
             if contacts is not None:
                 if minute not in contacts:
                     contacts[minute] = activity.Contacts()
-                contacts[minute].observe(src, dst, "TCP" if proto == "6" else proto, int(port), p)
+                contacts[minute].observe(src, dst, "TCP" if proto == "6" else proto, int(port), p, b)
             if evaluation_pairs is not None and risk != "benign":
                 evaluation_pairs.setdefault(minute, set()).add((src, dst))
             if minute not in minutes:

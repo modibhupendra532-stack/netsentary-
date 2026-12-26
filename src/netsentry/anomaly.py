@@ -168,7 +168,7 @@ def train(path: Path, *, reference: str | None = None) -> dict:
         patterns = {}
         for at, counts in rows["network", "all"]:
             group = activity.collect(db, at, counts[0])
-            patterns[at] = group.features() if group is not None else None
+            patterns[at] = group.features(include_services=True) if group is not None else None
     n = len(minutes)
     first, second = n*3//5, n*4//5
     cut, holdout = minutes[first], minutes[second]
@@ -320,7 +320,7 @@ def _evaluate(db: sqlite3.Connection, version: str, model: dict, end: int) -> di
         if member and "contacts" in member:
             group = activity.collect(db, at, row[3])
             if group is not None:
-                contacts = group.features()
+                contacts = group.features(include_services=True)
                 if "repeated_breadth" in member["contacts"] and not _shadow(member):
                     for pair, minute, anchor, relation in pairs.step(at, row[9], group, member["contacts"]):
                         if minute >= start:
