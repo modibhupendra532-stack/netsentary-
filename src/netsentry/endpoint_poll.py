@@ -65,6 +65,7 @@ def processes(db: sqlite3.Connection, previous: set | None, at: int) -> set:
     """Track newly observed process lifetimes. Bootstrap alone is never a launch alert."""
     salt = db.execute("SELECT salt FROM endpoint_control").fetchone()[0]
     current, events, skipped = set(), [], 0
+    parents = []
     for pid in psutil.pids():
         if pid <= 4:
             continue
@@ -76,9 +77,14 @@ def processes(db: sqlite3.Connection, previous: set | None, at: int) -> set:
             if previous is None or key in previous:
                 continue
             image = proc.exe()
+            parent_key = None
             try:
                 parent = proc.parent()
                 parent_name = parent.name() if parent else ""
+                if parent:
+                    created = int(parent.create_time()*1000)
+                    if 0 < created <= birth and parent.pid != pid:
+                        parent_key = ep.tag(salt, "process", (parent.pid, created))
             except (psutil.Error,OSError):
                 parent_name = ""
             sid = _desktop(pid)
@@ -89,6 +95,8 @@ def processes(db: sqlite3.Connection, previous: set | None, at: int) -> set:
             if not proc.is_running():
                 continue
             signal = ep.process_signal(image,parent_name)
+            if parent_key:
+                parents.append((ep.tag(salt, "process", key), parent_key, birth))
             events.append(dict(source="processes",record=pid,at_ms=birth,code=0,
                 category="observed_process", resource=ep.resource(image),
                 actor=ep.tag(salt,"process",(pid,birth)), peer=None,logon_type=None,signal=signal,
@@ -99,6 +107,8 @@ def processes(db: sqlite3.Connection, previous: set | None, at: int) -> set:
     with write_transaction(db):
         for row in events:
             ep._insert(db,row)
+        db.executemany("INSERT OR IGNORE INTO endpoint_parents VALUES(?,?,?)", parents)
+        db.execute("DELETE FROM endpoint_parents WHERE at_ms<?", (at-7*ep.DAY,))
         ep.health(db,"processes","partial" if skipped else "ok",at,skipped=skipped)
     return current
 

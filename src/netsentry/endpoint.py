@@ -29,6 +29,8 @@ CREATE INDEX IF NOT EXISTS ix_endpoint_time ON endpoint_events(at_ms);
 CREATE INDEX IF NOT EXISTS ix_endpoint_session ON endpoint_events(session,at_ms);
 CREATE INDEX IF NOT EXISTS ix_endpoint_peer ON endpoint_events(peer,at_ms);
 CREATE INDEX IF NOT EXISTS ix_endpoint_parent ON endpoint_events(related_id);
+CREATE TABLE IF NOT EXISTS endpoint_parents(
+    actor TEXT PRIMARY KEY, parent TEXT NOT NULL, at_ms INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS endpoint_markers(
  label TEXT PRIMARY KEY, marker TEXT NOT NULL, at_ms INTEGER NOT NULL);
 """

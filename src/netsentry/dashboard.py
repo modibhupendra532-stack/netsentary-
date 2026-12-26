@@ -20,7 +20,7 @@ if not __package__:
     if source_root not in sys.path:
         sys.path.insert(0, source_root)
 
-from netsentry import anomaly, attribution, datasets, endpoint, memory, slow, statistical
+from netsentry import anomaly, attribution, datasets, endpoint, incidents, memory, slow, statistical
 from netsentry import learning
 from netsentry.database import connect
 from netsentry.settings import Settings, SettingsError, load_settings
@@ -460,6 +460,36 @@ def endpoint_view(settings: Settings) -> None:
           "cursor":"Record cursor","resets":"Resets","skipped":"Skipped observations"},"Waiting for a poll.")
 
 
+def incident_view(settings: Settings) -> None:
+    """Inspect open and historical cases. Closure is an explicit local CLI operation."""
+    path = learning.location(settings)
+    closed = st.radio("Case list", ["Open", "Closed"], horizontal=True) == "Closed"
+    result = incidents.report(path, history=closed)
+    if result["status"] == "waiting":
+        st.info("Waiting for the first incident correlation pass.")
+        return
+    st.caption(f"Through {utc(result['end_ms'])} UTC · Endpoint {result['endpoint_status']} · "
+               f"Basic sessions {result['basic_status']} · Latest 100 cases")
+    if time_ns()//1_000_000-result["end_ms"] > 3*learning.MINUTE:
+        st.warning("Incident evidence is stale. Check Learning Mode.")
+    rows = result["cases"]
+    table(rows, {"id":"Case","first_ms":"First (UTC)","last_ms":"Latest (UTC)","stages":"Stages",
+                 "severity":"Severity","score":"Score","confidence":"Link confidence",
+                 "resolution":"Resolution"}, "No cases in this view.")
+    if not rows:
+        return
+    selected = st.selectbox("Inspect case", [r["id"] for r in rows])
+    detail = incidents.report(path, selected)
+    st.subheader(" → ".join(detail["progression"]))
+    st.caption("Times and identity links are evidence for review. ATT&CK codes are possible mappings.")
+    table(detail["timeline"], {"id":"Event","at_ms":"Time (UTC)","source":"Source","kind":"Signal",
+          "relation":"Link","prior_id":"Prior event","actor":"Process","account":"Account",
+          "peer":"Peer","technique":"ATT&CK"}, "")
+    if not closed:
+        st.caption("Use the local CLI to close a reviewed case as benign, resolved or inconclusive.")
+        st.code(f"python scripts/learn.py close-incident --incident-id {selected} --resolution <resolution>")
+
+
 def slow_view(settings: Settings) -> None:
     """Show retained observations, audit visibility and a timeline per review signal."""
     result = slow.report(learning.location(settings), endpoint.location(settings),
@@ -711,6 +741,7 @@ PAGES = (
     ("Home","home","space_dashboard",overview),
     ("Live Events","live-events","sensors",events),
     ("Alerts","alerts","notifications_active",alerts),
+    ("Incidents","incidents","account_tree",incident_view),
     ("Forecasts","forecasts","timeline",forecasts),
     ("Processes","processes","memory",processes),
     ("Flows","flows","swap_horiz",flows),
@@ -731,7 +762,7 @@ def make_page(title: str, slug: str, icon: str, view: Callable[[Settings],None],
     def render() -> None:
         st.title("Live overview" if title == "Home" else title)
         seconds = settings.dashboard.refresh_seconds
-        live(view, settings, max(30, seconds) if view in (statistical_view, anomaly_view, slow_view) else seconds)
+        live(view, settings, max(30, seconds) if view in (statistical_view, anomaly_view, slow_view, incident_view) else seconds)
         if title == "Home":
             live(latest_flows, settings, 2)
     return st.Page(render,title=title,icon=f":material/{icon}:",url_path=slug,default=title=="Home")

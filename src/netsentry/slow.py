@@ -200,7 +200,7 @@ def _windows(path: Path | None, start: int, stop: int) -> tuple[str, list[dict]]
             WHERE at_ms>=? AND at_ms<? AND source='security' ORDER BY at_ms,id""", (start, stop))
         for at, category, account, peer, resource, session in rows:
             if category == "failed_logon" and (peer or account):
-                failures[peer or account].append(at)
+                failures[("peer",peer) if peer else ("account",account)].append(at)
             if not account:
                 continue
             if category in ("logon", "logoff") and session:
@@ -211,9 +211,10 @@ def _windows(path: Path | None, start: int, stop: int) -> tuple[str, list[dict]]
                 recent = privileges.get((account,session))
                 linked = bool(category == "resource_write" and recent and at-recent[-1] <= HOUR)
                 resources[account,resource].append((at, linked))
-    for identity, times in failures.items():
+    for (scope,identity), times in failures.items():
         if len(times) >= 8 and len({t//HOUR for t in times}) >= 4 and times[-1]-times[0] >= 3*HOUR:
-            findings.append(_finding("slow_authentication", identity, times, 50, failed_events=len(times)))
+            findings.append(_finding("slow_authentication", identity, times, 50,
+                                     failed_events=len(times), identity_scope=scope))
     for (account, resource), events in resources.items():
         times = [t for t,_ in events]
         if len(times) < 6 or len({t//HOUR for t in times}) < 3 or times[-1]-times[0] < 2*HOUR:
@@ -285,7 +286,7 @@ def report(path: Path, endpoint_path: Path | None = None, *, thresholds: dict | 
                 worker_ms=checkpoint[0] if checkpoint else None)
 
 
-def run(path: Path, endpoint_path: Path | None, ml: dict | None) -> None:
+def run(path: Path, endpoint_path: Path | None, ml: dict | None) -> dict | None:
     """Advance the retained evidence and record the last successful background evaluation."""
     with connect(path, read_only=True) as db:
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='slow_checkpoint'").fetchone():
@@ -301,3 +302,4 @@ def run(path: Path, endpoint_path: Path | None, ml: dict | None) -> None:
                    (result["end_ms"]-MINUTE, learning.now_ms(), len(result["findings"])))
     LOG.info("Reviewed %d covered minutes for extended activity, %d findings",
              result["covered_minutes"], len(result["findings"]))
+    return result

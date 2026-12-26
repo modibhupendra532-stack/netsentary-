@@ -32,7 +32,7 @@ def classify(event: detect.Event, hit: detect.Finding) -> tuple[str, bool]:
 
 
 def _save_hit(db: sqlite3.Connection, ts: int, hit: detect.Finding, variant: str,
-              basis: str, app: str | None, port: int | None) -> None:
+              basis: str, app: str | None, port: int | None, flow: int) -> None:
     """Apply independent, scope-specific cooldowns while preserving repeated evidence."""
     header = hit.alert.evidence[0]
     kind, scope = hit.alert.detector, header["scope_id"]
@@ -42,8 +42,10 @@ def _save_hit(db: sqlite3.Connection, ts: int, hit: detect.Finding, variant: str
     if recent:
         db.execute("UPDATE learning_alerts SET last_ms=?,hits=hits+1 WHERE id=?", (ts, recent[0]))
     else:
-        db.execute("""INSERT INTO learning_alerts(variant,detector,scope,start_ms,last_ms,confidence,basis,app,service)
+        alert = db.execute("""INSERT INTO learning_alerts(variant,detector,scope,start_ms,last_ms,confidence,basis,app,service)
             VALUES(?,?,?,?,?,?,?,?,?)""", (variant, kind, scope, ts, ts, header["rule_confidence"], basis, app, port))
+        if variant == "current":
+            db.execute("INSERT INTO learning_alert_flows VALUES(?,?)", (alert.lastrowid, flow))
 
 
 def _findings(db: sqlite3.Connection, start: int, stop: int) -> list:
@@ -123,7 +125,7 @@ def analyze(path: Path, through: int, correlation_seconds: int) -> int:
                 kind = hit.alert.detector
                 basis, retained = classify(event, hit)
                 for variant in (["current", "without_additions"] if kind in COMPARED and retained else ["current"]):
-                    _save_hit(db, event.end, hit, variant, basis, apps.get(event.flow), event.port)
+                    _save_hit(db, event.end, hit, variant, basis, apps.get(event.flow), event.port, event.flow)
                 if kind == "port_scan":
                     db.execute("INSERT INTO learning_fast_windows VALUES(?,?,?)", (event.flow,event.start,event.end))
                 # Also quarantine supporting minutes, even if the alert itself was cooled down.

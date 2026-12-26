@@ -43,6 +43,9 @@ CREATE TABLE IF NOT EXISTS learning_alerts(
     start_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL, confidence TEXT NOT NULL,
     basis TEXT NOT NULL, app TEXT, service INTEGER, hits INTEGER NOT NULL DEFAULT 1);
 CREATE INDEX IF NOT EXISTS ix_learning_alert_scope ON learning_alerts(variant,scope,start_ms);
+CREATE TABLE IF NOT EXISTS learning_alert_flows(
+    alert INTEGER PRIMARY KEY REFERENCES learning_alerts(id) ON DELETE CASCADE,
+    flow INTEGER NOT NULL REFERENCES network_events(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS learning_exposure(
     minute INTEGER PRIMARY KEY, syn_singles INTEGER NOT NULL, ssh INTEGER NOT NULL,
     smb INTEGER NOT NULL, rdp INTEGER NOT NULL);

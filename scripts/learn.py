@@ -20,7 +20,7 @@ import psutil
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from netsentry import anomaly, endpoint, learning as ledger, memory, slow, tuning
+from netsentry import anomaly, endpoint, incidents, learning as ledger, memory, slow, tuning
 from netsentry.database import connect, write_transaction
 from netsentry.learning_rules import analyze, compact
 from netsentry.settings import Settings, SettingsError, load_settings
@@ -111,7 +111,8 @@ def sample(path: Path, session: int, started: int, settings: Settings, deadline:
             return True
 
 
-def finalize(path: Path, cutoff: int, correlation_seconds: int, endpoint_path: Path | None = None) -> None:
+def finalize(path: Path, cutoff: int, correlation_seconds: int, endpoint_path: Path | None = None,
+             primary: Path | None = None) -> None:
     """Run detection before memory. Retry unfinished summaries on the next cycle."""
     analyze(path, cutoff, correlation_seconds)
     try:
@@ -125,9 +126,15 @@ def finalize(path: Path, cutoff: int, correlation_seconds: int, endpoint_path: P
     except (sqlite3.Error, ValueError, OverflowError, KeyError, TypeError, IndexError, OSError) as exc:
         LOG.error("Anomaly scoring deferred (%s)", type(exc).__name__)
     try:
-        slow.run(path, endpoint_path, ml)
+        extended = slow.run(path, endpoint_path, ml)
     except (sqlite3.Error, ValueError, OverflowError, KeyError, TypeError, IndexError, OSError) as exc:
         LOG.error("Extended analysis deferred (%s)", type(exc).__name__)
+        return
+    try:
+        if extended:
+            incidents.refresh(path, endpoint_path, primary, ml, extended)
+    except (sqlite3.Error, ValueError, OverflowError, KeyError, TypeError, IndexError, OSError) as exc:
+        LOG.error("Incident correlation deferred (%s)", type(exc).__name__)
 
 
 def collect(settings: Settings, *, automatic: bool = False) -> None:
@@ -173,7 +180,7 @@ def collect(settings: Settings, *, automatic: bool = False) -> None:
                     if task is None and now >= next_analysis:
                         cutoff = now-max(20_000, (settings.correlation.window_seconds+10)*1000)
                         task = pool.submit(finalize, path, cutoff, settings.correlation.window_seconds,
-                                           endpoint.location(settings))
+                                           endpoint.location(settings), settings.database.path)
                         next_analysis = now+30_000
                     elif task is None and now >= next_compact:
                         task = pool.submit(compact, path, now)
@@ -198,7 +205,8 @@ def collect(settings: Settings, *, automatic: bool = False) -> None:
                     if final > recorded:
                         db.execute("UPDATE learning_minutes SET issue='capture_loss' WHERE minute+60000>?",
                                    (ledger.now_ms()-20_000,))
-                finalize(path, ledger.now_ms(), settings.correlation.window_seconds, endpoint.location(settings))
+                finalize(path, ledger.now_ms(), settings.correlation.window_seconds, endpoint.location(settings),
+                         settings.database.path)
     finally:
         with connect(path) as db, write_transaction(db):
             db.execute("UPDATE learning_sessions SET ended_ms=?,reason=? WHERE id=?",
@@ -211,7 +219,11 @@ def collect(settings: Settings, *, automatic: bool = False) -> None:
 def main(argv: list[str] | None = None) -> int:
     """Explicit start/resume runs in the foreground. A worker resumes only if requested."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("start","pause","resume","worker","status","periods","review","export","memory","slow"))
+    parser.add_argument("command", choices=("start","pause","resume","worker","status","periods","review",
+                                            "export","memory","slow","incidents","close-incident"))
+    parser.add_argument("--incident-id", type=int)
+    parser.add_argument("--history", action="store_true")
+    parser.add_argument("--resolution", choices=incidents.CLOSURES)
     parser.add_argument("--scope", choices=memory.SCOPES, default="network")
     parser.add_argument("--subject", help="Application or ledger-local identity from a memory report")
     parser.add_argument("--config", type=Path)
@@ -240,6 +252,13 @@ def main(argv: list[str] | None = None) -> int:
             print(ledger.export(path))
         elif args.command == "periods":
             print(json.dumps(ledger.periods(path), indent=2))
+        elif args.command == "incidents":
+            print(json.dumps(incidents.report(path, args.incident_id, history=args.history), indent=2))
+        elif args.command == "close-incident":
+            if not args.incident_id or not args.resolution:
+                parser.error("Closure requires --incident-id and --resolution")
+            incidents.close(path, args.incident_id, args.resolution)
+            print("Incident closed", args.incident_id)
         elif args.command == "memory":
             print(json.dumps(memory.report(path, args.scope, args.subject), indent=2))
         elif args.command == "slow":
