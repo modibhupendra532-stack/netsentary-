@@ -20,7 +20,7 @@ import psutil
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from netsentry import learning as ledger, memory, tuning
+from netsentry import anomaly, learning as ledger, memory, tuning
 from netsentry.database import connect, write_transaction
 from netsentry.learning_rules import analyze, compact
 from netsentry.settings import Settings, SettingsError, load_settings
@@ -118,6 +118,11 @@ def finalize(path: Path, cutoff: int, correlation_seconds: int) -> None:
         memory.refresh(path)
     except (sqlite3.Error, ValueError, OverflowError) as exc:
         LOG.error("Memory refresh deferred (%s)", type(exc).__name__)
+        return
+    try:
+        anomaly.report(path, publish=True)
+    except (sqlite3.Error, ValueError, OverflowError, KeyError, TypeError, IndexError, OSError) as exc:
+        LOG.error("Anomaly scoring deferred (%s)", type(exc).__name__)
 
 
 def collect(settings: Settings, *, automatic: bool = False) -> None:

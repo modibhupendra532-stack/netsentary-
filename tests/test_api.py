@@ -292,7 +292,7 @@ def test_dashboard_home_updates_latest_ten(dashboard_config):
     app = AppTest.from_file(str(Path(dashboard.__file__)), default_timeout=25).run()
     assert not app.exception and not app.error
     assert app.dataframe[0].value["ID"].tolist() == list(range(12, 2, -1))
-    assert len(app.get("page_link")) == 13
+    assert len(app.get("page_link")) == 14
     with connect(dashboard_config) as db:
         add_event(db, "new-host", NOW + 100, 50)
     app.run()

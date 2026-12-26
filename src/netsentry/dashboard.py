@@ -20,7 +20,7 @@ if not __package__:
     if source_root not in sys.path:
         sys.path.insert(0, source_root)
 
-from netsentry import attribution, datasets, endpoint, memory, statistical
+from netsentry import anomaly, attribution, datasets, endpoint, memory, statistical
 from netsentry import learning
 from netsentry.database import connect
 from netsentry.settings import Settings, SettingsError, load_settings
@@ -460,6 +460,49 @@ def endpoint_view(settings: Settings) -> None:
           "cursor":"Record cursor","resets":"Resets","skipped":"Skipped observations"},"Waiting for a poll.")
 
 
+def anomaly_view(settings: Settings) -> None:
+    """Show isolated anomaly scores with explicit coverage and holdout support."""
+    result = anomaly.report(learning.location(settings))
+    state = result["status"]
+    if state == "invalid_reference":
+        st.warning("Model unavailable. Check saved data, review changes and history retention.")
+        return
+    if state == "inactive":
+        st.info("No active anomaly model. Train and inspect a candidate before activating it.")
+        st.code("python scripts/anomaly.py train")
+        return
+    if state not in ("ok", "incomplete"):
+        st.info("Waiting for a new finalized minute after the model cutoff.")
+        return
+    st.caption(f"Model {result['version'][:12]} · {utc(result['minute'])} UTC · Review only")
+    if time_ns() // 1_000_000 - result["minute"] > 3*learning.MINUTE:
+        st.warning("Telemetry is stale. Check Learning Mode.")
+    if result["worker_minute"] != result["minute"]:
+        st.info("Showing an on-demand result while the learning worker catches up.")
+    if state == "incomplete":
+        st.warning("The latest minute is unavailable or excluded. No current score.")
+    if result["drift"]:
+        st.warning("Frequent threshold crossings. Review activity and model drift before retraining.")
+    st.subheader("Current activity")
+    st.caption("Higher scores indicate more unusual activity. Diagnostic scores stay out of review flags. "
+               "Unknown identities have no eligible baseline.")
+    def explain(row: dict) -> str:
+        return " · ".join(f"{v['metric']} {v['observed']} (typical {v['typical']})" for v in row["context"])
+    table([dict(row, detail=explain(row)) for row in result["current"]],
+          {"scope":"Scope","subject":"Identity","status":"Result","score":"Score","threshold":"Threshold",
+           "diagnostic":"Diagnostic only","detail":"Largest deviations"}, "No current observations.")
+    st.subheader("Reviewed normal holdout")
+    table([dict(scope=k, **v) for k,v in result["quality"].items()],
+          {"scope":"Scope","identities":"Models","diagnostic":"Diagnostic only",
+           "test":"Identity-minutes","test_flagged":"False flags"}, "")
+    st.subheader("Recent review flags")
+    st.caption(f"{result['covered']} eligible minutes in the last hour since the model cutoff. "
+               "A change alone does not establish an attack.")
+    table([dict(row, detail=explain(row)) for row in result["flags"][::-1]],
+          {"minute_ms":"Time (UTC)","scope":"Scope","subject":"Identity","score":"Score",
+           "threshold":"Threshold","detail":"Context"}, "No review flags in this window.")
+
+
 def statistical_view(settings: Settings) -> None:
     """Present observed trends separately from deviations against trusted history."""
     path = learning.location(settings)
@@ -637,6 +680,7 @@ PAGES = (
     ("Endpoint","endpoint","devices",endpoint_view),
     ("Memory","memory","history",memory_view),
     ("Statistics","statistics","monitoring",statistical_view),
+    ("ML Anomalies","anomalies","insights",anomaly_view),
     ("Datasets","datasets","dataset",dataset_view),
     ("System Health","system-health","monitor_heart",health),
 )
@@ -647,7 +691,7 @@ def make_page(title: str, slug: str, icon: str, view: Callable[[Settings],None],
     def render() -> None:
         st.title("Live overview" if title == "Home" else title)
         seconds = settings.dashboard.refresh_seconds
-        live(view, settings, max(30, seconds) if view is statistical_view else seconds)
+        live(view, settings, max(30, seconds) if view in (statistical_view, anomaly_view) else seconds)
         if title == "Home":
             live(latest_flows, settings, 2)
     return st.Page(render,title=title,icon=f":material/{icon}:",url_path=slug,default=title=="Home")
