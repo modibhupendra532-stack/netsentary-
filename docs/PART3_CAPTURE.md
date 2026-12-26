@@ -109,3 +109,21 @@ On a single Windows Ethernet-framed pcap handle, metadata-only learning now read
 The original listener and a separate updated listener observed one ordinary HTTPS dependency download on Wi-Fi concurrently. The original counter rose from 11,869 to 19,318 (+7,449). The updated 65-second listener received 13,992 packets, ignored eight, stored 13,984 and reported zero driver drops, queue drops and malformed packets. SQLite totals matched stored counts. The parser, tracking and learning regression suite passed 46 tests. The test measured the combined change at the observed load. Larger or sustained bursts can still exhaust finite buffers, and earlier losses cannot be recovered. The ledger continues to exclude unreliable intervals.
 
 After a graceful restart on the existing ledger, the updated background process observed a repeat 12.7 MB transfer at 11.1 MB/s. The downloaded file hashes matched. At the next health check the collector had stored 12,296 packets, with the requested buffer active and both loss counters at zero.
+
+## Sustained Wi-Fi load follow-up · 26 December 2026
+
+The earlier 32 MiB buffer alone proved insufficient. During a heavy interval the session reached 3,025,430 driver drops and 54,300 queue drops. The affected traffic was predominantly repeated inbound TCP segments on relatively few connections.
+
+On an eligible Windows learning listener, the collector now requests up to 160 bytes of each ordinary Ethernet IP TCP/UDP frame from Npcap, reads the original wire size and derives TCP data length from the IP and TCP headers. Other protocols and IPv6 extension chains keep the normal driver copy limit. Existing Scapy exclusion filters are preserved. A zero `header_slice_bytes` indicates that the driver slicing optimization is inactive. Single-adapter learning can briefly wait for queue space (up to 10 ms per full enqueue, counted in `queue_waits`). A failed wait still counts as a drop. The queue limit stays unchanged.
+
+The tracker classifies packets in arrival order. Within each transaction the writer combines repeated metadata updates for a directional minute bucket before SQLite upsert. This preserves the first and last timestamps, flags, SYN and reply counts, bytes and packets. Application metadata and missing TCP flags use the existing ordered path. The session and flow changes commit together.
+
+| Check | Before | After |
+| --- | ---: | ---: |
+| Offline 300,000 inbound 1,514-byte TCP observations at 30,000/s across eight flows, queue drops | 123,904 | 0 |
+| Same unpaced burst, queue drops with aggregation alone and with bounded waits | 186,999 | 0 |
+| Concurrent Wi-Fi listeners during the same HTTPS downloads, additional driver drops | 16,756 | 0 |
+
+The unpaced run stored all 300,000 observations in 8.59 seconds including drain. Session, flow and traffic totals reconciled. The 50-second updated listener stored 77,515 packets and 92,806,724 bytes with zero malformed packets, queue drops or driver drops. After a graceful collector reload the same two dependency downloads (67.2 MB) matched by file hash. The learning heartbeat subsequently reported 68,533 stored packets and zero losses. The ledger recorded a 9.41-second pause. The endpoint observer stayed active.
+
+Counters belong to a collector session. The old session's cumulative driver drops reached 3,042,186 after the comparison. Earlier gaps remain excluded. The checks exercise a bounded transfer and an offline repeated-flow workload. Sustained input beyond processing capacity, many distinct new connections or a locked database can still exhaust finite buffers.

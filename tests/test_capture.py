@@ -363,3 +363,60 @@ def test_driver_fallback_and_bounded_drain(monkeypatch):
     capture._drain_headers(listener,inbox,Event())
     assert inbox.stats.received_packets == 2 and inbox.stats.fast_packets == 1
     assert [inbox.queue.get_nowait().timestamp_ms for _ in range(2)] == [75000,76000]
+
+
+def test_sliced_tcp_preserves_wire_and_sequence_length():
+    """Truncated driver copies must preserve all metadata needed by the session tracker."""
+    frame = decoded(capture.Ether(src="02:00:00:00:00:01",dst="02:00:00:00:00:02")/
+                    IP(src="192.0.2.1",dst="192.0.2.2")/TCP(flags="PA")/Raw(b"x"*1460))
+    raw = frame.original
+    item = capture._headers(raw[:160], frame.time, set(), len(raw))
+    assert item == capture._observation(frame, set(), network_only=True)
+    assert item.size == 1514 and item.tcp_length == 1460
+    assert capture._headers(raw[:45], frame.time, set(), len(raw)) is None
+    assert capture._headers(raw[:160], frame.time, set(), len(raw)-1) is None
+
+
+def test_metadata_batch_matches_serial_updates(tmp_path):
+    """Many packets on the same tuple should update one flow per minute, atomically."""
+    batch = [Observation(t,"192.0.2.1",1234,"192.0.2.2",443,"TCP",size,"outbound",flags)
+             for t,size,flags in [(59999,80,2),(59998,120,2),(60000,120,16),(59999,130,18),(60001,100,17)]]
+    expected = None
+    for mode in ("serial", "batch"):
+        path = tmp_path / (mode+".db")
+        initialize_database(path)
+        with connect(path) as db:
+            replies = [False, False, True, True, True]
+            if mode == "serial":
+                for item, reply in zip(batch, replies):
+                    store_observations(db,"host","if",[item],replies=[reply])
+            else:
+                store_observations(db,"host","if",batch,replies=replies)
+            rows = [tuple(r) for r in db.execute("""SELECT first_seen_ms,last_seen_ms,packet_count,
+                byte_count,tcp_flags,syn_count,reply_count FROM network_events ORDER BY id""")]
+            assert tuple(db.execute("SELECT packet_count,byte_count FROM traffic_totals").fetchone()) == (5,550)
+            if expected is None:
+                expected = rows
+            assert rows == expected and len(rows) == 2
+
+
+def test_learning_backpressure_bounded_and_accounted(monkeypatch):
+    """A brief wait recovers a slot. A completely stalled writer still reports a real drop."""
+    inbox = capture._Inbox(1, set(), capture.CaptureStats(), network_only=True)
+    item = Observation(0,"192.0.2.1",1,"192.0.2.2",2,"UDP",50,"inbound")
+    inbox.receive(item)
+    original = inbox.queue.put
+
+    def drain_on_wait(value, block=True, timeout=None):
+        if timeout is not None:
+            assert 0 < timeout <= 0.01
+            inbox.queue.get_nowait()
+        original(value, block, timeout)
+
+    monkeypatch.setattr(inbox.queue, "put", drain_on_wait)
+    inbox.receive(item)
+    assert inbox.stats.queue_waits == 1 and inbox.stats.queue_drops == 0
+    monkeypatch.setattr(inbox.queue, "put", original)
+    inbox.receive(item)
+    assert inbox.stats.queue_waits == 2 and inbox.stats.queue_drops == 1
+    assert inbox.queue.qsize() == 1

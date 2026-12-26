@@ -62,6 +62,8 @@ class CaptureStats:
     driver_drops: int | None = None
     driver_buffer_bytes: int = 0
     fast_packets: int = 0
+    header_slice_bytes: int = 0
+    queue_waits: int = 0
 
 
 def _hostname(raw: bytes) -> str | None:
@@ -213,7 +215,7 @@ def _address(packed: bytes) -> tuple[str, bool, bool]:
     return str(addr), addr.is_loopback, addr.is_multicast
 
 
-def _headers(raw: bytes, stamp: float, local: set[str]) -> Observation | None:
+def _headers(raw: bytes, stamp: float, local: set[str], wire_size: int | None = None) -> Observation | None:
     """Read ordinary Ethernet TCP/UDP headers. Defer other formats to Scapy."""
     if len(raw) < 34:
         return None
@@ -229,14 +231,17 @@ def _headers(raw: bytes, stamp: float, local: set[str]) -> Observation | None:
         proto, source, target = raw[20], raw[22:38], raw[38:54]
     else:
         return None
-    if proto not in (6, 17) or end > len(raw) or end < offset + (20 if proto == 6 else 8):
+    size = len(raw) if wire_size is None else wire_size
+    minimum = offset + (20 if proto == 6 else 8)
+    if (proto not in (6, 17) or end > size or end < minimum or len(raw) < minimum
+            or not len(raw) <= size < 2**32):
         return None
     sport, dport = unpack_from("!HH", raw, offset)
     seq = ack = flags = None
     length = 0
     if proto == 6:
         header = (raw[offset+12] >> 4)*4
-        if header < 20 or offset+header > end:
+        if header < 20 or offset+header > min(end, len(raw)):
             return None
         length = end-offset-header
         seq, ack, bits = unpack_from("!IIH", raw, offset+4)
@@ -251,7 +256,7 @@ def _headers(raw: bytes, stamp: float, local: set[str]) -> Observation | None:
     at = int(stamp*1000)
     if not 0 <= at < 2**63:
         raise ValueError("invalid timestamp")
-    return Observation(at, src, sport, dst, dport, _PROTOCOL[proto], len(raw), direction,
+    return Observation(at, src, sport, dst, dport, _PROTOCOL[proto], size, direction,
                        flags, tcp_seq=seq, tcp_ack=ack, tcp_length=length)
 
 
@@ -308,7 +313,15 @@ class _Inbox:
             if observation is None:
                 self.stats.ignored_packets += 1
             elif self.duplicates is None:
-                self.queue.put_nowait(observation)
+                try:
+                    self.queue.put_nowait(observation)
+                except Full:
+                    if not self.network_only:
+                        raise
+                    # Let the writer drain a batch during transient bursts. Bound the
+                    # wait so a blocked database cannot hang the listener indefinitely.
+                    self.stats.queue_waits += 1
+                    self.queue.put(observation, timeout=0.01)
             elif not self.duplicates.enqueue(packet, observation, self):
                 self.stats.duplicates += 1
         except Full:
@@ -457,21 +470,80 @@ def _npcap_buffer(listener: object) -> int:
     return 0
 
 
+def _slice_headers(listener: object) -> int:
+    """Limit ordinary IP TCP/UDP copies to headers on a dedicated Ethernet learning socket.
+
+    All other traffic keeps the original snap length for Scapy, including IPv6
+    extension headers. Never replace an existing Scapy exclusion filter.
+    """
+    if conf.except_filter or not getattr(listener.pcap_fd, "pcap", None):
+        return 0
+    try:
+        from ctypes import byref
+        from scapy.libs.structures import bpf_insn, bpf_program
+        from scapy.libs.winpcapy import pcap_setfilter
+
+        # Classic BPF. Both return paths accept the frame. 160 covers Ethernet
+        # plus maximum IPv4 and TCP headers (14 + 60 + 60).
+        instructions = (bpf_insn * 10)(
+            (0x28, 0, 0, 12),          # Ethernet type
+            (0x15, 0, 2, 0x0800),      # IPv4
+            (0x30, 0, 0, 23),          # protocol
+            (0x05, 0, 0, 2),           # jump to protocol checks
+            (0x15, 0, 3, 0x86dd),      # IPv6
+            (0x30, 0, 0, 20),          # next header
+            (0x15, 2, 0, 6),           # TCP
+            (0x15, 1, 0, 17),          # UDP
+            (0x06, 0, 0, 65535),
+            (0x06, 0, 0, 160))
+        program = bpf_program(len(instructions), instructions)
+        if pcap_setfilter(listener.pcap_fd.pcap, byref(program)) == 0:
+            return 160
+    except (ImportError, AttributeError, OSError, TypeError, ValueError):
+        pass
+    LOG.warning("Header slicing unavailable. Keeping full-length driver reads")
+    return 0
+
+
 def _drain_headers(listener, inbox: _Inbox, stop: Event) -> None:
     """Read one bounded slice using the existing Scapy pcap socket and its readiness event."""
+    fd = listener.pcap_fd
+    native = bool(getattr(fd, "pcap", None))
+    if native:
+        from ctypes import byref, string_at
+        from scapy.libs.winpcapy import pcap_next_ex
+
     deadline = monotonic()+0.4
     while not stop.is_set() and not listener.closed:
         remaining = deadline-monotonic()
         if remaining <= 0 or (not listener.pcap_fd.remaining and not listener.select([listener], remaining)):
             return
-        layer, raw, stamp = listener.recv_raw()
-        if raw is None:
-            return
+        if native:
+            rc = pcap_next_ex(fd.pcap, byref(fd.header), byref(fd.pkt_data))
+            fd.remaining = rc > 0
+            if rc < 0:
+                raise OSError("Npcap read failed")
+            if not rc:
+                return
+            header = fd.header.contents
+            stamp = header.ts.tv_sec + header.ts.tv_usec / 1e6
+            size = header.len
+            # Copy once, without creating a Python integer list for every frame.
+            raw = string_at(fd.pkt_data, min(160, header.caplen))
+            layer = listener.LL
+        else:
+            layer, raw, stamp = listener.recv_raw()
+            if raw is None:
+                return
+            size = len(raw)
         try:
-            item = _headers(raw, stamp, inbox.local_ips)
+            item = _headers(raw, stamp, inbox.local_ips, size)
             if item is None:
+                if native and header.caplen > len(raw):
+                    raw = string_at(fd.pkt_data, header.caplen)
                 item = layer(raw)
                 item.time = stamp
+                item.wirelen = size
         except (ValueError, TypeError, IndexError, OverflowError):
             inbox.stats.received_packets += 1
             inbox.stats.malformed_packets += 1
@@ -496,6 +568,7 @@ def _listen(iface: NetworkInterface, path: Path, capacity: int, stop: Event,
         fast = (network_only and duplicates is None and sys.platform == "win32"
                 and getattr(listener, "LL", None) is Ether
                 and hasattr(getattr(listener, "pcap_fd", None), "remaining"))
+        stats.header_slice_bytes = _slice_headers(listener) if fast else 0
         writer.start()
         link_known = _link_up(name) is not None
         next_report = next_link = 0.0

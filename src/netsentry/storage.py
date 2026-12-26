@@ -48,12 +48,12 @@ INSERT INTO network_events (
     http_path, tls_sni, process_id, syn_count, dns_query_count, dns_response_count, dns_response_bytes,
     reply_count
 ) VALUES """
-_UPSERT_ROW = "(?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)"
+_UPSERT_ROW = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)"
 _UPSERT_TAIL = """
 ON CONFLICT DO UPDATE SET
     first_seen_ms = MIN(first_seen_ms, excluded.first_seen_ms),
     last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms),
-    packet_count = packet_count + 1,
+    packet_count = packet_count + excluded.packet_count,
     reply_count = reply_count + excluded.reply_count,
     byte_count = byte_count + excluded.byte_count,
     syn_count = syn_count + excluded.syn_count,
@@ -67,14 +67,14 @@ ON CONFLICT DO UPDATE SET
     http_path = CASE WHEN excluded.http_method IS NULL THEN http_path ELSE excluded.http_path END,
     tls_sni = COALESCE(excluded.tls_sni, tls_sni)
 """
-_FLOW_ROWS_PER_STATEMENT = 40  # 21 values per row stays under SQLite's older 999 variable limit
+_FLOW_ROWS_PER_STATEMENT = 40  # 22 values per row stays under SQLite's older 999 variable limit
 
 
 def _flow_values(values: dict) -> list:
     """The bound values of one flow, in the column order of _UPSERT_ROW."""
     return [values["host_id"], values["interface"], values["timestamp_ms"], values["timestamp_ms"],
             values["src_ip"], values["src_port"], values["dst_ip"], values["dst_port"], values["protocol"],
-            values["size"], values["direction"], values["tcp_flags"], values["dns_query"],
+            1, values["size"], values["direction"], values["tcp_flags"], values["dns_query"],
             values["http_method"], values["http_path"], values["tls_sni"], values["syn_count"],
             values["dns_query_count"], values["dns_response_count"], values["dns_response_bytes"],
             values["reply_count"]]
@@ -112,12 +112,49 @@ def _upsert_sessions(connection: sqlite3.Connection, host_id: str, interface: st
                            [value for session in chunk for value in session.values(host_id, interface)])
 
 
+def _metadata_rows(host: str, interface: str, batch: Sequence[Observation],
+                   replies: Sequence[bool]) -> list[list] | None:
+    """Fold repeated updates after ordered session tracking, matching the minute index."""
+    grouped = {}
+    for item, reply in zip(batch, replies):
+        if (item.dns_questions is not None or item.dns_query is not None or item.dns_response_size is not None
+                or item.http_method is not None or item.http_path is not None or item.tls_sni is not None
+                or (item.protocol == "TCP" and item.tcp_flags is None)):
+            return None  # Preserve application metadata ordering and nullable SYN counts.
+        at = item.timestamp_ms
+        key = (item.src_ip, item.src_port, item.dst_ip, item.dst_port, item.protocol, at//60000)
+        syn = int(item.protocol == "TCP" and bool((item.tcp_flags or 0) & 2))
+        row = grouped.get(key)
+        if row is None:
+            grouped[key] = [host, interface, at, at, *key[:5], 1, item.size, item.direction,
+                            item.tcp_flags, None, None, None, None, syn, 0, 0, 0, int(reply)]
+        else:
+            row[2] = min(row[2], at)
+            row[3] = max(row[3], at)
+            row[9] += 1
+            row[10] += item.size
+            if item.tcp_flags is not None:
+                row[12] = (row[12] or 0) | item.tcp_flags
+            row[17] += syn
+            row[21] += int(reply)
+    return list(grouped.values())
+
+
 def store_observations(connection: sqlite3.Connection, host_id: str, interface: str,
                        batch: Sequence[Observation], *, replies: Sequence[bool] | None = None,
                        sessions: Sequence[Session] = ()) -> None:
     """Merge one batch atomically. SQLite's unique flow index also covers absent ports."""
     if replies is not None and len(replies) != len(batch):
         raise ValueError("One reply classification is required per observation")
+    if replies is not None and len(batch) > 1:
+        rows = _metadata_rows(host_id, interface, batch, replies)
+        if rows is not None:
+            with write_transaction(connection):
+                for start in range(0, len(rows), _FLOW_ROWS_PER_STATEMENT):
+                    _upsert_flows(connection, rows[start:start+_FLOW_ROWS_PER_STATEMENT])
+                if sessions:
+                    _upsert_sessions(connection, host_id, interface, sessions)
+            return
     context = {"host_id": host_id, "interface": interface}
     with write_transaction(connection):
         pending: list[list] = []
