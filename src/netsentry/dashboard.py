@@ -21,6 +21,7 @@ if not __package__:
         sys.path.insert(0, source_root)
 
 from netsentry import attribution
+from netsentry import learning
 from netsentry.database import connect
 from netsentry.settings import Settings, SettingsError, load_settings
 
@@ -380,6 +381,58 @@ def actions(settings: Settings) -> None:
           "No prevention audit entries match this view.")
 
 
+def learning_view(settings: Settings) -> None:
+    """Display learning time, data quality, review boundaries and the paired detector results."""
+    path = learning.location(settings)
+    if not path.is_file():
+        st.info("No learning sessions yet. Start the passive collector on the monitored computer.")
+        st.code("python scripts/learn.py start")
+        return
+    result = learning.report(path, settings.learning.target_days)
+    elapsed = result["monitored_ms"] / learning.HOUR
+    trusted = result["trusted_minutes"] / 60
+    a,b,c = st.columns(3)
+    a.metric("Monitored hours",f"{elapsed:.2f}")
+    b.metric("Trusted hours",f"{trusted:.2f}")
+    c.metric("Quarantined minutes",result["quarantined"])
+    st.caption(f"Collector · {result['status']}    |    Last sample · {utc(result['last_ms'])} UTC"
+               f"    |    {result['sessions']} sessions    |    {result['gaps']} gaps")
+    for label, hours, goal in (("Observation", elapsed, 24), ("Baseline review", trusted, 168),
+                               ("Collection target", elapsed, result["target_days"]*24)):
+        st.progress(min(hours/goal, 1.0),text=f"{label} · {hours:.2f} of {goal} hours")
+    st.subheader("False-alarm review")
+    exposure = result["inbound_tcp_buckets"]
+    st.caption("Inbound TCP flow buckets in complete minutes · " +
+               " · ".join(f"{k.replace('_',' ').upper()} {v:,.0f}" for k,v in exposure.items()))
+    st.caption(f"{result['reviewed_normal']} complete minutes independently reviewed as normal. "
+               "Rates require a review. The comparison disables repeated scans and short exchanges. "
+               "DNS content rules are unavailable in this metadata-only mode.")
+    table(result["rules"],{"variant":"Rules","detector":"Detector","alerts":"Alerts",
+          "false_alarms":"Reviewed false alarms","per_normal_hour":"Per normal hour"},"No rule alerts yet.")
+    table(result["conditions"],{"basis":"First trigger","service":"Destination port","alerts":"Alerts",
+          "reviewed_false_alarms":"Reviewed false alarms"},"No alerts started by either new condition.")
+    rows = query(path,"""SELECT start_ms,detector,confidence,basis,app,service,hits FROM learning_alerts
+        WHERE variant='current' ORDER BY id DESC LIMIT 30""")
+    table(rows,{"start_ms":"First (UTC)","detector":"Detector","basis":"Evidence","confidence":"Confidence",
+          "app":"Application","service":"Destination port","hits":"Matched anchors"},"No current alerts.")
+    st.subheader("Recent collection")
+    rows = query(path,"""SELECT minute AS bucket_ms, observed_ms/1000.0 AS seconds,flows,packets,bytes,
+        matched,review,suspect,issue FROM learning_minutes WHERE analyzed=1 ORDER BY minute DESC LIMIT 30""")
+    table(rows,{"bucket_ms":"Minute (UTC)","seconds":"Seconds","flows":"Flows","packets":"Packets",
+          "bytes":"Bytes","matched":"Attributed","review":"Review","suspect":"Quarantine","issue":"Quality"},
+          "Waiting for the first closed minute.")
+    rows = query(path,"SELECT start_ms,end_ms,reason FROM learning_gaps ORDER BY id DESC LIMIT 20")
+    table(rows,{"start_ms":"Gap began (UTC)","end_ms":"Ended (UTC)","reason":"Reason"},"No gaps recorded.")
+    st.subheader("Application activity in the latest 60 finalized minutes")
+    rows = query(path,"""WITH recent AS (SELECT apps FROM learning_minutes
+        WHERE analyzed=1 ORDER BY minute DESC LIMIT 60)
+        SELECT json_extract(j.value,'$[0]') AS app,SUM(json_extract(j.value,'$[1]')) AS flows,
+            SUM(json_extract(j.value,'$[2]')) AS upload,SUM(json_extract(j.value,'$[3]')) AS download
+        FROM recent,json_each(recent.apps) j GROUP BY 1 ORDER BY upload+download DESC LIMIT 25""")
+    table(rows,{"app":"Application","flows":"Flows","upload":"Sent bytes","download":"Received bytes"},
+          "No application activity yet.")
+
+
 def health(settings: Settings) -> None:
     """Report stored collection timestamps and counts without inferring worker liveness."""
     path = settings.database.path
@@ -427,6 +480,7 @@ PAGES = (
     ("Processes","processes","memory",processes),
     ("Flows","flows","swap_horiz",flows),
     ("Actions","actions","history",actions),
+    ("Learning","learning","school",learning_view),
     ("System Health","system-health","monitor_heart",health),
 )
 
@@ -442,7 +496,7 @@ def make_page(title: str, slug: str, icon: str, view: Callable[[Settings],None],
 
 
 def main() -> None:
-    """Launch all eight pages against the selected NetSentry configuration."""
+    """Launch the dashboard against the selected NetSentry configuration."""
     st.set_page_config(page_title="NetSentry",page_icon=":material/shield:",layout="wide")
     try:
         settings = load_settings()

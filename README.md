@@ -287,6 +287,12 @@ Open [NetSentry](http://127.0.0.1:8501). The dashboard reads the configured SQLi
 
 To see new Wi-Fi traffic, run `python run_netsentry.py --capture --interface "Wi-Fi"` in a second activated terminal. Live Events, Alerts, Forecasts, Processes, Flows and Actions explore recorded telemetry. System Health shows the latest stored timestamp for each source. All displayed observation times are UTC.
 
+## Passive learning on the monitored laptop
+
+Choose a single adapter under `learning.interface` in `config/settings.yaml` (default `Wi-Fi`). With the virtual environment active, run `python scripts/learn.py start`. In a second terminal use `python scripts/learn.py status` or `python scripts/learn.py pause`. To continue after a pause or restart, run `python scripts/learn.py resume`. No login task is installed.
+
+The Learning page reads its own database beside the configured database, under `learning/learning.db`. Only independently reviewed, complete, unflagged minutes with traffic qualify for export. See [Part 7 learning and false-alarm checks](./docs/PART7_LEARNING.md) for review commands, scope and measured limitations.
+
 ## Offline forecast evaluation
 
 Use `python training\run_evaluation.py --db PATH --labels PATH --out FOLDER` for a chronological horizon sweep on an existing recordings JSON. Add `--with-rule-state` to include the causal rule-state ablation. To convert per-run metadata and produce a complete report from a read-only database copy, follow the [Forecast Lab Runbook](./docs/FORECAST_RUNBOOK.md) and run `python scripts\run_forecast_pipeline.py`.

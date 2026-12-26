@@ -127,7 +127,7 @@ def _tls_name(data: bytes) -> str | None:
     return None
 
 
-def _observation(packet: Packet, local_ips: set[str]) -> Observation | None:
+def _observation(packet: Packet, local_ips: set[str], *, network_only: bool = False) -> Observation | None:
     """Extract the outer IP five-tuple without following tunnels or quoted ICMP packets."""
     layer = packet
     while layer and not isinstance(layer, (IP, IPv6)):
@@ -181,11 +181,11 @@ def _observation(packet: Packet, local_ips: set[str]) -> Observation | None:
             seq, ack = int(transport.seq), int(transport.ack)
             # The dissected TCP segment excludes Ethernet padding.
             length = max(0, len(transport.original) - 4 * int(transport.dataofs or 5))
-            data = app.original or (app.load if isinstance(app, Raw) else b"")
+            data = b"" if network_only else app.original or (app.load if isinstance(app, Raw) else b"")
             if data:
                 method, path = _http_request(data)
                 sni = _tls_name(data)
-        if isinstance(app, DNS) and {sport, dport} & {53, 5353, 5355}:
+        if not network_only and isinstance(app, DNS) and {sport, dport} & {53, 5353, 5355}:
             if not app.qr:
                 questions = tuple(name for q in app.qd if (name := _hostname(q.qname)) is not None)
                 query = questions[0] if questions else None
@@ -232,7 +232,8 @@ class _Inbox:
     """Bound the packet callback's work and queue only immutable observations."""
 
     def __init__(self, capacity: int, local_ips: set[str], stats: CaptureStats,
-                 interface: str = "", duplicates: _Duplicates | None = None) -> None:
+                 interface: str = "", duplicates: _Duplicates | None = None, network_only: bool = False) -> None:
+        self.network_only = network_only
         self.queue: Queue[Observation] = Queue(maxsize=capacity)
         self.local_ips = local_ips
         self.stats = stats
@@ -244,7 +245,7 @@ class _Inbox:
         """Ignore non-IP traffic and count parse failures and drop-newest overflow."""
         self.stats.received_packets += 1
         try:
-            observation = _observation(packet, self.local_ips)
+            observation = _observation(packet, self.local_ips, network_only=self.network_only)
             if observation is None:
                 self.stats.ignored_packets += 1
             elif self.duplicates is None:
@@ -382,10 +383,10 @@ def _denied(exc: Exception) -> bool:
 
 
 def _listen(iface: NetworkInterface, path: Path, capacity: int, stop: Event,
-            stats: CaptureStats, duplicates: _Duplicates | None) -> None:
+            stats: CaptureStats, duplicates: _Duplicates | None, network_only: bool = False) -> None:
     """Run one socket lifetime. Drain and retire its tracker before reopening."""
     name = iface.name
-    inbox = _Inbox(capacity, _local_ips(iface), stats, name, duplicates)
+    inbox = _Inbox(capacity, _local_ips(iface), stats, name, duplicates, network_only)
     finished, failed = Event(), Event()
     writer = Thread(target=_write_flows, name="netsentry-sqlite",
                     args=(inbox, path, socket.gethostname(), name, finished, failed))
@@ -438,7 +439,7 @@ _RETRY_SECONDS = 1.0
 
 
 def _adapter(iface: NetworkInterface, path: Path, capacity: int, stop: Event,
-             duplicates: _Duplicates | None) -> CaptureStats:
+             duplicates: _Duplicates | None, network_only: bool = False) -> CaptureStats:
     """Reconnect a dropped adapter without interrupting the other listeners."""
     stats = CaptureStats()
     name = iface.name
@@ -455,7 +456,7 @@ def _adapter(iface: NetworkInterface, path: Path, capacity: int, stop: Event,
                     available = False
             if available:
                 try:
-                    _listen(iface, path, capacity, stop, stats, duplicates)
+                    _listen(iface, path, capacity, stop, stats, duplicates, network_only)
                     if stop.is_set():
                         break
                     waiting = False
@@ -484,7 +485,7 @@ def _adapter(iface: NetworkInterface, path: Path, capacity: int, stop: Event,
 
 
 def run_capture(settings: CaptureSettings, database_path: Path,
-                stop_event: Event | None = None) -> CaptureStats:
+                stop_event: Event | None = None, *, network_only: bool = False) -> CaptureStats:
     """Capture on each distinct selected adapter and return totals after all writers drain."""
     stop = stop_event if stop_event is not None else Event()
     names = [None] if settings.interface is None else settings.interface.split(",")
@@ -503,7 +504,7 @@ def run_capture(settings: CaptureSettings, database_path: Path,
             try:
                 for iface in adapters.values():
                     futures.append(pool.submit(_adapter, iface, database_path,
-                                               settings.queue_limit, stop, duplicates))
+                                               settings.queue_limit, stop, duplicates, network_only))
                 LOG.info("Live capture started on %d adapter(s)", len(adapters))
                 for future in as_completed(futures):
                     future.result()

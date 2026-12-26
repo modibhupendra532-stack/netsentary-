@@ -165,6 +165,22 @@ class LoggingSettings:
 
 
 @dataclass(frozen=True)
+class LearningSettings:
+    """Passive, dedicated collector defaults. Learning is started explicitly."""
+
+    interface: str = field(default_factory=lambda: "Wi-Fi")
+    sample_seconds: int = field(default_factory=lambda: 5)
+    target_days: int = field(default_factory=lambda: 15)
+    reserve_mb: int = field(default_factory=lambda: 2048)
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.sample_seconds <= 10 or not 7 <= self.target_days <= 30:
+            raise SettingsError("Learning needs a 1–10 second sample interval and 7–30 target days")
+        if "," in self.interface or self.reserve_mb < 256:
+            raise SettingsError("Learning needs one interface and at least 256 MB of disk reserve")
+
+
+@dataclass(frozen=True)
 class Settings:
     app: AppSettings
     database: DatabaseSettings
@@ -177,6 +193,7 @@ class Settings:
     prevention: PreventionSettings
     dashboard: DashboardSettings
     logging: LoggingSettings
+    learning: LearningSettings = field(default_factory=LearningSettings)
 
 
 def _section(document: dict, name: str, model: type[T], config_dir: Path) -> T:
@@ -234,6 +251,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
         if not isinstance(document, dict):
             raise SettingsError("top level must be a mapping")
         document.setdefault("risk", {})
+        document.setdefault("learning", {})
         sections = {field.name: _section(document, field.name, field.type, config_file.parent)
                     for field in fields(Settings)}
         unknown = document.keys() - sections.keys()

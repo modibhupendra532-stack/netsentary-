@@ -246,6 +246,21 @@ def test_alert_investigation_shows_evidence_and_supporting_flows(dashboard_confi
     assert "Replies" in app.dataframe[1].value.columns
 
 
+def test_learning_view(dashboard_config):
+    """The page should work both before and after the first learning session."""
+    from streamlit.testing.v1 import AppTest
+    from netsentry import learning
+    from netsentry.settings import load_settings
+
+    app = AppTest.from_string("from netsentry import dashboard\ndashboard.learning_view(dashboard.load_settings())",
+                              default_timeout=25).run()
+    assert not app.exception and app.info
+    learning.initialize(learning.location(load_settings()))
+    app.run()
+    assert not app.exception and len(app.metric) == 3
+    assert len(app.dataframe[0].value) == 9
+
+
 def test_dashboard_home_updates_latest_ten(dashboard_config):
     """Exercise Home, its bounded table and chart across a committed database change."""
     from streamlit.testing.v1 import AppTest
@@ -257,7 +272,7 @@ def test_dashboard_home_updates_latest_ten(dashboard_config):
     app = AppTest.from_file(str(Path(dashboard.__file__)), default_timeout=25).run()
     assert not app.exception and not app.error
     assert app.dataframe[0].value["ID"].tolist() == list(range(12, 2, -1))
-    assert len(app.get("page_link")) == 8
+    assert len(app.get("page_link")) == 9
     with connect(dashboard_config) as db:
         add_event(db, "new-host", NOW + 100, 50)
     app.run()
