@@ -20,7 +20,7 @@ import psutil
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from netsentry import anomaly, learning as ledger, memory, tuning
+from netsentry import anomaly, endpoint, learning as ledger, memory, slow, tuning
 from netsentry.database import connect, write_transaction
 from netsentry.learning_rules import analyze, compact
 from netsentry.settings import Settings, SettingsError, load_settings
@@ -111,7 +111,7 @@ def sample(path: Path, session: int, started: int, settings: Settings, deadline:
             return True
 
 
-def finalize(path: Path, cutoff: int, correlation_seconds: int) -> None:
+def finalize(path: Path, cutoff: int, correlation_seconds: int, endpoint_path: Path | None = None) -> None:
     """Run detection before memory. Retry unfinished summaries on the next cycle."""
     analyze(path, cutoff, correlation_seconds)
     try:
@@ -119,10 +119,15 @@ def finalize(path: Path, cutoff: int, correlation_seconds: int) -> None:
     except (sqlite3.Error, ValueError, OverflowError) as exc:
         LOG.error("Memory refresh deferred (%s)", type(exc).__name__)
         return
+    ml = {}
     try:
-        anomaly.report(path, publish=True)
+        ml = anomaly.report(path, publish=True)
     except (sqlite3.Error, ValueError, OverflowError, KeyError, TypeError, IndexError, OSError) as exc:
         LOG.error("Anomaly scoring deferred (%s)", type(exc).__name__)
+    try:
+        slow.run(path, endpoint_path, ml)
+    except (sqlite3.Error, ValueError, OverflowError, KeyError, TypeError, IndexError, OSError) as exc:
+        LOG.error("Extended analysis deferred (%s)", type(exc).__name__)
 
 
 def collect(settings: Settings, *, automatic: bool = False) -> None:
@@ -167,7 +172,8 @@ def collect(settings: Settings, *, automatic: bool = False) -> None:
                     now = ledger.now_ms()
                     if task is None and now >= next_analysis:
                         cutoff = now-max(20_000, (settings.correlation.window_seconds+10)*1000)
-                        task = pool.submit(finalize, path, cutoff, settings.correlation.window_seconds)
+                        task = pool.submit(finalize, path, cutoff, settings.correlation.window_seconds,
+                                           endpoint.location(settings))
                         next_analysis = now+30_000
                     elif task is None and now >= next_compact:
                         task = pool.submit(compact, path, now)
@@ -192,7 +198,7 @@ def collect(settings: Settings, *, automatic: bool = False) -> None:
                     if final > recorded:
                         db.execute("UPDATE learning_minutes SET issue='capture_loss' WHERE minute+60000>?",
                                    (ledger.now_ms()-20_000,))
-                finalize(path, ledger.now_ms(), settings.correlation.window_seconds)
+                finalize(path, ledger.now_ms(), settings.correlation.window_seconds, endpoint.location(settings))
     finally:
         with connect(path) as db, write_transaction(db):
             db.execute("UPDATE learning_sessions SET ended_ms=?,reason=? WHERE id=?",
@@ -205,7 +211,7 @@ def collect(settings: Settings, *, automatic: bool = False) -> None:
 def main(argv: list[str] | None = None) -> int:
     """Explicit start/resume runs in the foreground. A worker resumes only if requested."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("start","pause","resume","worker","status","periods","review","export","memory"))
+    parser.add_argument("command", choices=("start","pause","resume","worker","status","periods","review","export","memory","slow"))
     parser.add_argument("--scope", choices=memory.SCOPES, default="network")
     parser.add_argument("--subject", help="Application or ledger-local identity from a memory report")
     parser.add_argument("--config", type=Path)
@@ -236,6 +242,9 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(ledger.periods(path), indent=2))
         elif args.command == "memory":
             print(json.dumps(memory.report(path, args.scope, args.subject), indent=2))
+        elif args.command == "slow":
+            print(json.dumps(slow.report(path, endpoint.location(settings), end_ms=args.end_ms,
+                                         thresholds=settings.detection.thresholds), indent=2))
         else:
             print(json.dumps(ledger.report(path, settings.learning.target_days), indent=2))
     except (ValueError, OSError, sqlite3.Error, RuntimeError, psutil.Error, SettingsError) as exc:

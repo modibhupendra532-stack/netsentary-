@@ -20,7 +20,7 @@ if not __package__:
     if source_root not in sys.path:
         sys.path.insert(0, source_root)
 
-from netsentry import anomaly, attribution, datasets, endpoint, memory, statistical
+from netsentry import anomaly, attribution, datasets, endpoint, memory, slow, statistical
 from netsentry import learning
 from netsentry.database import connect
 from netsentry.settings import Settings, SettingsError, load_settings
@@ -460,6 +460,37 @@ def endpoint_view(settings: Settings) -> None:
           "cursor":"Record cursor","resets":"Resets","skipped":"Skipped observations"},"Waiting for a poll.")
 
 
+def slow_view(settings: Settings) -> None:
+    """Show retained observations, audit visibility and a timeline per review signal."""
+    result = slow.report(learning.location(settings), endpoint.location(settings),
+                         thresholds=settings.detection.thresholds)
+    if result["status"] == "waiting":
+        st.info("Waiting for the learning worker to summarize complete minutes.")
+        return
+    st.caption(f"Seven days ending {utc(result['end_ms'])} UTC · Review only. "
+               "Scores prioritize investigation. They do not estimate attack probability.")
+    if time_ns()//1_000_000-result["end_ms"] > 3*learning.MINUTE:
+        st.warning("The latest finalized minute is stale. Check Learning Mode.")
+    a,b,c = st.columns(3)
+    a.metric("Network minutes covered", f"{result['covered_minutes']:,} / 10,080")
+    b.metric("Security log", result["security"].replace("_", " ").title())
+    c.metric("Findings", len(result["findings"]))
+    if result["security"] != "ok":
+        st.warning("Windows Security audit coverage is incomplete. Login and resource evidence may be missing.")
+    if result["status"] == "partial":
+        st.info("Unobserved time has no network evidence. Gaps are excluded.")
+    rows = result["findings"]
+    table([dict(r, ref=r["subject"][:12]) for r in rows],
+          {"kind":"Pattern", "ref":"Local reference", "score":"Score", "first_ms":"First (UTC)",
+           "last_ms":"Last (UTC)", "active_hours":"Active hours", "days":"Days"},
+          "No qualifying patterns in the available observations.")
+    if rows:
+        index = st.selectbox("Inspect evidence", range(len(rows)),
+                             format_func=lambda i: f"{i+1} · {rows[i]['kind']} · {rows[i]['subject'][:12]}")
+        st.json(rows[index]["evidence"])
+        table(rows[index]["timeline"], {"hour_ms":"Hour (UTC)", "observations":"Observations"}, "")
+
+
 def anomaly_view(settings: Settings) -> None:
     """Show isolated anomaly scores with explicit coverage and holdout support."""
     result = anomaly.report(learning.location(settings))
@@ -682,6 +713,7 @@ PAGES = (
     ("Memory","memory","history",memory_view),
     ("Statistics","statistics","monitoring",statistical_view),
     ("ML Anomalies","anomalies","insights",anomaly_view),
+    ("Slow Activity","slow-activity","timeline",slow_view),
     ("Datasets","datasets","dataset",dataset_view),
     ("System Health","system-health","monitor_heart",health),
 )
@@ -692,7 +724,7 @@ def make_page(title: str, slug: str, icon: str, view: Callable[[Settings],None],
     def render() -> None:
         st.title("Live overview" if title == "Home" else title)
         seconds = settings.dashboard.refresh_seconds
-        live(view, settings, max(30, seconds) if view in (statistical_view, anomaly_view) else seconds)
+        live(view, settings, max(30, seconds) if view in (statistical_view, anomaly_view, slow_view) else seconds)
         if title == "Home":
             live(latest_flows, settings, 2)
     return st.Page(render,title=title,icon=f":material/{icon}:",url_path=slug,default=title=="Home")
