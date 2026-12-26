@@ -133,7 +133,7 @@ def _snapshot(db: sqlite3.Connection, minutes: list[int]) -> tuple[str, dict]:
 
 def _verify(db: sqlite3.Connection, model: dict) -> None:
     """Invalidate a version if a reviewed observation is missing, edited or withdrawn."""
-    if (model["schema"] not in (1, 2) or tuple(model["features"]) != FEATURES
+    if (model["schema"] not in (1, 2, 3) or tuple(model["features"]) != FEATURES
             or _snapshot(db, model["minutes"])[0] != model["snapshot"]):
         raise ValueError("Model reference changed")
 
@@ -165,7 +165,10 @@ def train(path: Path, *, reference: str | None = None) -> dict:
         if len(minutes) < 80:
             raise ValueError("Need at least 80 trusted minutes")
         fingerprint, rows = _snapshot(db, minutes)
-        patterns = {at: activity.read(db, at, counts[0]) for at, counts in rows["network", "all"]}
+        patterns = {}
+        for at, counts in rows["network", "all"]:
+            group = activity.collect(db, at, counts[0])
+            patterns[at] = group.features() if group is not None else None
     n = len(minutes)
     first, second = n*3//5, n*4//5
     cut, holdout = minutes[first], minutes[second]
@@ -192,7 +195,7 @@ def train(path: Path, *, reference: str | None = None) -> dict:
                 models[scope][name] = fit
     if "all" not in models["network"]:
         raise ValueError("Insufficient varied network activity")
-    model = dict(schema=2, features=FEATURES, snapshot=fingerprint, minutes=minutes,
+    model = dict(schema=3, features=FEATURES, snapshot=fingerprint, minutes=minutes,
                  partitions=[first, second-first, n-second], models=models)
     body = _encode(model)
     version = _digest(body)
@@ -299,25 +302,39 @@ def _evaluate(db: sqlite3.Connection, version: str, model: dict, end: int) -> di
     if start > end:
         return dict(status="waiting_for_new_data", minute=end, version=version)
     rows = db.execute(f"""SELECT a.minute,a.kind,a.subject,a.flows,a.packets,a.upload,a.download,
-        a.connections,l.review,l.suspect FROM memory_activity a JOIN memory_minutes m USING(minute)
-        JOIN (SELECT minute,review,suspect FROM learning_minutes
+        a.connections,l.review,l.session FROM memory_activity a JOIN memory_minutes m USING(minute)
+        JOIN (SELECT minute,review,session FROM learning_minutes
               WHERE {learning.GOOD} AND review IN ('normal','pending')) l USING(minute)
         WHERE m.status='ok' AND a.minute BETWEEN ? AND ? AND a.kind IN (?,?,?)
-        ORDER BY a.minute,a.kind,a.subject""", (start, end, *SCOPES))
+        ORDER BY a.minute,a.kind,a.subject""", (max(model["minutes"][-1]+MINUTE, start-30*MINUTE), end, *SCOPES))
+    links = []
+    pairs = activity.PairHistory()
+    salt = db.execute("SELECT salt FROM memory_settings").fetchone()[0]
     current, flags, drift = [], [], []
     observed = set()
     history = defaultdict(Counter)
     for row in rows:
         at, scope, subject = row[:3]
-        observed.add(at)
         member = model["models"][scope].get(subject)
+        contacts = None
+        if member and "contacts" in member:
+            group = activity.collect(db, at, row[3])
+            if group is not None:
+                contacts = group.features()
+                if "repeated_breadth" in member["contacts"] and not _shadow(member):
+                    for pair, minute, anchor, relation in pairs.step(at, row[9], group, member["contacts"]):
+                        if minute >= start:
+                            links.append(dict(pair=memory._key(salt, "tcp_pair", *pair),
+                                              minute_ms=minute, anchor_ms=anchor, relation=relation))
+        if at < start:
+            continue
+        observed.add(at)
         identity = dict(scope=scope, subject=subject)
         if member is None:
             if at == end:
                 current.append(dict(**identity, status="unknown", score=None, threshold=None, context=[],
                                     diagnostic=None))
             continue
-        contacts = activity.read(db, at, row[3]) if "contacts" in member else None
         evidence = _evidence(member, tuple(row[3:8]), contacts)
         counts = history[scope, subject]
         counts["scored"] += 1
@@ -337,6 +354,7 @@ def _evaluate(db: sqlite3.Connection, version: str, model: dict, end: int) -> di
                  for scope in SCOPES}
     return dict(status="ok" if end in observed else "incomplete", version=version, minute=end,
                 covered=len(observed), current=current, drift=drift, evaluation=evaluated, flags=flags,
+                links=sorted(links, key=lambda r: (r["minute_ms"],r["pair"])),
                 quality=_summary(version, model)["results"])
 
 

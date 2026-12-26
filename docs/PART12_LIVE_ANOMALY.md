@@ -86,3 +86,13 @@ python scripts/anomaly.py benchmark 5d8d76e81ec481c6183ec7b6ab6a8ae45672bb0afb96
 ```
 
 The revised comparison flagged 11 of 24 attack-labelled minutes and 2 of 116 benign minutes. The earlier forest alone flagged 2 and 0 respectively. The result combines a directional forest decision and learned contact limits. The extra sensitivity came with additional false flags. Thirteen attack-labelled minutes remained unflagged. The replay uses bidirectional flow records with no endpoint reply counter and a previously inspected test set. This is a regression comparison only.
+
+## Directed-pair review of the thirteen misses
+
+The next version adds a measure of repeated contacts across multiple services on the same directed pair. It computes the largest k for which at least k distinct destination ports each received at least k short TCP contacts in a minute. A direct crossing requires exceeding the maximum from normal training and calibration, with a minimum limit of two. The prior broad fan-out signal can also anchor a pair. Single-port retries do not qualify on this new measure.
+
+After a direct crossing, activity on that same directed IP pair can supply context across protocols for 30 minutes. A weak contact never renews this window. A direct observation can also link up to five previous minutes for retrospective investigation. A session change, unobserved minute or incomplete capture breaks the chain. The live ledger retains only pair aliases and times for these links. Shared infrastructure can produce unrelated activity on one pair.
+
+Re-run the benchmark command above and inspect `pair_context`. The unchanged chronological split produced 18 direct crossings among 24 labelled minutes. For the 13 previous misses, seven were now detected directly, five were linked as follow-ups and one was identified retrospectively. The latter six remain direct misses. Two of 116 benign minutes were directly flagged, and three additional benign minutes were linked as context only. Held-out source and destination labels are matched after scoring. All the attack-labelled observations came from the same directed pair. These data informed the feature change, so these results are regression evidence and cannot establish independent accuracy.
+
+The Windows candidate reused exactly the previous 118-minute split. The 19 later reviewed minutes remained outside training. Across them the new model produced zero network flags, four application flags in 93 scored identity-minutes, zero process flags in 55 scored identity-minutes and zero pair links. The previous version had the same flag counts.

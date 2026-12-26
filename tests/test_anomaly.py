@@ -213,3 +213,48 @@ def test_upper_tail_and_contact_pattern(ledger):
         assert activity.read(db, T, 4) is None
     append(ledger, 100, 120)
     assert anomaly.train(ledger, reference=version)["version"] == version
+
+
+def test_repeated_breadth_keeps_direction_and_does_not_extend_on_weak_evidence():
+    """No labels enter detection. Context never promotes a singleton to a direct finding."""
+    from netsentry import activity
+    limits = activity.fit([(1,1,1,0)]*32, [(2,2,2,1)]*16)
+    repeated = activity.Contacts()
+    for port in (22, 80, 443):
+        for _ in range(4):
+            repeated.add("a","b",port,2)
+    assert repeated.features() == (3,1,4,3)
+    assert activity.peak(limits,repeated.features())[1] == "repeated_breadth"
+    weak = activity.Contacts()
+    weak.add("a","b",443,80)
+    weak.add("b","a",443,2)
+    state = activity.PairHistory()
+    assert state.step(T,1,weak,limits) == []
+    assert state.step(T+M,1,repeated,limits) == [(("a","b"),T,T+M,"prior"),
+                                               (("a","b"),T+M,T+M,"direct")]
+    for i in range(2,32):
+        assert state.step(T+i*M,1,weak,limits) == [(("a","b"),T+i*M,T+M,"followup")]
+    assert state.step(T+32*M,1,weak,limits) == []
+    state.step(T+33*M,1,repeated,limits)
+    assert not state.step(T+34*M,2,weak,limits)
+    state.step(T+35*M,2,repeated,limits)
+    assert not state.step(T+37*M,2,weak,limits)
+    other = activity.Contacts()
+    other.observe("a", "b", "UDP", 443, 2)
+    other.observe("a", "b", "ICMP", None, 4)
+    assert other.features() == (0,0,0,0)
+    state.step(T+38*M,2,repeated,limits)
+    assert state.step(T+39*M,2,other,limits) == [(("a","b"),T+39*M,T+38*M,"followup")]
+
+
+def test_breadth_does_not_pool_unrelated_peers():
+    from netsentry import activity
+    group = activity.Contacts()
+    for dst in ("one", "two", "three"):
+        for _ in range(8):
+            group.add("a",dst,443,1)
+    assert group.features()[-1] == 0
+    limits = activity.fit([(1,1,1,2)]*32, [(9,1,1,5)]*16)
+    assert limits["repeated_breadth"] == 5
+    assert activity.peak(limits,(1,1,1,5))[0] == 1
+    assert activity.peak(limits,(1,1,1,6))[0] > 1

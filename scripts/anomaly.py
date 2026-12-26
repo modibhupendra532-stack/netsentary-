@@ -45,24 +45,47 @@ def benchmark(path: Path, version: str, source: Path | None = None) -> dict:
     if source is not None:
         from netsentry import activity, dataset_sources
         contacts = {}
-        batch = dataset_sources._cic(source, contacts)
+        truth = {}
+        batch = dataset_sources._cic(source, contacts, truth)
         if batch.fingerprint != manifest["source_sha256"]:
             raise ValueError("Source does not match registered data")
-        patterns = {at: group.counts() for at, group in contacts.items()}
+        patterns = {at: group.features() for at, group in contacts.items()}
         def normal_patterns(part: str) -> list:
-            return [patterns.get(row[0], (0,0,0)) for row in rows
+            return [patterns.get(row[0], (0,0,0,0)) for row in rows
                     if row[2] == part and json.loads(row[-1])["benign"]]
         limits = activity.fit(normal_patterns("train"), normal_patterns("validation"))
         revised = {"benign_flagged":0, "attack_label_flagged":0}
-        for at, _, split, flows, packets, size, targets in rows:
+        history = activity.PairHistory()
+        classes = {}
+        pairs = {}
+        direct = set()
+        for at, session, split, flows, packets, size, targets in rows:
             if split != "test":
                 continue
             values = anomaly._values((flows, packets, size), width)
             high = max((x-c)/s for x,c,s in zip(values, forest["center"], forest["scale"])) >= 2.5
             hit = high and anomaly._score(forest, values) > forest["threshold"]
-            if hit or activity.peak(limits, patterns.get(at, (0,0,0)))[0] > 1:
+            values_at = patterns.get(at, (0,0,0,0))
+            if hit or activity.peak(limits, values_at[:3])[0] > 1:
                 revised["benign_flagged" if json.loads(targets)["benign"] else "attack_label_flagged"] += 1
+            classes[at] = bool(json.loads(targets)["benign"])
+            if hit or activity.peak(limits, values_at)[0] > 1:
+                direct.add(at)
+            for pair, minute, anchor, relation in history.step(at, session, contacts.get(at, activity.Contacts()), limits):
+                pairs.setdefault(minute, []).append((pair, relation))
         result["with_context"] = revised
+        # Only now match predictions to held-out labels. A coincident flag on another
+        # pair is not evidence for the labelled pair. Never backdate a real-time hit.
+        matched = dict(direct=0, followup=0, prior=0, unlinked=0)
+        for at, normal in classes.items():
+            if not normal:
+                relations = {rel for pair,rel in pairs.get(at, []) if pair in truth.get(at, set())}
+                matched[next((k for k in matched if k in relations), "unlinked")] += 1
+        result["pair_context"] = dict(limits=limits["repeated_breadth"],
+            benign_flagged=sum(classes[at] for at in direct),
+            attack_label_flagged=sum(not classes[at] for at in direct),
+            benign_linked_only=sum(classes[at] for at in pairs.keys()-direct),
+            matched_label_minutes=matched)
     return result
 
 

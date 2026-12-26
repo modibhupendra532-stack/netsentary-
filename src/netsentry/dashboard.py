@@ -533,6 +533,13 @@ def anomaly_view(settings: Settings) -> None:
     table([dict(row, detail=explain(row)) for row in result["flags"][::-1]],
           {"minute_ms":"Time (UTC)","scope":"Scope","subject":"Identity","basis":"Method","score":"Score",
            "threshold":"Threshold","detail":"Context"}, "No review flags in this window.")
+    if result.get("links"):
+        st.subheader("Related network activity")
+        st.caption("Prior and follow-up observations share a directed pair with a direct signal. "
+                   "They are context for review, not additional detections.")
+        table([dict(r, ref=r["pair"][:12]) for r in result["links"][::-1]],
+              {"minute_ms":"Observed (UTC)", "ref":"Pair", "relation":"Relation",
+               "anchor_ms":"Direct signal (UTC)"}, "")
 
 
 def statistical_view(settings: Settings) -> None:
