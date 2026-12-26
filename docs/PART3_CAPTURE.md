@@ -99,3 +99,13 @@ The focused suite passed 31 tests. The isolated full run of `python -m pytest -q
 ```text
 264 passed, 2 skipped in 164.35s (0:02:44)
 ```
+
+## Passive capture buffer follow-up · 26 December 2026
+
+[Npcap statistics](https://npcap.com/guide/wpcap/pcap_stats.html) report capture-buffer loss separately from the application queue. The original Wi-Fi learning session reported 11,869 driver drops during a burst with no queue overflow. The collector now requests a 32 MiB kernel buffer on each Windows pcap listener when opened. A zero `driver_buffer_bytes` indicates fallback to adapter defaults. This is handle-local. No operating-system or startup setting is changed.
+
+On a single Windows Ethernet-framed pcap handle, metadata-only learning now reads ordinary IP TCP/UDP headers from Scapy's raw receive interface and sends only observations to the queue. Other link types, IP extension headers, fragments, ordinary application-aware capture and multi-adapter duplicate detection still use Scapy dissection. `fast_packets` records how many packets followed the new header path.
+
+The original listener and a separate updated listener observed one ordinary HTTPS dependency download on Wi-Fi concurrently. The original counter rose from 11,869 to 19,318 (+7,449). The updated 65-second listener received 13,992 packets, ignored eight, stored 13,984 and reported zero driver drops, queue drops and malformed packets. SQLite totals matched stored counts. The parser, tracking and learning regression suite passed 46 tests. The test measured the combined change at the observed load. Larger or sustained bursts can still exhaust finite buffers, and earlier losses cannot be recovered. The ledger continues to exclude unreliable intervals.
+
+After a graceful restart on the existing ledger, the updated background process observed a repeat 12.7 MB transfer at 11.1 MB/s. The downloaded file hashes matched. At the next health check the collector had stored 12,296 packets, with the requested buffer active and both loss counters at zero.

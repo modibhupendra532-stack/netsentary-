@@ -329,3 +329,37 @@ def test_stalled_writer_uses_bounded_reserve_in_capture_order(tmp_path, monkeypa
             range(40000, 41201))
         assert db.execute("SELECT COUNT(*) FROM connection_sessions").fetchone()[0] == 1201
         assert db.execute("SELECT SUM(packet_count) FROM traffic_totals").fetchone()[0] == 1201
+
+
+@pytest.mark.parametrize("layer", [
+    IP(src="192.0.2.1", dst="192.0.2.2")/TCP(sport=45222, dport=80, flags="SA", seq=123, ack=456,
+                                           options=[("MSS",1460)])/Raw(b"GET /health HTTP/1.1\r\n\r\n"),
+    IP(src="192.0.2.2", dst="192.0.2.1")/UDP(sport=53,dport=3000)/DNS(qd=DNSQR(qname="example.org")),
+    IP(src="127.0.0.1",dst="127.0.0.1")/TCP(flags="S"),
+    IPv6(src="2001:db8::1",dst="ff02::1")/UDP()/Raw(b"meta"),
+    IPv6(src="2001:db8::2",dst="2001:db8::3")/TCP(flags="A")/Raw(b"data"),
+])
+def test_fast_learning_matches_scapy(layer):
+    """Header-only decode preserves event time, direction, flags, sequence and size."""
+    frame = decoded(capture.Ether(src="02:00:00:00:00:01",dst="02:00:00:00:00:02")/layer)
+    local = {"192.0.2.1"}
+    fast = capture._headers(frame.original,frame.time,local)
+    assert fast is not None and fast == capture._observation(frame,local,network_only=True)
+    assert not any((fast.http_method,fast.http_path,fast.tls_sni,fast.dns_query))
+
+
+def test_driver_fallback_and_bounded_drain(monkeypatch):
+    """Exercise readiness, ordinary headers, extension fallback and inactive driver."""
+    ether = capture.Ether(src="02:00:00:00:00:01",dst="02:00:00:00:00:02")
+    basic = bytes(ether/IP(src="192.0.2.1",dst="192.0.2.2")/TCP())
+    extended = bytes(ether/IPv6(src="2001:db8::1",dst="2001:db8::2")/IPv6ExtHdrDestOpt()/UDP())
+    assert capture._headers(basic[:38],75,set()) is None
+    assert capture._headers(extended,75,set()) is None
+    frames = iter([(capture.Ether,basic,75),(capture.Ether,extended,76),(None,None,None)])
+    listener = SimpleNamespace(closed=False,pcap_fd=SimpleNamespace(remaining=False),
+                               select=lambda *_: True,recv_raw=lambda: next(frames))
+    assert capture._npcap_buffer(listener) == 0
+    inbox = capture._Inbox(2,set(),capture.CaptureStats(),network_only=True)
+    capture._drain_headers(listener,inbox,Event())
+    assert inbox.stats.received_packets == 2 and inbox.stats.fast_packets == 1
+    assert [inbox.queue.get_nowait().timestamp_ms for _ in range(2)] == [75000,76000]

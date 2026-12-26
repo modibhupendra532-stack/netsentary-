@@ -6,17 +6,20 @@ import logging
 import re
 import socket
 import sqlite3
+import sys
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from ipaddress import ip_address
 from pathlib import Path
 from queue import Empty, Full, Queue
+from struct import unpack_from
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
 
 import psutil
-from scapy.all import DNS, IP, IPv6, TCP, UDP, conf, sniff
+from scapy.all import DNS, IP, IPv6, TCP, UDP, Ether, conf, sniff
 from scapy.interfaces import NetworkInterface, resolve_iface
 from scapy.layers.inet6 import IPv6ExtHdrFragment
 from scapy.packet import Packet, Raw
@@ -57,6 +60,8 @@ class CaptureStats:
     disconnects: int = 0
     reconnects: int = 0
     driver_drops: int | None = None
+    driver_buffer_bytes: int = 0
+    fast_packets: int = 0
 
 
 def _hostname(raw: bytes) -> str | None:
@@ -200,6 +205,56 @@ def _observation(packet: Packet, local_ips: set[str], *, network_only: bool = Fa
                        seq, ack, length)
 
 
+@lru_cache(maxsize=2048)
+def _address(packed: bytes) -> tuple[str, bool, bool]:
+    """Cache normalized addresses, never packet contents."""
+    addr = ip_address(packed)
+    addr = getattr(addr, "ipv4_mapped", None) or addr
+    return str(addr), addr.is_loopback, addr.is_multicast
+
+
+def _headers(raw: bytes, stamp: float, local: set[str]) -> Observation | None:
+    """Read ordinary Ethernet TCP/UDP headers. Defer other formats to Scapy."""
+    if len(raw) < 34:
+        return None
+    if raw[12:14] == b"\x08\x00" and raw[14] >> 4 == 4:
+        offset = 14 + (raw[14] & 15)*4
+        if offset < 34 or unpack_from("!H", raw, 20)[0] & 0x3fff:
+            return None
+        end = 14 + unpack_from("!H", raw, 16)[0]
+        proto, source, target = raw[23], raw[26:30], raw[30:34]
+    elif len(raw) >= 54 and raw[12:14] == b"\x86\xdd" and raw[14] >> 4 == 6:
+        offset = 54
+        end = 54 + unpack_from("!H", raw, 18)[0]
+        proto, source, target = raw[20], raw[22:38], raw[38:54]
+    else:
+        return None
+    if proto not in (6, 17) or end > len(raw) or end < offset + (20 if proto == 6 else 8):
+        return None
+    sport, dport = unpack_from("!HH", raw, offset)
+    seq = ack = flags = None
+    length = 0
+    if proto == 6:
+        header = (raw[offset+12] >> 4)*4
+        if header < 20 or offset+header > end:
+            return None
+        length = end-offset-header
+        seq, ack, bits = unpack_from("!IIH", raw, offset+4)
+        flags = bits & 0x1ff
+    src, src_loop, _ = _address(source)
+    dst, dst_loop, multicast = _address(target)
+    outgoing, incoming = src_loop or src in local, dst_loop or dst in local
+    if outgoing:
+        direction = "local" if incoming else "outbound"
+    else:
+        direction = "inbound" if incoming or multicast or dst == "255.255.255.255" else "unknown"
+    at = int(stamp*1000)
+    if not 0 <= at < 2**63:
+        raise ValueError("invalid timestamp")
+    return Observation(at, src, sport, dst, dport, _PROTOCOL[proto], len(raw), direction,
+                       flags, tcp_seq=seq, tcp_ack=ack, tcp_length=length)
+
+
 class _Duplicates:
     """Suppress exact timestamp/header matches across adapters only, after successful enqueue."""
 
@@ -241,11 +296,15 @@ class _Inbox:
         self.duplicates = duplicates
         self.end_reason = "capture_stop"
 
-    def receive(self, packet: Packet) -> None:
+    def receive(self, packet: Packet | Observation) -> None:
         """Ignore non-IP traffic and count parse failures and drop-newest overflow."""
         self.stats.received_packets += 1
         try:
-            observation = _observation(packet, self.local_ips, network_only=self.network_only)
+            if isinstance(packet, Observation):
+                self.stats.fast_packets += 1
+                observation = packet
+            else:
+                observation = _observation(packet, self.local_ips, network_only=self.network_only)
             if observation is None:
                 self.stats.ignored_packets += 1
             elif self.duplicates is None:
@@ -382,6 +441,44 @@ def _denied(exc: Exception) -> bool:
             or any(word in str(exc).lower() for word in ("permission", "access is denied", "permitted")))
 
 
+def _npcap_buffer(listener: object) -> int:
+    """Request 32 MiB per open Windows listener before reading. Never tune the system globally."""
+    handle = getattr(getattr(listener, "pcap_fd", None), "pcap", None)
+    if sys.platform != "win32" or not handle:
+        return 0
+    size = 32*1024**2
+    try:
+        from scapy.libs.winpcapy import pcap_setbuff
+        if pcap_setbuff(handle, size) == 0:
+            return size
+    except (ImportError, AttributeError, OSError, TypeError):
+        pass
+    LOG.warning("Npcap buffer request failed. Keeping the adapter default")
+    return 0
+
+
+def _drain_headers(listener, inbox: _Inbox, stop: Event) -> None:
+    """Read one bounded slice using the existing Scapy pcap socket and its readiness event."""
+    deadline = monotonic()+0.4
+    while not stop.is_set() and not listener.closed:
+        remaining = deadline-monotonic()
+        if remaining <= 0 or (not listener.pcap_fd.remaining and not listener.select([listener], remaining)):
+            return
+        layer, raw, stamp = listener.recv_raw()
+        if raw is None:
+            return
+        try:
+            item = _headers(raw, stamp, inbox.local_ips)
+            if item is None:
+                item = layer(raw)
+                item.time = stamp
+        except (ValueError, TypeError, IndexError, OverflowError):
+            inbox.stats.received_packets += 1
+            inbox.stats.malformed_packets += 1
+            continue
+        inbox.receive(item)
+
+
 def _listen(iface: NetworkInterface, path: Path, capacity: int, stop: Event,
             stats: CaptureStats, duplicates: _Duplicates | None, network_only: bool = False) -> None:
     """Run one socket lifetime. Drain and retire its tracker before reopening."""
@@ -395,6 +492,10 @@ def _listen(iface: NetworkInterface, path: Path, capacity: int, stop: Event,
     if stats.disconnects:
         stats.reconnects += 1
     try:
+        stats.driver_buffer_bytes = _npcap_buffer(listener)
+        fast = (network_only and duplicates is None and sys.platform == "win32"
+                and getattr(listener, "LL", None) is Ether
+                and hasattr(getattr(listener, "pcap_fd", None), "remaining"))
         writer.start()
         link_known = _link_up(name) is not None
         next_report = next_link = 0.0
@@ -414,7 +515,10 @@ def _listen(iface: NetworkInterface, path: Path, capacity: int, stop: Event,
                     _report(path, name, stats, "ok")
                     next_report = now + 10
                 try:
-                    sniff(opened_socket=listener, prn=inbox.receive, store=False, timeout=0.4, chainCC=True)
+                    if fast:
+                        _drain_headers(listener, inbox, stop)
+                    else:
+                        sniff(opened_socket=listener, prn=inbox.receive, store=False, timeout=0.4, chainCC=True)
                 except OSError as exc:
                     if _denied(exc):
                         raise
