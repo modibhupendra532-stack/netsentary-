@@ -183,3 +183,33 @@ def test_labelled_replay_is_separate(ledger, capsys):
     assert result["train"] == result["calibration"] == result["benign"] == 59
     assert result["attack_label"] == 1
     assert anomaly.versions(ledger) == {"active":None, "versions":[]}
+
+
+def test_upper_tail_and_contact_pattern(ledger):
+    """Evaluate new behaviour even when overall aggregate counts appear ordinary."""
+    from netsentry import activity
+    from netsentry.storage import Observation, store_observations
+    contacts = activity.Contacts()
+    for port in range(40):
+        contacts.add("peer", "local", port+1, 2)
+    contacts.add("other", "local", 10, 1000)
+    assert contacts.counts() == (40, 1, 1)
+    limits = activity.fit([(1,2,1)]*32, [(2,2,1)]*16)
+    assert activity.peak(limits, contacts.counts())[0] > 1
+    append(ledger, 0, 100)
+    version = anomaly.train(ledger)["version"]
+    with connect(ledger) as db:
+        model = anomaly._load(db, version)["models"]["network"]["all"]
+        model["contacts"] = limits
+        quiet = anomaly._evidence(model, (0,0,0,0,0))
+        assert quiet["status"] != "flagged" and quiet["contacts_missing"]
+        event = anomaly._evidence(model, (12,45,512,711,4), contacts.counts())
+        assert event["status"] == "flagged" and event["basis"] == "contact_pattern"
+        assert event["context"][0]["metric"] == "short_tcp_ports"
+        batch = [Observation(T, "192.0.2.1", 1200, "192.0.2.2", i, "TCP", 80, "inbound", 2)
+                 for i in (22, 80, 443)]
+        store_observations(db,"host","wifi",batch,replies=[True,False,False])
+        assert activity.read(db, T, 3) == (2,1,1)
+        assert activity.read(db, T, 4) is None
+    append(ledger, 100, 120)
+    assert anomaly.train(ledger, reference=version)["version"] == version

@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import median
 
-from . import learning, memory
+from . import activity, learning, memory
 from .database import connect, write_transaction
 from .statistical import SCOPES
 
@@ -133,7 +133,7 @@ def _snapshot(db: sqlite3.Connection, minutes: list[int]) -> tuple[str, dict]:
 
 def _verify(db: sqlite3.Connection, model: dict) -> None:
     """Invalidate a version if a reviewed observation is missing, edited or withdrawn."""
-    if (model["schema"] != 1 or tuple(model["features"]) != FEATURES
+    if (model["schema"] not in (1, 2) or tuple(model["features"]) != FEATURES
             or _snapshot(db, model["minutes"])[0] != model["snapshot"]):
         raise ValueError("Model reference changed")
 
@@ -153,18 +153,19 @@ def _summary(version: str, model: dict) -> dict:
                 partitions=model["partitions"], results=results)
 
 
-def train(path: Path) -> dict:
+def train(path: Path, *, reference: str | None = None) -> dict:
     """Build an inactive candidate outside the writer lock. The operator controls activation."""
     if not path.is_file():
         raise ValueError("Learning has not started")
     with connect(path, read_only=True) as db:
         db.execute("BEGIN")
-        minutes = [r[0] for r in db.execute(f"""SELECT minute FROM learning_minutes
+        minutes = _load(db, reference)["minutes"] if reference else [r[0] for r in db.execute(f"""SELECT minute FROM learning_minutes
             JOIN memory_minutes USING(minute) WHERE {learning.TRUSTED} AND status='ok'
             ORDER BY minute DESC LIMIT ?""", (LIMIT,))][::-1]
         if len(minutes) < 80:
             raise ValueError("Need at least 80 trusted minutes")
         fingerprint, rows = _snapshot(db, minutes)
+        patterns = {at: activity.read(db, at, counts[0]) for at, counts in rows["network", "all"]}
     n = len(minutes)
     first, second = n*3//5, n*4//5
     cut, holdout = minutes[first], minutes[second]
@@ -180,10 +181,18 @@ def train(path: Path) -> dict:
             fit = _fit([v for t, v in history if t < cut], [v for t, v in history if cut <= t < holdout],
                        [v for t, v in history if t >= holdout])
             if fit is not None:
+                fit["directional"] = True
+                if scope == "network" and all(patterns[t] is not None for t in minutes[:second]):
+                    fit["contacts"] = activity.fit([patterns[t] for t in minutes[:first]],
+                                                   [patterns[t] for t in minutes[first:second]])
+                for key, group in (("calibration", [(t,v) for t,v in history if cut <= t < holdout]),
+                                   ("test", [(t,v) for t,v in history if t >= holdout])):
+                    fit[key+"_flagged"] = sum(_evidence(fit, v, patterns.get(t))["status"] == "flagged"
+                                              for t, v in group)
                 models[scope][name] = fit
     if "all" not in models["network"]:
         raise ValueError("Insufficient varied network activity")
-    model = dict(schema=1, features=FEATURES, snapshot=fingerprint, minutes=minutes,
+    model = dict(schema=2, features=FEATURES, snapshot=fingerprint, minutes=minutes,
                  partitions=[first, second-first, n-second], models=models)
     body = _encode(model)
     version = _digest(body)
@@ -257,16 +266,31 @@ def select(path: Path, operation: str, version: str | None = None) -> dict:
     return dict(active=version)
 
 
-def _evidence(model: dict, counts: tuple) -> dict:
+def _evidence(model: dict, counts: tuple, contacts: tuple | None = None) -> dict:
     """Show deviations from training medians independently of the forest score."""
     values = _values(counts)
     score = _score(model, values)
     distances = [(abs(v-c)/s, k, count, round(math.expm1(c), 1))
                  for k, v, c, s, count in zip(FEATURES, values, model["center"], model["scale"], counts)]
+    context = [dict(metric=k, observed=value, typical=typical)
+               for _, k, value, typical in sorted(distances, reverse=True)[:2]]
+    hit = score > model["threshold"]
+    status = "flagged" if hit else "within_threshold"
+    if hit and model.get("directional"):
+        increase = max((v-c)/s for v,c,s in zip(values, model["center"], model["scale"]))
+        if increase < 2.5:
+            status = "volume_only"
+    basis = "forest"
+    if "contacts" in model and contacts is not None:
+        ratio, key, count, typical = activity.peak(model["contacts"], contacts)
+        if ratio > 1:
+            status, basis = "flagged", "contact_pattern"
+            context.insert(0, dict(metric=key, observed=count, typical=typical))
+            return dict(score=round(ratio, 6), threshold=1.0, diagnostic=_shadow(model),
+                        status=status, context=context[:2], basis=basis, forest_score=round(score, 6))
     return dict(score=round(score, 6), threshold=round(model["threshold"], 6), diagnostic=_shadow(model),
-                status="flagged" if score > model["threshold"] else "within_threshold",
-                context=[dict(metric=k, observed=value, typical=typical)
-                         for _, k, value, typical in sorted(distances, reverse=True)[:2]])
+                status=status, context=context, basis=basis, forest_score=round(score, 6),
+                contacts_missing="contacts" in model and contacts is None)
 
 
 def _evaluate(db: sqlite3.Connection, version: str, model: dict, end: int) -> dict:
@@ -293,7 +317,8 @@ def _evaluate(db: sqlite3.Connection, version: str, model: dict, end: int) -> di
                 current.append(dict(**identity, status="unknown", score=None, threshold=None, context=[],
                                     diagnostic=None))
             continue
-        evidence = _evidence(member, tuple(row[3:8]))
+        contacts = activity.read(db, at, row[3]) if "contacts" in member else None
+        evidence = _evidence(member, tuple(row[3:8]), contacts)
         counts = history[scope, subject]
         counts["scored"] += 1
         hit = evidence["status"] == "flagged"

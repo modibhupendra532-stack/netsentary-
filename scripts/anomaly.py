@@ -13,7 +13,7 @@ from netsentry import anomaly, learning
 from netsentry.settings import load_settings
 
 
-def benchmark(path: Path, version: str) -> dict:
+def benchmark(path: Path, version: str, source: Path | None = None) -> dict:
     """Evaluate a separate three-count public-data forest, without opening the live ledger."""
     from netsentry import datasets
     from netsentry.database import connect
@@ -38,10 +38,32 @@ def benchmark(path: Path, version: str) -> dict:
     if not forest or not attacks or not test:
         raise ValueError("Insufficient labelled coverage")
     detected = sum(anomaly._score(forest, anomaly._values(row, width)) > forest["threshold"] for row in attacks)
-    return dict(source=manifest["source"], version=version, features=datasets.FEATURES,
+    result = dict(source=manifest["source"], version=version, features=datasets.FEATURES,
                 train=len(train), calibration=len(calibration), threshold=forest["threshold"],
                 benign=len(test), benign_flagged=forest["test_flagged"],
                 attack_label=len(attacks), attack_label_flagged=detected)
+    if source is not None:
+        from netsentry import activity, dataset_sources
+        contacts = {}
+        batch = dataset_sources._cic(source, contacts)
+        if batch.fingerprint != manifest["source_sha256"]:
+            raise ValueError("Source does not match registered data")
+        patterns = {at: group.counts() for at, group in contacts.items()}
+        def normal_patterns(part: str) -> list:
+            return [patterns.get(row[0], (0,0,0)) for row in rows
+                    if row[2] == part and json.loads(row[-1])["benign"]]
+        limits = activity.fit(normal_patterns("train"), normal_patterns("validation"))
+        revised = {"benign_flagged":0, "attack_label_flagged":0}
+        for at, _, split, flows, packets, size, targets in rows:
+            if split != "test":
+                continue
+            values = anomaly._values((flows, packets, size), width)
+            high = max((x-c)/s for x,c,s in zip(values, forest["center"], forest["scale"])) >= 2.5
+            hit = high and anomaly._score(forest, values) > forest["threshold"]
+            if hit or activity.peak(limits, patterns.get(at, (0,0,0)))[0] > 1:
+                revised["benign_flagged" if json.loads(targets)["benign"] else "attack_label_flagged"] += 1
+        result["with_context"] = revised
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -49,19 +71,22 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("train", "versions", "status", "rollback", "disable"):
+    for name in ("versions", "status", "rollback", "disable"):
         commands.add_parser(name)
+    commands.add_parser("train").add_argument("--reference", help="Reuse an exact reviewed split")
     commands.add_parser("activate").add_argument("version")
-    commands.add_parser("benchmark").add_argument("version")
+    replay = commands.add_parser("benchmark")
+    replay.add_argument("version")
+    replay.add_argument("--source", type=Path, help="Matching normalized CIC metadata for contact patterns")
     args = parser.parse_args(argv)
     try:
         settings = load_settings(args.config)
         path = learning.location(settings)
         if args.command == "benchmark":
             from netsentry import datasets
-            result = benchmark(datasets.location(settings), args.version)
+            result = benchmark(datasets.location(settings), args.version, args.source)
         elif args.command == "train":
-            result = anomaly.train(path)
+            result = anomaly.train(path, reference=args.reference)
         elif args.command == "versions":
             result = anomaly.versions(path)
         elif args.command == "status":

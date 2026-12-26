@@ -10,7 +10,7 @@ from functools import lru_cache
 from ipaddress import IPv4Address
 from pathlib import Path
 
-from . import learning
+from . import activity, learning
 from .database import connect
 from .forecast import HORIZON_MS, load_recordings
 
@@ -180,7 +180,7 @@ def _session(name: str, stamp: int) -> int:
     return day*24 + first
 
 
-def _cic(path: Path) -> Batch:
+def _cic(path: Path, contacts: dict[int, activity.Contacts] | None = None) -> Batch:
     """Validate the Part 6 normalized CSV and aggregate activity at flow completion."""
     batch = Batch("cicids2017", digest(path), [])
     minutes = {}
@@ -222,6 +222,10 @@ def _cic(path: Path) -> Batch:
                 continue
             signatures[signature] = label
             minute = _time(stamp+duration//1000)
+            if contacts is not None and proto == "6" and p <= 4:
+                if minute not in contacts:
+                    contacts[minute] = activity.Contacts()
+                contacts[minute].add(src, dst, int(port), p)
             if minute not in minutes:
                 minutes[minute] = Sample(minute, group, targets={k: 0 for k in sorted(set(LABELS.values()))})
             sample = minutes[minute]

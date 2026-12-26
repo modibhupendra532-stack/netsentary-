@@ -62,3 +62,27 @@ The isolated Windows regression run passed 390 tests with two opt-in administrat
 python -m pytest -q tests/test_anomaly.py tests/test_api.py tests/test_learning.py
 python -m pytest -q
 ```
+
+## Context-aware revision · 26 December 2026
+
+The revised candidate retains the original forest score. A forest crossing requires at least one upward deviation of 2.5 robust log-scale units for a review flag. Other crossings appear as `volume_only`. They may still warrant investigation, especially if capture visibility has fallen. Lower-volume behaviour is less likely to be flagged under this policy.
+
+When matching flow records exist, network scoring also measures the largest distinct service count per pair, distinct peer count per service and repeat count per pair and service for short TCP contacts. Known replies are excluded on the endpoint. Aggregate counts leave the accumulator. Limits use the training median plus five robust log-scale units with a 0.35 scale floor, raised to the validation maximum when needed. A ratio over one indicates a contact-pattern crossing. The dashboard distinguishes those ratios from forest scores. Incomplete raw history disables the extra evidence. Retraining after raw retention can therefore produce a forest-only candidate.
+
+The comparison reused the exact original 70/24/24 split via `train --reference VERSION`. Candidate activation and rollback remain explicit. Nineteen later owner-confirmed minutes (17:51–17:57 and 21:06–21:19 local, exclusive ends) were evaluated separately without changing training eligibility. The same known identities were compared.
+
+| Later normal observations | Original raw crossings | Revised raw crossings |
+| --- | ---: | ---: |
+| Network | 2 / 19 | 0 / 19 |
+| Application | 7 / 93 | 4 / 93 |
+| Process | 2 / 55 | 0 / 55 |
+
+The original gate would have displayed nine flags and the revised gate four. Some identities reflect the same activity. The earlier 24-minute network holdout changed from 12 to zero crossings. It informed development and cannot establish independent performance.
+
+To compare the public-data versions, provide the same normalized metadata file used to create the registry entry. The loader checks the source digest and uses the original split. It never transfers the public model to the monitored machine.
+
+```powershell
+python scripts/anomaly.py benchmark 5d8d76e81ec481c6183ec7b6ab6a8ae45672bb0afb967530e07592fa888b5b86 --source C:/datasets/analysis_out/flows_normalized.csv
+```
+
+The revised comparison flagged 11 of 24 attack-labelled minutes and 2 of 116 benign minutes. The earlier forest alone flagged 2 and 0 respectively. The result combines a directional forest decision and learned contact limits. The extra sensitivity came with additional false flags. Thirteen attack-labelled minutes remained unflagged. The replay uses bidirectional flow records with no endpoint reply counter and a previously inspected test set. This is a regression comparison only.

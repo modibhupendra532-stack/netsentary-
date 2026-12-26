@@ -484,13 +484,14 @@ def anomaly_view(settings: Settings) -> None:
     if result["drift"]:
         st.warning("Frequent threshold crossings. Review activity and model drift before retraining.")
     st.subheader("Current activity")
-    st.caption("Higher scores indicate more unusual activity. Diagnostic scores stay out of review flags. "
+    st.caption("Compare each score to its own threshold. Contact patterns use a ratio. "
+               "Volume-only changes and diagnostic scores stay out of review flags. "
                "Unknown identities have no eligible baseline.")
     def explain(row: dict) -> str:
         return " · ".join(f"{v['metric']} {v['observed']} (typical {v['typical']})" for v in row["context"])
-    table([dict(row, detail=explain(row)) for row in result["current"]],
+    table([dict(row, detail=explain(row), method=row.get("basis", "unavailable")) for row in result["current"]],
           {"scope":"Scope","subject":"Identity","status":"Result","score":"Score","threshold":"Threshold",
-           "diagnostic":"Diagnostic only","detail":"Largest deviations"}, "No current observations.")
+           "method":"Method","diagnostic":"Diagnostic only","detail":"Largest deviations"}, "No current observations.")
     st.subheader("Reviewed normal holdout")
     table([dict(scope=k, **v) for k,v in result["quality"].items()],
           {"scope":"Scope","identities":"Models","diagnostic":"Diagnostic only",
@@ -499,7 +500,7 @@ def anomaly_view(settings: Settings) -> None:
     st.caption(f"{result['covered']} eligible minutes in the last hour since the model cutoff. "
                "A change alone does not establish an attack.")
     table([dict(row, detail=explain(row)) for row in result["flags"][::-1]],
-          {"minute_ms":"Time (UTC)","scope":"Scope","subject":"Identity","score":"Score",
+          {"minute_ms":"Time (UTC)","scope":"Scope","subject":"Identity","basis":"Method","score":"Score",
            "threshold":"Threshold","detail":"Context"}, "No review flags in this window.")
 
 
