@@ -20,7 +20,7 @@ import psutil
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from netsentry import learning as ledger, tuning
+from netsentry import learning as ledger, memory, tuning
 from netsentry.database import connect, write_transaction
 from netsentry.learning_rules import analyze, compact
 from netsentry.settings import Settings, SettingsError, load_settings
@@ -88,6 +88,10 @@ def sample(path: Path, session: int, started: int, settings: Settings, deadline:
     with connect(path) as db:
         if observations:
             store_host_events(db, socket.gethostname(), observations)
+            try:
+                memory.owners(db, observations)
+            except sqlite3.Error as exc:
+                LOG.warning("Account attribution unavailable (%s)", type(exc).__name__)
         with write_transaction(db):
             db.execute("BEGIN IMMEDIATE")
             current = ledger.state(db)
@@ -107,6 +111,15 @@ def sample(path: Path, session: int, started: int, settings: Settings, deadline:
             return True
 
 
+def finalize(path: Path, cutoff: int, correlation_seconds: int) -> None:
+    """Run detection before memory. Retry unfinished summaries on the next cycle."""
+    analyze(path, cutoff, correlation_seconds)
+    try:
+        memory.refresh(path)
+    except (sqlite3.Error, ValueError, OverflowError) as exc:
+        LOG.error("Memory refresh deferred (%s)", type(exc).__name__)
+
+
 def collect(settings: Settings, *, automatic: bool = False) -> None:
     """Collect network metadata and schedule serialized analysis off the sampling thread."""
     from netsentry.capture import run_capture
@@ -115,6 +128,7 @@ def collect(settings: Settings, *, automatic: bool = False) -> None:
     if automatic and not path.is_file():
         return
     ledger.initialize(path)
+    memory.initialize(path)
     tuning.configure(settings.detection.thresholds)
     session = claim(path, settings, automatic=automatic)
     if session is None:
@@ -148,7 +162,7 @@ def collect(settings: Settings, *, automatic: bool = False) -> None:
                     now = ledger.now_ms()
                     if task is None and now >= next_analysis:
                         cutoff = now-max(20_000, (settings.correlation.window_seconds+10)*1000)
-                        task = pool.submit(analyze, path, cutoff, settings.correlation.window_seconds)
+                        task = pool.submit(finalize, path, cutoff, settings.correlation.window_seconds)
                         next_analysis = now+30_000
                     elif task is None and now >= next_compact:
                         task = pool.submit(compact, path, now)
@@ -173,7 +187,7 @@ def collect(settings: Settings, *, automatic: bool = False) -> None:
                     if final > recorded:
                         db.execute("UPDATE learning_minutes SET issue='capture_loss' WHERE minute+60000>?",
                                    (ledger.now_ms()-20_000,))
-                analyze(path, ledger.now_ms(), settings.correlation.window_seconds)
+                finalize(path, ledger.now_ms(), settings.correlation.window_seconds)
     finally:
         with connect(path) as db, write_transaction(db):
             db.execute("UPDATE learning_sessions SET ended_ms=?,reason=? WHERE id=?",
@@ -186,7 +200,9 @@ def collect(settings: Settings, *, automatic: bool = False) -> None:
 def main(argv: list[str] | None = None) -> int:
     """Explicit start/resume runs in the foreground. A worker resumes only if requested."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("start","pause","resume","worker","status","periods","review","export"))
+    parser.add_argument("command", choices=("start","pause","resume","worker","status","periods","review","export","memory"))
+    parser.add_argument("--scope", choices=memory.SCOPES, default="network")
+    parser.add_argument("--subject", help="Application or ledger-local identity from a memory report")
     parser.add_argument("--config", type=Path)
     parser.add_argument("--start-ms", type=int)
     parser.add_argument("--end-ms", type=int)
@@ -213,6 +229,8 @@ def main(argv: list[str] | None = None) -> int:
             print(ledger.export(path))
         elif args.command == "periods":
             print(json.dumps(ledger.periods(path), indent=2))
+        elif args.command == "memory":
+            print(json.dumps(memory.report(path, args.scope, args.subject), indent=2))
         else:
             print(json.dumps(ledger.report(path, settings.learning.target_days), indent=2))
     except (ValueError, OSError, sqlite3.Error, RuntimeError, psutil.Error, SettingsError) as exc:

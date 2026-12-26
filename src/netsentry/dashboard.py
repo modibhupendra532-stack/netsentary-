@@ -20,7 +20,7 @@ if not __package__:
     if source_root not in sys.path:
         sys.path.insert(0, source_root)
 
-from netsentry import attribution, datasets
+from netsentry import attribution, datasets, memory
 from netsentry import learning
 from netsentry.database import connect
 from netsentry.settings import Settings, SettingsError, load_settings
@@ -433,6 +433,61 @@ def learning_view(settings: Settings) -> None:
           "No application activity yet.")
 
 
+def memory_view(settings: Settings) -> None:
+    """Show observed activity separately from the earlier reviewed reference period."""
+    path = learning.location(settings)
+    if not path.is_file():
+        st.info("Start passive learning to collect behaviour summaries.")
+        return
+    scope = st.selectbox("Compare activity for", memory.SCOPES, format_func=lambda s: s.replace("_"," ").title())
+    item = memory.report(path, scope)
+    if item["status"] == "unattributed":
+        st.info("No identity for this scope in the latest complete minute.")
+        return
+    if item["status"] != "ok":
+        st.info("Waiting for the collector to summarize a complete minute.")
+        return
+    if scope != "network":
+        if item["new_entities"]:
+            with st.expander("Active identities absent from prior trusted minutes"):
+                st.text("\n".join(item["new_entities"]))
+        chosen = st.selectbox("Active identities by traffic volume (up to 100)", item["entities"])
+        if chosen != item["subject"]:
+            item = memory.report(path, scope, chosen)
+    st.caption(f"Latest healthy minute · {utc(item['minute'])} UTC. Windows include unreviewed observations. "
+               "Comparisons use only earlier trusted minutes.")
+    a,b,c = st.columns(3)
+    a.metric("Reference minutes", item["reference_minutes"])
+    b.metric("Reference days", item["reference_days"])
+    c.metric("History coverage", f"{item['coverage_score']:.1%}")
+    if item["missing_minutes"]:
+        st.warning(f"{item['missing_minutes']} historical minutes lack matching raw data and were excluded.")
+    if item["familiarity"] == "new":
+        st.info("First appearance in the available trusted history. Review the context.")
+    elif item["reference_minutes"] < memory.MIN_HISTORY:
+        st.info("Insufficient history for a volume comparison. At least 30 trusted active minutes are required.")
+    if item["elevated"]:
+        st.warning("Above this identity's usual activity · " + ", ".join(item["elevated"]))
+    fields = {"minutes":"Minutes","flows":"Flows","packets":"Packets","upload":"Sent bytes",
+              "download":"Received bytes","connections":"Session starts","connections_per_minute":"Starts/min"}
+    table([dict(window=k,**v) for k,v in item["windows"].items()],
+          {"window":"Window",**fields,"trusted_minutes":"Trusted"}, "No activity.")
+    if item["reference_minutes"]:
+        table([dict(metric=k, current=item["windows"]["1m"][k], average=v)
+               for k,v in item["baseline"].items()],
+              {"metric":"Measure","current":"Current minute","average":"Trusted mean per active minute"}, "")
+        st.subheader("Change in trusted activity")
+        drift = item["drift"]
+        if drift["ready"]:
+            table(drift["changes"],{"metric":"Measure","prior":"Earlier mean","recent":"Last 24h mean"},
+                  "No large shift between the two periods.")
+        else:
+            st.caption("Drift needs 30 trusted active minutes in each period.")
+        with st.expander("Trusted activity by hour and weekday (UTC)"):
+            table(item["hours"], {"hour":"Hour",**fields}, "")
+            table(item["weekdays"], {"weekday":"Day (Monday = 0)",**fields}, "")
+
+
 def dataset_view(settings: Settings) -> None:
     """Show source, quality and split eligibility without reading input files."""
     versions = datasets.catalog(datasets.location(settings))
@@ -516,6 +571,7 @@ PAGES = (
     ("Flows","flows","swap_horiz",flows),
     ("Actions","actions","history",actions),
     ("Learning","learning","school",learning_view),
+    ("Memory","memory","history",memory_view),
     ("Datasets","datasets","dataset",dataset_view),
     ("System Health","system-health","monitor_heart",health),
 )

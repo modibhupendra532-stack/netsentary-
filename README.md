@@ -297,6 +297,10 @@ The Learning page reads its own database beside the configured database, under `
 
 From the activated environment, use `python scripts/datasets.py list` to inspect local versions. The Datasets dashboard page shows coverage, exclusions, class counts and time overlap. The [Part 8 runbook](./docs/PART8_DATASETS.md) covers source validation, registration, reviewed learning imports and isolated train, validation and test exports. The existing forecast pipeline continues to use its original feature anchors.
 
+## Long-term behavioural memory
+
+The passive learning collector also maintains [Part 9 behavioural memory](./docs/PART9_MEMORY.md). Open **Memory** in the dashboard or run `python scripts/learn.py memory` in the active environment. Use `--scope application`, `process`, `user`, `destination` or `app_destination` for a narrower comparison. Reference statistics use earlier trusted minutes and reflect current review decisions. Observations alone cannot label normal activity.
+
 ## Offline forecast evaluation
 
 Use `python training\run_evaluation.py --db PATH --labels PATH --out FOLDER` for a chronological horizon sweep on an existing recordings JSON. Add `--with-rule-state` to include the causal rule-state ablation. To convert per-run metadata and produce a complete report from a read-only database copy, follow the [Forecast Lab Runbook](./docs/FORECAST_RUNBOOK.md) and run `python scripts\run_forecast_pipeline.py`.
