@@ -20,7 +20,7 @@ if not __package__:
     if source_root not in sys.path:
         sys.path.insert(0, source_root)
 
-from netsentry import attribution
+from netsentry import attribution, datasets
 from netsentry import learning
 from netsentry.database import connect
 from netsentry.settings import Settings, SettingsError, load_settings
@@ -433,6 +433,41 @@ def learning_view(settings: Settings) -> None:
           "No application activity yet.")
 
 
+def dataset_view(settings: Settings) -> None:
+    """Show source, quality and split eligibility without reading input files."""
+    versions = datasets.catalog(datasets.location(settings))
+    if not versions:
+        st.info("No datasets registered. Validate a source with the local dataset command.")
+        st.code("python scripts/datasets.py --help")
+        return
+    selection = {f"{v['name']} · {v['version'][:12]}": v for v in versions}
+    chosen = st.selectbox("Dataset version", list(selection))
+    item = selection[chosen]
+    q = item["quality"]
+    st.caption(f"{item['source']} · {item['task']} · {item['clock']} · Registered {utc(item['registered_ms'])} UTC")
+    a, b, c = st.columns(3)
+    a.metric("Retained minutes", f"{q['minutes']:,}")
+    b.metric("Source groups", item["groups"])
+    c.metric("Duplicates removed", item["counts"].get("duplicates", 0))
+    if item["overlapping_versions"]:
+        st.warning("Another version covers some of this time range. Keep all splits on this one version.")
+    if not item["split_ready"]:
+        st.warning("Insufficient independent groups or time separation. Only an unsplit export is available.")
+    elif not item["two_class_targets"]:
+        st.warning("No target has both positive and negative examples in every split.")
+    else:
+        st.caption("Targets with both classes across all splits · " + ", ".join(item["two_class_targets"]))
+    rows = [dict(partition=k, **v) for k,v in item["partitions"].items()]
+    table(rows, {"partition":"Partition","minutes":"Minutes","flows":"Flows","first_ms":"First",
+                 "end_ms":"End (exclusive)","unlabelled":"Unlabelled"}, "No assignments.")
+    labels = [dict(partition=k, risk=risk, **stats) for k,v in item["partitions"].items()
+              for risk,stats in v["labels"].items()]
+    table(labels, {"partition":"Partition","risk":"Target","positive":"Positive","negative":"Negative",
+                   "unknown":"Unknown","minority_fraction":"Minority share"}, "No ground truth supplied.")
+    with st.expander("Version, source hashes and quality report"):
+        st.json(item)
+
+
 def health(settings: Settings) -> None:
     """Report stored collection timestamps and counts without inferring worker liveness."""
     path = settings.database.path
@@ -481,6 +516,7 @@ PAGES = (
     ("Flows","flows","swap_horiz",flows),
     ("Actions","actions","history",actions),
     ("Learning","learning","school",learning_view),
+    ("Datasets","datasets","dataset",dataset_view),
     ("System Health","system-health","monitor_heart",health),
 )
 

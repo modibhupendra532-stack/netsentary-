@@ -1,0 +1,62 @@
+"""Check, register, inspect and export NetSentry datasets on the monitored endpoint."""
+
+import argparse
+import csv
+import json
+import logging
+import sqlite3
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from netsentry import datasets, learning
+from netsentry.dataset_sources import KINDS, read
+from netsentry.forecast import ForecastError
+from netsentry.settings import SettingsError, load_settings
+
+LOG = logging.getLogger("netsentry.datasets")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run locally. Validation and reporting never create a registry."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("list")
+    for action in ("check", "import"):
+        command = commands.add_parser(action)
+        command.add_argument("source", choices=KINDS)
+        command.add_argument("input", type=Path)
+        command.add_argument("--labels", type=Path)
+        if action == "import":
+            command.add_argument("--name", required=True)
+    command = commands.add_parser("export")
+    command.add_argument("version")
+    command.add_argument("partition", choices=(*datasets.SPLITS, "unsplit"))
+    command.add_argument("output", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        settings = load_settings(args.config)
+        registry = datasets.location(settings)
+        ledger = learning.location(settings)
+        if args.command == "list":
+            result = datasets.catalog(registry)
+        elif args.command == "export":
+            count = datasets.export(registry, args.version, args.partition, args.output, ledger=ledger)
+            result = {"version": args.version, "partition": args.partition, "rows": count}
+        else:
+            batch = read(args.source, args.input, labels=args.labels, ledger=ledger)
+            result = (datasets.prepare(batch)[0] if args.command == "check"
+                      else datasets.register(registry, args.name, batch))
+        print(json.dumps(result, indent=2))
+    except (ValueError, OSError, sqlite3.Error, csv.Error, ForecastError, SettingsError) as exc:
+        # Never echo a private source path or an untrusted CSV field.
+        reason = str(exc) if type(exc) is ValueError and not str(exc).startswith("invalid literal") else type(exc).__name__
+        LOG.error("Dataset operation failed (%s)", reason)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

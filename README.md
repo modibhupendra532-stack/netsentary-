@@ -293,6 +293,10 @@ Choose a single adapter under `learning.interface` in `config/settings.yaml` (de
 
 The Learning page reads its own database beside the configured database, under `learning/learning.db`. Only independently reviewed, complete, unflagged minutes with traffic qualify for export. See [Part 7 learning and false-alarm checks](./docs/PART7_LEARNING.md) for review commands, scope and measured limitations.
 
+## Unified Dataset Manager
+
+From the activated environment, use `python scripts/datasets.py list` to inspect local versions. The Datasets dashboard page shows coverage, exclusions, class counts and time overlap. The [Part 8 runbook](./docs/PART8_DATASETS.md) covers source validation, registration, reviewed learning imports and isolated train, validation and test exports. The existing forecast pipeline continues to use its original feature anchors.
+
 ## Offline forecast evaluation
 
 Use `python training\run_evaluation.py --db PATH --labels PATH --out FOLDER` for a chronological horizon sweep on an existing recordings JSON. Add `--with-rule-state` to include the causal rule-state ablation. To convert per-run metadata and produce a complete report from a read-only database copy, follow the [Forecast Lab Runbook](./docs/FORECAST_RUNBOOK.md) and run `python scripts\run_forecast_pipeline.py`.
