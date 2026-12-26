@@ -545,3 +545,30 @@ def test_prevention_native_windows_rollback(action):
     finally:
         prevention.enforce(action,details,remove=True)
     prevention.enforce(action,details,remove=True)
+
+
+def test_indexed_tcp_matches_reference_with_unrelated_and_exact_reverse_traffic(path):
+    """An unrelated reverse peer must not force a full history scan or mask a reply."""
+    from collections import deque
+    from netsentry import detect
+
+    with connect(path) as db:
+        add(db, 100000, src="192.0.2.1", dst="192.0.2.2", sport=9000, port=42000, flags=2)
+        for i in range(14):
+            add(db, 100001+i, src="192.0.2.2", dst="192.0.2.1", sport=41000+i, port=8000+i,
+                direction="inbound", flags=18)
+        add(db, 100020, src="192.0.2.2", dst="192.0.2.1", sport=42000, port=9000,
+            direction="inbound", flags=18)
+        add(db, 160001, src="192.0.2.2", dst="192.0.2.1", sport=42010, port=9100,
+            direction="inbound", flags=2)
+        events = detect._events(db)
+    probes = detect._ProbeWindow()
+    history = deque()
+    reviews = []
+    for e in events:
+        probes.advance(e)
+        history.append(e)
+        if e.direction == "inbound":
+            reviews.append(probes.needs_tcp_review(probes.tcp[probes._key(e)], e))
+        assert detect._rules(e, history, probes) == detect._rules_reference(e, history)
+    assert reviews == [False] * 14 + [True, False]

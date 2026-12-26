@@ -299,7 +299,9 @@ See the [22 December verification](./docs/VERIFICATION_2026-12-22.md) for the me
 
 The default `--flag-mode strict` uses recorded counts. `--flag-mode inferred` also estimates missing SYN flags from flow metadata. Report these modes separately. Both are approximations. A row limit from `--max-rows` is useful only for a smoke check.
 
-Use a new `--work-db` path outside the repository. The default work databases and mode-specific Markdown and CSV reports go to `C:\datasets\eval`. A different work database still uses the same report names. The script refuses an existing database or either existing report for the selected mode. Archive earlier results before another run. To exercise both modes without the external dataset, run `python -m pytest -q tests/test_eval_rules_on_cicids.py`.
+Use a new `--work-db` path outside the repository. Set `--input` to override the normalized CSV path and `--report-dir` to keep each run separate. The default work databases and reports go to `C:\datasets\eval`. The script refuses an existing database or either existing report for the selected mode. A completed run has `eval_run.stage='complete'` and a CSV fingerprint. An interrupted run can have all feature vectors and no committed alerts.
+
+Follow [Part 6 verification](./docs/PART6_CICIDS.md) to run both modes and check the three original exports, minute buckets, labels, alerts and CSV reports independently with `scripts/validate_cicids.py`. For isolated regression tests, run `python -m pytest -q tests/test_eval_rules_on_cicids.py tests/test_cicids_validation.py`.
 
 ## Docker
 

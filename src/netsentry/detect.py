@@ -6,7 +6,7 @@ import logging
 import math
 import sqlite3
 from collections import Counter, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from ipaddress import ip_address, ip_network
 from itertools import islice
 from pathlib import Path
@@ -524,6 +524,7 @@ class _CandidateCounts:
 class _TCPProbeGroup:
     candidates: _CandidateCounts
     active: int = 0
+    reverse_keys: Counter[tuple] = field(default_factory=Counter)
 
 
 @dataclass
@@ -540,6 +541,7 @@ class _ProbeWindow:
         self.tcp: dict[tuple, _TCPProbeGroup] = {}
         self.udp: dict[tuple, _UDPProbeGroup] = {}
         self.tcp_endpoint_active: Counter[tuple] = Counter()
+        self.tcp_sockets: Counter[tuple] = Counter()
         self.udp_endpoint_active: Counter[tuple] = Counter()
         self.last_start: int | None = None
         self.usable = True
@@ -553,6 +555,16 @@ class _ProbeWindow:
         endpoint = event.iface, event.dst, event.src
         same_direction = groups.get((event.iface, event.direction, event.dst, event.src))
         return active[endpoint] > (same_direction.active if same_direction is not None else 0)
+
+    def needs_tcp_review(self, group: _TCPProbeGroup, event: Event) -> bool:
+        """Only an exact reverse tuple can disqualify a completed TCP probe.
+
+        Delegate timing, direction and ties to the reference rule on possible overlap.
+        Unrelated reverse traffic is common in bidirectional dataset replays.
+        """
+        if not group.reverse_keys or not self._has_reverse(self.tcp, self.tcp_endpoint_active, event):
+            return False
+        return any(key in self.tcp_sockets for key in group.reverse_keys)
 
     @staticmethod
     def _tcp_strict(event: Event) -> bool:
@@ -580,7 +592,18 @@ class _ProbeWindow:
         if event.protocol == "TCP":
             endpoint = event.iface, event.src, event.dst
             self.tcp_endpoint_active[endpoint] += direction
-            group = self.tcp.setdefault(key, _TCPProbeGroup(_CandidateCounts()))
+            if key not in self.tcp:
+                self.tcp[key] = _TCPProbeGroup(_CandidateCounts())
+            group = self.tcp[key]
+            socket_key = (*endpoint, event.sport, event.port)
+            self.tcp_sockets[socket_key] += direction
+            if not self.tcp_sockets[socket_key]:
+                del self.tcp_sockets[socket_key]
+            if candidate and event.flags & 16:
+                reverse = (event.iface, event.dst, event.src, event.port, event.sport)
+                group.reverse_keys[reverse] += direction
+                if not group.reverse_keys[reverse]:
+                    del group.reverse_keys[reverse]
             if candidate:
                 (group.candidates.add if direction > 0 else group.candidates.remove)(event)
             group.active += direction
@@ -651,7 +674,7 @@ def _rules(e: Event, history: deque[Event], probes: _ProbeWindow | None = None) 
             if not candidate:
                 return []
             group = probes.tcp.get(probes._key(e))
-            if (group is not None and not probes._has_reverse(probes.tcp, probes.tcp_endpoint_active, e)
+            if (group is not None and not probes.needs_tcp_review(group, e)
                     and not group.candidates.has_duplicates):
                 finding = _indexed_finding(
                     "port_scan", e, (e.iface, e.src, e.dst), group.candidates,

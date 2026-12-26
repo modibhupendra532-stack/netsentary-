@@ -17,14 +17,14 @@ if TYPE_CHECKING:
 # from a service port or count ACK-only data as a new connection.
 _CANDIDATES = """
     SELECT n.last_seen_ms,n.id,n.dst_port
-    FROM network_events n
+    FROM network_events n INDEXED BY ix_network_scan_source_target_time
     WHERE n.host_id=? AND n.interface=? AND n.direction=?
       AND n.src_ip=? AND n.dst_ip=? AND n.protocol='TCP'
       AND n.last_seen_ms>? AND n.last_seen_ms<=?
       AND n.src_port>0 AND n.dst_port>0 AND (n.tcp_flags & 2)!=0
       AND n.reply_count<n.packet_count
       AND ((n.tcp_flags & 16)=0 OR NOT EXISTS (
-          SELECT 1 FROM network_events r
+          SELECT 1 FROM network_events r INDEXED BY ix_network_scan_source_target_time
           WHERE r.host_id=n.host_id AND r.interface=n.interface
             AND r.src_ip=n.dst_ip AND r.dst_ip=n.src_ip AND r.protocol='TCP'
             AND r.src_port=n.dst_port AND r.dst_port=n.src_port

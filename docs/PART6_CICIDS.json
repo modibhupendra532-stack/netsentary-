@@ -1,0 +1,450 @@
+{
+  "buckets": 190198,
+  "buckets_with_estimated_syn_only": 170888,
+  "days_by_group": {
+    "benign": [
+      "2017-07-04",
+      "2017-07-07"
+    ],
+    "brute_force": [
+      "2017-07-04"
+    ],
+    "port_scan": [
+      "2017-07-07"
+    ]
+  },
+  "inferred": {
+    "evaluation": {
+      "benign_minutes": 718,
+      "detectors": {
+        "brute_force": {
+          "alerts": 37,
+          "bursts": [
+            [
+              24985997,
+              24986060,
+              2
+            ],
+            [
+              24986070,
+              24986070,
+              null
+            ],
+            [
+              24986289,
+              24986351,
+              0
+            ]
+          ],
+          "detected": 2,
+          "observed_false_alarms": 0,
+          "observed_false_alarms_per_hour": 0.0,
+          "outside_guard": 0,
+          "unobserved_minutes_alerts": 0
+        },
+        "port_scan": {
+          "alerts": 19,
+          "bursts": [
+            [
+              24990545,
+              24990546,
+              null
+            ],
+            [
+              24990592,
+              24990600,
+              null
+            ],
+            [
+              24990614,
+              24990616,
+              null
+            ],
+            [
+              24990651,
+              24990656,
+              0
+            ],
+            [
+              24990663,
+              24990673,
+              5
+            ],
+            [
+              24990681,
+              24990683,
+              1
+            ]
+          ],
+          "detected": 3,
+          "observed_false_alarms": 0,
+          "observed_false_alarms_per_hour": 0.0,
+          "outside_guard": 0,
+          "unobserved_minutes_alerts": 0
+        },
+        "slow_scan": {
+          "alerts": 54,
+          "bursts": [],
+          "detected": 0,
+          "observed_false_alarms": 38,
+          "observed_false_alarms_per_hour": 3.2853025936599423,
+          "outside_guard": 38,
+          "unobserved_minutes_alerts": 0
+        }
+      },
+      "guarded_benign_minutes": 694
+    },
+    "network": {
+      "bytes": 78997255,
+      "inbound": 171581,
+      "outbound": 18617,
+      "packets": 965878,
+      "syn_buckets": 177039
+    },
+    "report_sha256": "c0b63585051aba225765d80d6f26ed2c750b1ddf12a8e8fd4cdfe7a09aa81e44",
+    "thresholds": {
+      "brute_force": {
+        "base_score": 74,
+        "max_attempt_bytes": 8192,
+        "max_exchange_ms": 30000,
+        "max_score": 95,
+        "min_attempts": 15,
+        "min_exchange_packets": 3,
+        "service_ports": [
+          21,
+          22,
+          23,
+          25,
+          110,
+          143,
+          445,
+          1433,
+          3306,
+          3389,
+          5432,
+          5900,
+          5985,
+          5986
+        ]
+      },
+      "c2_beaconing": {
+        "base_score": 72,
+        "max_interval_cv": 0.12,
+        "max_interval_ms": 180000,
+        "max_score": 92,
+        "max_session_bytes": 2048,
+        "min_interval_ms": 5000,
+        "min_sessions": 6
+      },
+      "data_exfiltration": {
+        "base_score": 80,
+        "baseline_multiplier": 4,
+        "baseline_std_multiplier": 6,
+        "max_score": 97,
+        "min_baseline_samples": 12,
+        "min_bytes": 8388608,
+        "min_upload_ratio": 8
+      },
+      "dns_tunneling": {
+        "base_score": 78,
+        "max_score": 95,
+        "min_distinct_labels": 12,
+        "min_distinct_ratio": 0.65,
+        "min_label_entropy": 3.2,
+        "min_label_length": 24,
+        "min_queries": 16
+      },
+      "general": {
+        "cooldown_seconds": 300,
+        "history_seconds": 900
+      },
+      "isolation_forest": {
+        "base_score": 55
+      },
+      "lateral_movement": {
+        "base_score": 76,
+        "max_score": 95,
+        "min_peers": 4
+      },
+      "port_scan": {
+        "base_score": 72,
+        "max_connect_bytes": 4096,
+        "max_connect_packets": 8,
+        "max_probe_bytes": 512,
+        "max_probe_packets": 4,
+        "max_score": 95,
+        "min_ports": 12,
+        "min_repeated_ports": 3,
+        "min_sources_per_port": 10
+      },
+      "session": {
+        "idle_gap_seconds": 1800
+      },
+      "slow_scan": {
+        "base_score": 48,
+        "cooldown_seconds": 21600,
+        "max_score": 65,
+        "min_distinct_ports": 30,
+        "window_seconds": 86400
+      },
+      "udp_scan": {
+        "base_score": 60,
+        "max_probe_bytes": 512,
+        "max_probe_packets": 4,
+        "max_score": 90,
+        "min_ports": 12
+      }
+    },
+    "vectors": 190198
+  },
+  "labels": {
+    "BENIGN": 748678,
+    "Bot": 1966,
+    "FTP-Patator": 7938,
+    "PortScan": 158930,
+    "SSH-Patator": 5897
+  },
+  "merged_buckets": 10780,
+  "minutes_with_ten_observed_following_bins": 801,
+  "mixed_label_buckets": 0,
+  "monitored_labels": {
+    "BENIGN": 28740,
+    "FTP-Patator": 7938,
+    "PortScan": 158930,
+    "SSH-Patator": 5897
+  },
+  "observed_minutes": 872,
+  "outside_schedule": {
+    "Bot": 494,
+    "FTP-Patator": 61,
+    "PortScan": 8,
+    "SSH-Patator": 904
+  },
+  "sha256": {
+    "Friday-WorkingHours-Afternoon-PortScan.pcap_ISCX.csv": "7e2ddaa80a5849ba629463296b6128436c161b4a32e8034bb5beae06b0c45e08",
+    "Friday-WorkingHours-Morning.pcap_ISCX.csv": "c061cd98f39d8054aeaed6244a5129a20b3985983d0d022b860ae8aa07fe8d21",
+    "Tuesday-WorkingHours.pcap_ISCX.csv": "ae9c88e10c41a8eb1ff454ae98bc513454925097d0b0b57180f94e79de445815",
+    "flows_normalized.csv": "28bceb054716c7106d6ae265f0dd6242924a5d17b0122edc43bb4434aa95d6bc"
+  },
+  "source_rows": {
+    "bidirectional_rows": 194640,
+    "cross_minute": 935,
+    "fin_or_reset": 2426,
+    "host_rows": 201505,
+    "internal_to_host": 25416,
+    "lost_sub_ms": 201089,
+    "negative_attack_rows": 0,
+    "negative_durations": 62,
+    "neither_endpoint_local": 424,
+    "other_hosts": 721842,
+    "reverse_bytes": 39025489,
+    "reverse_packets": 492274,
+    "rows": 923409,
+    "unknown_protocol": 73,
+    "zero_bytes": 11979
+  },
+  "strict": {
+    "evaluation": {
+      "benign_minutes": 718,
+      "detectors": {
+        "brute_force": {
+          "alerts": 25,
+          "bursts": [
+            [
+              24985997,
+              24986060,
+              2
+            ],
+            [
+              24986070,
+              24986070,
+              null
+            ],
+            [
+              24986289,
+              24986351,
+              0
+            ]
+          ],
+          "detected": 2,
+          "observed_false_alarms": 0,
+          "observed_false_alarms_per_hour": 0.0,
+          "outside_guard": 0,
+          "unobserved_minutes_alerts": 0
+        },
+        "port_scan": {
+          "alerts": 0,
+          "bursts": [
+            [
+              24990545,
+              24990546,
+              null
+            ],
+            [
+              24990592,
+              24990600,
+              null
+            ],
+            [
+              24990614,
+              24990616,
+              null
+            ],
+            [
+              24990651,
+              24990656,
+              null
+            ],
+            [
+              24990663,
+              24990673,
+              null
+            ],
+            [
+              24990681,
+              24990683,
+              null
+            ]
+          ],
+          "detected": 0,
+          "observed_false_alarms": 0,
+          "observed_false_alarms_per_hour": 0.0,
+          "outside_guard": 0,
+          "unobserved_minutes_alerts": 0
+        },
+        "slow_scan": {
+          "alerts": 17,
+          "bursts": [],
+          "detected": 0,
+          "observed_false_alarms": 12,
+          "observed_false_alarms_per_hour": 1.037463976945245,
+          "outside_guard": 12,
+          "unobserved_minutes_alerts": 0
+        }
+      },
+      "guarded_benign_minutes": 694
+    },
+    "network": {
+      "bytes": 78997255,
+      "inbound": 171581,
+      "outbound": 18617,
+      "packets": 965878,
+      "syn_buckets": 6151
+    },
+    "report_sha256": "365d6721bb695bd10f7b5b90b1a38f0fe994130aa8f54825c13f1e2817c34c72",
+    "thresholds": {
+      "brute_force": {
+        "base_score": 74,
+        "max_attempt_bytes": 8192,
+        "max_exchange_ms": 30000,
+        "max_score": 95,
+        "min_attempts": 15,
+        "min_exchange_packets": 3,
+        "service_ports": [
+          21,
+          22,
+          23,
+          25,
+          110,
+          143,
+          445,
+          1433,
+          3306,
+          3389,
+          5432,
+          5900,
+          5985,
+          5986
+        ]
+      },
+      "c2_beaconing": {
+        "base_score": 72,
+        "max_interval_cv": 0.12,
+        "max_interval_ms": 180000,
+        "max_score": 92,
+        "max_session_bytes": 2048,
+        "min_interval_ms": 5000,
+        "min_sessions": 6
+      },
+      "data_exfiltration": {
+        "base_score": 80,
+        "baseline_multiplier": 4,
+        "baseline_std_multiplier": 6,
+        "max_score": 97,
+        "min_baseline_samples": 12,
+        "min_bytes": 8388608,
+        "min_upload_ratio": 8
+      },
+      "dns_tunneling": {
+        "base_score": 78,
+        "max_score": 95,
+        "min_distinct_labels": 12,
+        "min_distinct_ratio": 0.65,
+        "min_label_entropy": 3.2,
+        "min_label_length": 24,
+        "min_queries": 16
+      },
+      "general": {
+        "cooldown_seconds": 300,
+        "history_seconds": 900
+      },
+      "isolation_forest": {
+        "base_score": 55
+      },
+      "lateral_movement": {
+        "base_score": 76,
+        "max_score": 95,
+        "min_peers": 4
+      },
+      "port_scan": {
+        "base_score": 72,
+        "max_connect_bytes": 4096,
+        "max_connect_packets": 8,
+        "max_probe_bytes": 512,
+        "max_probe_packets": 4,
+        "max_score": 95,
+        "min_ports": 12,
+        "min_repeated_ports": 3,
+        "min_sources_per_port": 10
+      },
+      "session": {
+        "idle_gap_seconds": 1800
+      },
+      "slow_scan": {
+        "base_score": 48,
+        "cooldown_seconds": 21600,
+        "max_score": 65,
+        "min_distinct_ports": 30,
+        "window_seconds": 86400
+      },
+      "udp_scan": {
+        "base_score": 60,
+        "max_probe_bytes": 512,
+        "max_probe_packets": 4,
+        "max_score": 90,
+        "min_ports": 12
+      }
+    },
+    "vectors": 190198
+  },
+  "tcp_flags": {
+    "benign": {
+      "ack": 11835,
+      "estimated_syn": 10546,
+      "recorded_syn": 2192,
+      "tcp": 17928
+    },
+    "brute_force": {
+      "ack": 6882,
+      "estimated_syn": 2939,
+      "recorded_syn": 3961,
+      "tcp": 13835
+    },
+    "port_scan": {
+      "ack": 61,
+      "estimated_syn": 158659,
+      "recorded_syn": 0,
+      "tcp": 158923
+    }
+  }
+}

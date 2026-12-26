@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import logging
 import math
@@ -178,6 +179,10 @@ def _create_evaluation_tables(db: sqlite3.Connection) -> None:
         )
     """)
     db.execute(f"CREATE INDEX ix_{LABEL_TABLE}_minute ON {LABEL_TABLE}(minute_epoch)")
+    db.execute("""CREATE TABLE eval_run (
+        id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL, stage TEXT NOT NULL,
+        rows_read INTEGER, buckets INTEGER, vectors INTEGER, active_alerts INTEGER,
+        report_sha256 TEXT, thresholds_json TEXT NOT NULL)""")
 
 
 def _stage_input(input_csv: Path, db: sqlite3.Connection, max_rows: int | None) -> RunStats:
@@ -378,16 +383,22 @@ def run_rules_pipeline(
     *,
     correlation_seconds: int = 5,
     thresholds: dict | None = None,
+    progress: Callable[[str], None] | None = None,
 ) -> tuple[CorrelationStats, FeatureStats, DetectionStats]:
     """Correlate, build feature vectors, and replay NetSentry rules with anomaly detection disabled."""
-    tuning.configure(thresholds)
-    correlation_stats = correlate_events(database_path, correlation_seconds)
-    feature_stats = build_feature_vectors(
-        database_path,
-        correlation_seconds=correlation_seconds,
-    )
-    detection_stats = run_detection(database_path, rules=True, anomaly=False)
-    return correlation_stats, feature_stats, detection_stats
+    previous = tuning.current.copy()
+    try:
+        tuning.configure(thresholds)
+        correlation_stats = correlate_events(database_path, correlation_seconds)
+        if progress:
+            progress("features")
+        feature_stats = build_feature_vectors(database_path, correlation_seconds=correlation_seconds)
+        if progress:
+            progress("detection")
+        detection_stats = run_detection(database_path, rules=True, anomaly=False)
+        return correlation_stats, feature_stats, detection_stats
+    finally:
+        tuning.configure(previous)
 
 
 def _attack_group(label_group: str) -> bool:
@@ -554,6 +565,7 @@ def _write_reports(
     benign_minutes: int,
     labels: dict[str, set[int]],
     flag_mode: str,
+    input_csv: Path | None = None,
 ) -> tuple[Path, Path]:
     """Write a Markdown summary and a row-oriented CSV report."""
     report_dir.mkdir(parents=True, exist_ok=True)
@@ -576,7 +588,7 @@ def _write_reports(
         "",
         "## Input and conversion",
         "",
-        f"- Normalized CSV (read-only): `{INPUT_CSV}`",
+        f"- Normalized CSV (read-only): `{input_csv or INPUT_CSV}`",
         f"- Work database: `{database_path}`",
         f"- Rows read: {run_stats.rows_read}",
         f"- Rows used for the monitored host: {run_stats.rows_used}",
@@ -585,7 +597,7 @@ def _write_reports(
         f"- Total skipped rows: {skipped}",
         f"- NetSentry network-event rows after its per-minute flow aggregation: {network_events}",
         "- `protocol` values 6, 17, 1, and 58 map to TCP, UDP, ICMP, and ICMPV6.",
-        "- Direction is inbound when the destination is `192.168.10.50`, otherwise outbound.",
+        "- Direction refers to the initiating tuple. Forward and backward counters remain combined.",
         "- SYN bit 2 is set when normalized `syn_count > 0`; ACK bit 16 is set when the original "
         "source row's `ACK Flag Count > 0`. This count-to-bit mapping is approximate.",
     ]
@@ -723,45 +735,69 @@ def _validate_work_database(work_db: Path, production_db: Path) -> Path:
     return resolved
 
 
-def _run(max_rows: int | None, work_db: Path, flag_mode: str) -> tuple[Path, Path]:
+def _run(max_rows: int | None, work_db: Path, flag_mode: str,
+         report_dir: Path | None = None, input_csv: Path | None = None) -> tuple[Path, Path]:
+    """Run once in a new work database with an independently selectable report directory."""
+    report_dir = report_dir or REPORT_DIR
+    input_csv = input_csv or INPUT_CSV
     settings = load_settings()
     database_path = _validate_work_database(work_db, settings.database.path)
-    if not INPUT_CSV.is_file():
-        raise EvaluationError(f"Normalized input CSV does not exist: {INPUT_CSV}")
+    if not input_csv.is_file():
+        raise EvaluationError(f"Normalized input CSV does not exist: {input_csv}")
 
-    _new_report_paths(REPORT_DIR, flag_mode)
+    _new_report_paths(report_dir, flag_mode)
     initialize_database(database_path)
     with connect(database_path) as db:
         _create_evaluation_tables(db)
+        db.execute("INSERT INTO eval_run(id,mode,stage,thresholds_json) VALUES(1,?,'ingestion',?)",
+                   (flag_mode, json.dumps(tuning.merged(settings.detection.thresholds), sort_keys=True)))
+        db.commit()
         print(f"Reading normalized input (max rows: {max_rows or 'all'})...")
-        run_stats = _stage_input(INPUT_CSV, db, max_rows)
+        run_stats = _stage_input(input_csv, db, max_rows)
         print(
             f"Rows read: {run_stats.rows_read}; used: {run_stats.rows_used}; "
             f"bad duration skipped: {run_stats.rows_skipped_bad_duration}; "
             f"other hosts skipped: {run_stats.rows_skipped_other_hosts}"
         )
-        processed = _ingest_source_files(INPUT_CSV, db, flag_mode=flag_mode)
+        processed = _ingest_source_files(input_csv, db, flag_mode=flag_mode)
         if processed != run_stats.rows_used:
             raise EvaluationError("Some staged input rows were not consumed during source processing.")
 
-    print("Correlating network events...")
+        buckets = db.execute("SELECT COUNT(*) FROM network_events").fetchone()[0]
+        db.execute("UPDATE eval_run SET rows_read=?, buckets=?", (run_stats.rows_read, buckets))
+
+    def progress(stage: str) -> None:
+        """An interrupted run must never look like a completed zero-alert result."""
+        with connect(database_path) as db:
+            db.execute("UPDATE eval_run SET stage=?", (stage,))
+        print(f"Starting {stage} on {buckets} buckets", flush=True)
+
+    progress("correlation")
     correlation, features, detection = run_rules_pipeline(
         database_path,
         correlation_seconds=settings.correlation.window_seconds,
         thresholds=settings.detection.thresholds,
+        progress=progress,
     )
     print(
         f"Correlation inserted: {correlation.inserted}; feature vectors inserted: {features.inserted}; "
         f"rules-only alerts active: {detection.active}"
     )
+    progress("reporting")
     labels, observed_minutes, attack_minutes, alerts = _load_evaluation_data(database_path)
+    if (correlation.inserted != buckets or features.inserted != buckets or detection.vectors != buckets
+            or detection.active != len(alerts)):
+        raise EvaluationError("Incomplete replay or inconsistent persisted alert count.")
     bursts, detector_rows, benign_minutes = _evaluate(
         labels, observed_minutes, attack_minutes, alerts
     )
     markdown_path, csv_path = _write_reports(
-        REPORT_DIR, database_path, run_stats, bursts, detector_rows,
-        benign_minutes, labels, flag_mode,
+        report_dir, database_path, run_stats, bursts, detector_rows,
+        benign_minutes, labels, flag_mode, input_csv,
     )
+    with connect(database_path) as db:
+        db.execute("""UPDATE eval_run SET stage='complete', vectors=?, active_alerts=?, report_sha256=?""",
+                   (detection.vectors, len(alerts), hashlib.sha256(csv_path.read_bytes()).hexdigest()))
     print(f"Markdown report: {markdown_path}")
     print(f"CSV report: {csv_path}")
     return markdown_path, csv_path
@@ -774,6 +810,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="SYN flag mapping mode (default: strict)")
     parser.add_argument("--work-db", type=Path, default=None,
                         help="new SQLite work database outside the repository")
+    parser.add_argument("--report-dir", type=Path, help="directory for new mode-specific reports")
+    parser.add_argument("--input", type=Path, help="normalized CSV with original source references")
     parser.add_argument("--max-rows", type=int, default=None,
                         help="optional maximum normalized CSV rows to read (smoke tests)")
     args = parser.parse_args(argv)
@@ -788,7 +826,7 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     try:
-        _run(args.max_rows, work_db, args.flag_mode)
+        _run(args.max_rows, work_db, args.flag_mode, args.report_dir, args.input)
     except (EvaluationError, SettingsError, OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
         LOG.error("Evaluation stopped: %s", exc)
         return 1
