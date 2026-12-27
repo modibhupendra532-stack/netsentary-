@@ -20,7 +20,7 @@ if not __package__:
     if source_root not in sys.path:
         sys.path.insert(0, source_root)
 
-from netsentry import anomaly, attribution, datasets, endpoint, incidents, memory, slow, statistical
+from netsentry import anomaly, attribution, datasets, endpoint, forecast_v2, incidents, memory, slow, statistical
 from netsentry import learning
 from netsentry.database import connect
 from netsentry.settings import Settings, SettingsError, load_settings
@@ -480,6 +480,19 @@ def incident_view(settings: Settings) -> None:
         return
     selected = st.selectbox("Inspect case", [r["id"] for r in rows])
     detail = incidents.report(path, selected)
+    evidence = forecast_v2.report(path,selected)
+    forecast = evidence.get("forecast")
+    st.caption(f"Session forecast · Model {evidence['status']} · 10-minute horizon")
+    if forecast:
+        state = "Expired" if evidence["expired"] else "Current"
+        st.caption(f"{state} · Issued {utc(evidence['issued_ms'])} UTC · {forecast['status']}")
+        if forecast["status"]=="ok":
+            probability = forecast["escalation_probability"]
+            shown = "Insufficient evidence" if probability is None else f"{probability:.1%}"
+            st.write(f"Escalation probability {shown} · Confidence {forecast['confidence']:.1%}")
+            for name,prob in forecast["next_steps"]:
+                st.write(f"{name} · {prob:.1%}")
+        st.caption(" · ".join(forecast["reasons"]))
     st.subheader(" → ".join(detail["progression"]))
     st.caption("Times and identity links are evidence for review. ATT&CK codes are possible mappings.")
     table(detail["timeline"], {"id":"Event","at_ms":"Time (UTC)","source":"Source","kind":"Signal",

@@ -58,6 +58,8 @@ def test_sessions_group_by_source_and_end_after_idle_gap(db_path):
     assert first_key == second_key
     assert third_key != second_key
     assert [stage["event_type"] for stage in
+            get_session("10.0.0.8", 1_000_000, database_path=db_path)] == ["port_scan"]
+    assert [stage["event_type"] for stage in
             get_session("10.0.0.8", 1_002_000, database_path=db_path)] == ["port_scan", "slow_scan"]
     assert [stage["event_type"] for stage in
             get_session("10.0.0.8", 1_000_000 + gap_ms + 1_002, database_path=db_path)] == ["dns_tunneling"]

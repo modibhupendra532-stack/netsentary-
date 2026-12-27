@@ -41,9 +41,15 @@ def rule_state_features(inputs: dict, timestamp: int,
     features = dict(inputs)
     for risk in POLICIES:
         times = alerts_by_risk.get(risk, [])
+        end = bisect_left(times, timestamp)
+        # An explicit missing marker avoids treating a quiet period as a new alert.
+        age = timestamp-times[end-1] if end else None
+        if age is not None and age<=max(RULE_STATE_WINDOWS)*window_ms:
+            features[f"rule_alert_age_ms_{risk}"] = age
+        else:
+            features[f"rule_alert_age_missing_{risk}"] = 1
         for windows in RULE_STATE_WINDOWS:
             start = bisect_left(times, timestamp - windows * window_ms)
-            end = bisect_left(times, timestamp)
             features[f"rule_alert_count_{risk}_previous_{windows}_windows"] = end - start
     return features
 

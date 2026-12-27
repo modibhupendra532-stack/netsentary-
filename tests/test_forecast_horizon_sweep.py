@@ -88,6 +88,9 @@ def test_rule_state_and_persistence_ignore_alerts_at_or_after_prediction_time():
     after_alert = rule_state_features({}, 2_001, alerts, 1_000)
 
     assert at_alert["rule_alert_count_port_scan_previous_1_windows"] == 0
+    assert at_alert["rule_alert_age_missing_port_scan"] == 1
+    assert after_alert["rule_alert_age_ms_port_scan"] == 1
+    assert rule_state_features({}, 8001, alerts, 1000)["rule_alert_age_missing_port_scan"] == 1
     assert at_alert["rule_alert_count_port_scan_previous_3_windows"] == 0
     assert persistence_predictions([2_000], alerts["port_scan"], 1_000) == [0]
     assert after_alert["rule_alert_count_port_scan_previous_1_windows"] == 1

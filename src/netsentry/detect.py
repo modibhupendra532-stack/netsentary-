@@ -1003,7 +1003,7 @@ def _store_alert_context(db: sqlite3.Connection, event: Event, alert: DetectionA
         vector = db.execute("SELECT features_json FROM feature_vectors WHERE id=?", (event.fid,)).fetchone()
         if vector is None:
             raise ValueError(f"Missing feature vector {event.fid} for alert {alert_id}")
-        result = forecast_v2.predict(session, json.loads(vector["features_json"]))
+        result = forecast_v2.predict(session, {"issued_at_ms":event.end})
         db.execute(
             """INSERT INTO forecasts_v2
                (alert_id,session_key,issued_at_ms,status,escalation_probability,

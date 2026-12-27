@@ -20,7 +20,7 @@ import psutil
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from netsentry import anomaly, endpoint, incidents, learning as ledger, memory, slow, tuning
+from netsentry import anomaly, endpoint, forecast_v2, incidents, learning as ledger, memory, slow, tuning
 from netsentry.database import connect, write_transaction
 from netsentry.learning_rules import analyze, compact
 from netsentry.settings import Settings, SettingsError, load_settings
@@ -135,6 +135,12 @@ def finalize(path: Path, cutoff: int, correlation_seconds: int, endpoint_path: P
             incidents.refresh(path, endpoint_path, primary, ml, extended)
     except (sqlite3.Error, ValueError, OverflowError, KeyError, TypeError, IndexError, OSError) as exc:
         LOG.error("Incident correlation deferred (%s)", type(exc).__name__)
+        return
+    if extended:
+        try:
+            forecast_v2.refresh(path)
+        except (sqlite3.Error,ValueError,OverflowError,KeyError,TypeError,IndexError,OSError) as exc:
+            LOG.error("Session forecast deferred (%s)",type(exc).__name__)
 
 
 def collect(settings: Settings, *, automatic: bool = False) -> None:

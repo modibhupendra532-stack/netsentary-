@@ -50,8 +50,8 @@ def get_session_from_db(db: sqlite3.Connection, src_ip: str, now: int | None = N
         return []
     rows = db.execute(
         """SELECT session_key,src_ip,ts,event_type,risk,alert_id
-           FROM session_events WHERE session_key=? ORDER BY ts,alert_id""",
-        (latest["session_key"],),
+           FROM session_events WHERE session_key=? AND ts<=? ORDER BY ts,alert_id""",
+        (latest["session_key"],timestamp),
     ).fetchall()
     return [dict(row) for row in rows]
 

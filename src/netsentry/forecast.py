@@ -118,6 +118,7 @@ class Flow:
     proto: str
     size: int
     syn: bool
+    ack: bool = False
 
 
 @dataclass
@@ -145,12 +146,26 @@ def _evidence(flows: list[Flow], data: dict) -> dict[str, list[str]]:
     gaps = [b.at - a.at for a, b in zip(sessions, sessions[1:])]
     internal_admin = [f for f in outgoing if f.zone == "internal" and f.proto == "TCP" and f.port in ADMIN_PORTS]
     tx = sum(f.size for f in peer)
+    login = tuning.current["brute_force"]
+    service = end.sport if end.direction=="inbound" else end.port
+    attempts = [f for f in flows if f.direction==end.direction and f.peer==end.peer
+                and f.direction in ("inbound","outbound") and f.proto=="TCP" and f.syn and not f.ack
+                and (f.sport if f.direction=="inbound" else f.port)==service
+                and service in login["service_ports"] and f.sport and f.port
+                and 0<f.size<=login["max_attempt_bytes"] and 0<=end.at-f.at<60000]
+    clients = {f.port if f.direction=="inbound" else f.sport for f in attempts}
+    eligible = bool(attempts and attempts[-1] is end and len(clients)>=login["min_attempts"])
     rx = sum(f.size for f in flows if f.direction == "inbound" and f.peer == end.peer)
     baseline = data["baseline"].get("byte_count") or {}
     beacon = tuning.current["c2_beaconing"]
     regular = (len(gaps) >= 4 and beacon["min_interval_ms"] <= mean(gaps) <= beacon["max_interval_ms"]
                and pstdev(gaps) <= beacon["max_interval_cv"] * mean(gaps))
     flags = {
+        "brute_force": {"distinct_login_openings": eligible,
+                        "small_login_flows": eligible and all(f.size<=1024 for f in attempts),
+                        "concentrated_login_activity": eligible and len(attempts)*4>=len(flows)*3,
+                        "rapid_login_openings": eligible and end.at-attempts[0].at<=10000,
+                        "sustained_login_openings": eligible and len({f.at//10000 for f in attempts})>=3},
         "port_scan": {"many_destination_ports": len(set(ports)) >= tuning.current["port_scan"]["min_ports"],
                       "rapid_connections": len(ports) >= tuning.current["port_scan"]["min_ports"] and max(f.at for f in peer) - min(f.at for f in peer) <= 10000,
                       "sequential_ports": len(ports) >= 5 and all(b-a == 1 for a,b in zip(ports[-5:], ports[-4:]))},
@@ -217,7 +232,8 @@ def _anchors(db: sqlite3.Connection, length: int, live: bool = False,
             history.append(Flow(at, kind, row["direction"], peer, _zone(peer),
                                 row["src_port"] if inbound else row["dst_port"],
                                 row["dst_port"] if inbound else row["src_port"], row["protocol"],
-                                row["byte_count"], row["protocol"] == "TCP" and bool((row["tcp_flags"] or 0) & 2)))
+                                row["byte_count"], row["protocol"] == "TCP" and bool((row["tcp_flags"] or 0) & 2),
+                                bool((row["tcp_flags"] or 0) & 16)))
             if len(history) < length:
                 continue
             inputs: dict[str, float | str] = {}

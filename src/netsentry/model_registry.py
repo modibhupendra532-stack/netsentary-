@@ -81,3 +81,88 @@ def load_latest(model_dir: Path | str | None = None) -> ModelVersion | None:
         LOG.error("Could not load model artifact %s (%s)", latest.model_path, type(exc).__name__)
         raise ModelRegistryError(f"Could not load model artifact: {latest.model_path}") from None
     return replace(latest, model=model)
+
+
+def session_hash(value: dict) -> str:
+    """Fingerprint an inert session model or its evaluation report."""
+    import hashlib
+    raw = json.dumps(value, sort_keys=True, separators=(",",":"), allow_nan=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _session_path(version: str, model_dir: Path | str | None) -> Path:
+    """Keep new session artifacts separate from older joblib experiments."""
+    import re
+    if not re.fullmatch("[a-f0-9]{64}",version):
+        raise ModelRegistryError("Invalid session model version")
+    # Preserve the full digest in a shorter, case-insensitive name on Windows.
+    import base64
+    name = base64.b32encode(bytes.fromhex(version)).decode("ascii").rstrip("=")
+    return _directory(model_dir)/"sessions"/(name+".json")
+
+
+def save_session(document: dict, model_dir: Path | str | None = None) -> str:
+    """Atomically stage a content-addressed JSON artifact without activating it."""
+    import tempfile
+    version = session_hash(document)
+    path = _session_path(version,model_dir)
+    path.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as stream:
+        tmp = Path(stream.name)
+    try:
+        tmp.write_text(json.dumps(document,allow_nan=False),encoding="utf-8")
+        os.replace(tmp,path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return version
+
+
+def read_session(version: str, model_dir: Path | str | None = None) -> dict:
+    """Check the exact pinned artifact before inference or evaluation."""
+    doc = json.loads(_session_path(version,model_dir).read_text(encoding="utf-8"))
+    if not isinstance(doc,dict) or session_hash(doc)!=version:
+        raise ModelRegistryError("Changed session model")
+    return doc
+
+
+def activate_session(version: str | None, model_dir: Path | str | None = None) -> None:
+    """Select only independently evaluated models, or explicitly disable inference."""
+    import tempfile
+    path = _directory(model_dir)/"sessions"/"active"
+    if version is None:
+        path.unlink(missing_ok=True)
+        return
+    doc = read_session(version,model_dir)
+    if doc.get("schema")!="session-v1" or doc.get("state")!="evaluated" or not doc.get("approved"):
+        raise ModelRegistryError("No independently qualified heads")
+    path.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as stream:
+        tmp = Path(stream.name)
+        stream.write(version.encode("ascii"))
+    try:
+        os.replace(tmp,path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def active_session(model_dir: Path | str | None = None) -> tuple[str,dict] | None:
+    """Never load a staged candidate or deserialize arbitrary Python for live predictions."""
+    pointer = _directory(model_dir)/"sessions"/"active"
+    if not pointer.is_file():
+        return None
+    version = pointer.read_text(encoding="ascii").strip()
+    model = read_session(version,model_dir)
+    if model.get("schema")!="session-v1" or model.get("state")!="evaluated" or not model.get("approved"):
+        raise ModelRegistryError("Invalid active model")
+    return version,model
+
+
+def reserve_evaluation(dataset: str, candidate: str, model_dir: Path | str | None = None) -> None:
+    """Pin one candidate to this local holdout. Replaying the identical candidate is allowed."""
+    receipt = _session_path(dataset,model_dir).with_suffix(".pin")
+    try:
+        with receipt.open("x",encoding="ascii") as stream:
+            stream.write(candidate)
+    except FileExistsError:
+        if receipt.read_text(encoding="ascii")!=candidate:
+            raise ModelRegistryError("This holdout was already used for another candidate")
