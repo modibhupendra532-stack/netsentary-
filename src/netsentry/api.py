@@ -11,6 +11,7 @@ from fastapi import FastAPI, HTTPException, Path as PathParam, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, BeforeValidator, JsonValue, ValidationError
 
+from . import access
 from .database import connect
 from .settings import load_settings
 
@@ -38,7 +39,7 @@ class Event(BaseModel):
     protocol: str
     direction: str | None
     packet_count: int
-    reply_count: int
+    reply_count: int | None
     byte_count: int
     tcp_flags: int | None
     dns_query: str | None
@@ -158,6 +159,21 @@ _EVENTS = """SELECT n.id,n.host_id,n.interface,n.first_seen_ms,n.last_seen_ms,n.
         SELECT MIN(other.id) FROM correlated_events other WHERE other.network_event_id=n.id)
     LEFT JOIN process_events p ON p.id=c.process_event_id"""
 _EVENT_ORDER = " ORDER BY n.last_seen_ms DESC,n.id DESC"
+
+
+def _event_view(db: sqlite3.Connection) -> str:
+    """Support archived databases without silently migrating primary storage."""
+    sql = _EVENTS
+    if not any(r[1]=="reply_count" for r in db.execute("PRAGMA table_info(network_events)")):
+        sql = sql.replace("n.reply_count", "NULL AS reply_count")
+    columns = {r[1] for r in db.execute("PRAGMA table_info(correlated_events)")}
+    if "match_reason" not in columns:
+        sql = sql.replace("c.match_reason", "'legacy'")
+    if "identity_confidence" not in columns:
+        sql = sql.replace("c.identity_confidence", "'unknown'")
+    return sql
+
+
 _STATE = "COALESCE(json_extract(a.evidence_json,'$[0].state'),'active')"
 _ALERTS = f"SELECT a.*,a.evidence_json AS evidence,{_STATE} AS state FROM alerts a"
 _ALERT_ORDER = " ORDER BY a.created_at_ms DESC,a.id DESC"
@@ -198,7 +214,7 @@ def dashboard_snapshot(path: Path, prevention_mode: str) -> Dashboard:
             src_ip,src_port,dst_ip,dst_port,protocol)""", (now - 60_000, now)).fetchone()[0]
         severity = dict.fromkeys(("low","medium","high","critical"), 0)
         severity.update(dict(db.execute(f"SELECT severity,COUNT(*) FROM alerts a WHERE {_STATE}='active' GROUP BY severity")))
-        recent = _rows(db, Event, _EVENTS + _EVENT_ORDER + " LIMIT 10")
+        recent = _rows(db, Event, _event_view(db) + _EVENT_ORDER + " LIMIT 10")
         latest = _rows(db, Alert, _ALERTS + f" WHERE {_STATE}='active'" + _ALERT_ORDER + " LIMIT 1")
         live_args = (now - 600_000, now)
         active = _LIVE + " AND status='active'"
@@ -219,6 +235,19 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
     path = Path(database_path) if database_path is not None else settings.database.path
     api = FastAPI(title=f"{settings.app.name} API")
 
+    @api.middleware("http")
+    async def authorize(request: Request, call_next):
+        """Require a current local grant before routing, including schema and docs."""
+        from starlette.concurrency import run_in_threadpool
+        values = request.headers.getlist("authorization")
+        scheme, _, code = (values[0] if len(values) == 1 else "").partition(" ")
+        if scheme.lower() != "bearer" or not await run_in_threadpool(access.authenticate, path, code):
+            return JSONResponse(status_code=401, content={"detail":"Authentication required"},
+                                headers={"WWW-Authenticate":"Bearer","Cache-Control":"no-store"})
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
     @api.exception_handler(sqlite3.Error)
     async def storage_error(request: Request, exc: sqlite3.Error) -> JSONResponse:
         """Report storage failures without exposing filenames, SQL or captured data."""
@@ -236,7 +265,7 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
         """Check required SQLite views and report the latest observed flow timestamp."""
         with connect(path, read_only=True) as db:
             # LIMIT 0 resolves the actual columns and joins even on an empty database.
-            for sql in (_EVENTS, _ALERTS, _FORECASTS, _ACTIONS):
+            for sql in (_event_view(db), _ALERTS, _FORECASTS, _ACTIONS):
                 db.execute(sql + " LIMIT 0")
             latest = db.execute("SELECT MAX(last_seen_ms) FROM network_events").fetchone()[0]
         return Health(status="ok", app_name=settings.app.name, environment=settings.app.environment, latest_flow_ms=latest)
@@ -245,6 +274,8 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
     def connections(limit: Limit = 50, offset: Offset = 0) -> list[Connection]:
         """List observed sessions in order of most recent activity."""
         with connect(path, read_only=True) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='connection_sessions'").fetchone():
+                return []
             return _rows(db, Connection, """SELECT * FROM connection_sessions
                 ORDER BY last_seen_ms DESC, rowid DESC LIMIT ? OFFSET ?""", (limit, offset))
 
@@ -252,13 +283,13 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
     def events(limit: Limit = 50, offset: Offset = 0) -> list[Event]:
         """List recent network flow events, newest first."""
         with connect(path, read_only=True) as db:
-            return _rows(db, Event, _EVENTS + _EVENT_ORDER + " LIMIT ? OFFSET ?", (limit, offset))
+            return _rows(db, Event, _event_view(db) + _EVENT_ORDER + " LIMIT ? OFFSET ?", (limit, offset))
 
     @api.get("/api/events/{event_id}")
     def event(event_id: RowID) -> Event:
         """Get one recorded flow bucket by ID."""
         with connect(path, read_only=True) as db:
-            found = _rows(db, Event, _EVENTS + " WHERE n.id=?", (event_id,))
+            found = _rows(db, Event, _event_view(db) + " WHERE n.id=?", (event_id,))
         if not found:
             raise HTTPException(404, "Event not found.")
         return found[0]

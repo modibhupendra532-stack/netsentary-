@@ -146,8 +146,8 @@ The slow-scan defaults (24-hour window, 30 distinct ports, six-hour cooldown) re
 - Capture and prevention require Windows administrator context where applicable, plus Npcap for Scapy capture.
 - Docker only initializes the SQLite database.
 - It is designed for one monitored endpoint.
-- The local API is unauthenticated.
-- SQLite storage is not encrypted.
+- The API and dashboard require temporary local grants. Keep both on loopback.
+- Live SQLite files are plaintext. Windows recovery sets use current-user DPAPI.
 
 ## Current status and limitations
 
@@ -262,7 +262,7 @@ Run `python -m pytest tests/test_detect.py -k prevention -v` for the lifecycle t
 
 ## HTTP API
 
-From the project root, initialize SQLite with `python run_netsentry.py`. Start the local API with `python -m uvicorn netsentry.api:app --app-dir src --host 127.0.0.1 --port 8000`. Open `http://127.0.0.1:8000/docs` for interactive schemas. The API uses the same YAML configuration, including the `NETSENTRY_CONFIG` override. A missing or unavailable database returns HTTP 503.
+From the project root, initialize SQLite with `python run_netsentry.py`. Start the local API with `python -m uvicorn netsentry.api:app --app-dir src --host 127.0.0.1 --port 8000`. All routes including schema and docs require a bearer grant. See [local access and recovery](./docs/PART21_HARDENING.md) for PowerShell examples. The API uses the same YAML configuration, including the `NETSENTRY_CONFIG` override. A missing or unavailable database returns HTTP 503 after authentication.
 
 | GET endpoint | Response |
 | --- | --- |
@@ -278,6 +278,8 @@ From the project root, initialize SQLite with `python run_netsentry.py`. Start t
 List endpoints use `limit` (1–200, default 50) and `offset` (default 0). Times are Unix milliseconds. Dashboard packet rate is the total for the last **completed UTC minute**. Active flows are distinct directional connections seen during the trailing 60 seconds. Active forecasts are unexpired, active horizon risks from each host's latest forecast batch. Action requests count the roots of audit chains. Operator actions use the local prevention CLI.
 
 ## Streamlit dashboard
+
+Generate a temporary code locally with `python scripts/operations.py issue --role viewer`. Use `--role operator` for the ML Training Center or alert feedback. Enter the code on the local sign-in screen. See the [Part 21 guide](./docs/PART21_HARDENING.md) for expiry, revocation, background operation, integrity checks and restore procedures.
 
 Open **ML Training Center** to check dataset readiness, run bounded development comparisons, inspect confusion matrices, download reports and review model health. Use the [Part 19 operator guide](./docs/PART19_TRAINING_CENTER.md) for session evidence, independent evaluation, explicit approval, deployment and rollback.
 

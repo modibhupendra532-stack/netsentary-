@@ -23,7 +23,7 @@ if not __package__:
         sys.path.insert(0, source_root)
 
 from netsentry import anomaly, attribution, datasets, endpoint, forecast_v2, incidents, memory, slow, statistical
-from netsentry import console, learning, monitoring_status
+from netsentry import access, console, learning, monitoring_status, recovery, supervisor
 from netsentry.database import connect, storage_usage
 from netsentry.settings import Settings, SettingsError, load_settings
 
@@ -268,6 +268,9 @@ def events(settings: Settings) -> None:
 
 def review_finding(path: Path, record: dict) -> None:
     """Require a deliberate choice bound to the exact version of the displayed finding."""
+    if access.current(load_settings().database.path, st.session_state.get("ns_grant")) != "operator":
+        st.caption("An operator grant is required to save feedback.")
+        return
     st.subheader("Alert feedback")
     st.caption("Local review only · No change to training labels, alert state or prevention.")
     key = console.fingerprint(record)
@@ -996,6 +999,24 @@ def health(settings: Settings) -> None:
     free = monitoring["free_bytes"]
     c.metric("Free storage", "Unknown" if free is None else f"{free/1024**3:.2f} GiB", border=True)
     c.caption(f"Learning reserve · {settings.learning.reserve_mb:,} MiB")
+    st.subheader("Protection and recovery")
+    try:
+        service = supervisor.status(supervisor.location(settings))
+        detail = service.get("detail",{})
+        st.caption(f"Supervisor · {service['state']}    |    Audit · {detail.get('audit','unchecked')}    |    "
+                   f"Backup · {detail.get('backup','unknown')}")
+        if service["state"] == "stale" or detail.get("audit") in ("changed","unavailable"):
+            st.warning("Check supervisor health and audit history before taking action.")
+        if detail.get("backup") in ("failed","unavailable","audit_hold","backoff"):
+            st.warning("Automatic backup needs attention. Check storage and snapshot integrity.")
+        snapshot = recovery.latest(settings)
+        if snapshot:
+            st.caption(f"Last verified restore · {utc(snapshot['created_ms'])} UTC · "
+                       f"{len(snapshot['verified'])} local databases")
+        else:
+            st.caption("No verified backup available yet.")
+    except (ValueError,OSError,sqlite3.Error):
+        st.warning("Recovery state could not be verified. Check the local operations report.")
     activity = monitoring["learning"]
     if "gaps" in activity:
         st.subheader("Monitoring history")
@@ -1067,6 +1088,8 @@ def live(view: Callable[[Settings], None], settings: Settings, seconds: int) -> 
     """Refresh a section on its own timer and retry reads after a recoverable failure."""
     def draw() -> None:
         try:
+            if not access.current(settings.database.path, st.session_state.get("ns_grant")):
+                st.rerun()
             view(settings)
         except (sqlite3.Error, ValidationError, ValueError, OSError, OverflowError) as exc:
             LOG.error("Dashboard section %s failed (%s)",view.__name__,type(exc).__name__)
@@ -1111,7 +1134,10 @@ def make_page(title: str, slug: str, icon: str, view: Callable[[Settings],None],
         if view in (actions, forecasts):
             st.caption("Primary database · Learning Mode session forecasts appear under Incidents.")
         if view is training_view:
-            training_view(settings)
+            if access.current(settings.database.path, st.session_state.get("ns_grant")) == "operator":
+                training_view(settings)
+            else:
+                st.info("An operator grant is required for the ML Training Center.")
             return
         seconds = settings.dashboard.refresh_seconds
         live(view, settings, max(30, seconds) if view in (
@@ -1119,6 +1145,17 @@ def make_page(title: str, slug: str, icon: str, view: Callable[[Settings],None],
         if title == "Home":
             live(latest_flows, settings, 2)
     return st.Page(render,title=title,icon=f":material/{icon}:",url_path=slug,default=title=="Home")
+
+
+def sign_in(path: Path) -> None:
+    """Consume the password widget immediately and keep only the grant reference."""
+    code = st.session_state.pop("ns_code", "")
+    st.session_state["ns_grant"] = access.authenticate(path, code)
+
+
+def sign_out() -> None:
+    """Clear this browser session, including traffic and investigation state."""
+    st.session_state.clear()
 
 
 def main() -> None:
@@ -1132,11 +1169,24 @@ def main() -> None:
         LOG.error("Dashboard configuration failed (%s)",type(exc).__name__)
         st.error("Cannot load NetSentry settings. Check NETSENTRY_CONFIG and the YAML configuration.")
         return
+    role = access.current(settings.database.path, st.session_state.get("ns_grant"))
+    if not role:
+        st.title("NetSentry")
+        st.subheader("Sign in to the local console")
+        st.caption("Generate a temporary code in PowerShell from the project folder.")
+        st.code(r".\.venv\Scripts\python.exe scripts\operations.py issue --role viewer", language="powershell")
+        if "ns_grant" in st.session_state:
+            st.warning("Access is invalid, expired or revoked.")
+        with st.form("signin", clear_on_submit=True):
+            st.text_input("Access code", type="password", key="ns_code", max_chars=64)
+            st.form_submit_button("Sign in", on_click=sign_in, args=(settings.database.path,))
+        return
     pages = [make_page(*spec,settings) for spec in PAGES]
     current = st.navigation(pages,position="hidden")
     st.html(STYLE)
     with st.sidebar:
         st.html('<div class="ns-brand"><span>NS</span>NetSentry</div>')
+        st.button(f"Sign out · {role.title()}", on_click=sign_out)
         for page in pages:
             section = {"Home":"MONITOR", "Alerts":"INVESTIGATE", "Learning":"BEHAVIOUR",
                        "Datasets":"DATA & MODELS"}.get(page.title)

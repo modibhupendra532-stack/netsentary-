@@ -260,15 +260,27 @@ def _section(document: dict, name: str, model: type[T], config_dir: Path) -> T:
     return model(**values)
 
 
+class _StrictLoader(yaml.SafeLoader):
+    """Reject repeated keys before they silently replace a security setting."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) != len(node.value):
+            raise SettingsError("Duplicate configuration key")
+        return mapping
+
+
 def load_settings(path: str | Path | None = None) -> Settings:
     """Explicit path takes precedence over NETSENTRY_CONFIG and the project default."""
     config_file = Path(path or os.environ.get("NETSENTRY_CONFIG") or DEFAULT_CONFIG).expanduser()
     try:
-        document = yaml.safe_load(config_file.read_text(encoding="utf-8-sig"))
+        if config_file.stat().st_size > 256*1024:
+            raise SettingsError("Configuration exceeds 256 KiB")
+        document = yaml.load(config_file.read_text(encoding="utf-8-sig"), Loader=_StrictLoader)
     except FileNotFoundError as exc:
         raise SettingsError(f"Configuration file not found: {config_file}") from exc
-    except (OSError, UnicodeError, yaml.YAMLError) as exc:
-        raise SettingsError(f"Cannot read configuration {config_file}: {exc}") from exc
+    except (OSError, UnicodeError, yaml.YAMLError, RecursionError) as exc:
+        raise SettingsError(f"Cannot read configuration {config_file}") from exc
 
     try:
         if not isinstance(document, dict):
@@ -282,6 +294,10 @@ def load_settings(path: str | Path | None = None) -> Settings:
         if unknown:
             raise SettingsError(f"unknown section(s): {', '.join(map(str, unknown))}")
         result = Settings(**sections)
+        if result.dashboard.host not in ("localhost","127.0.0.1","::1"):
+            raise SettingsError("Dashboard host must be loopback")
+        if result.dashboard.refresh_seconds > 3600 or result.forecasting.sequence_length > 10000:
+            raise SettingsError("Dashboard or forecast resource limit exceeded")
         if result.dashboard.port > 65535:
             raise SettingsError("'dashboard.port' must be between 1 and 65535")
         if result.prevention.mode not in {"monitor-only", "soft", "hard"}:

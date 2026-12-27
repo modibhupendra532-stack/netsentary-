@@ -5,7 +5,6 @@ import sys
 from bisect import bisect_right
 from pathlib import Path
 
-import joblib
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.feature_extraction import DictVectorizer
 from sklearn.metrics import f1_score
@@ -70,7 +69,8 @@ def test_periodicity_baseline_matches_schedule_and_blocks_false_win(tmp_path):
     model.fit(X_train, [label for _, label in split["train"]])
     model_dir = tmp_path / "periodic-model"
     model_dir.mkdir()
-    joblib.dump((encoder, model), model_dir / "risk_port_scan.joblib")
+    from netsentry import integrity
+    integrity.save_model((encoder, model), model_dir / "risk_port_scan.joblib")
 
     report = evaluate_models(dataset, model_dir)["port_scan"]
 

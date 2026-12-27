@@ -8,12 +8,11 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-import joblib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from netsentry import forecast_v2, model_registry
+from netsentry import forecast_v2, integrity, model_registry
 from netsentry.baseline import HOUR_MS, update_host_baseline
 from netsentry.database import connect, initialize_database
 from netsentry.detect import run_detection, run_live_detection
@@ -83,7 +82,7 @@ def test_model_registry_returns_none_and_loads_newest_version(tmp_path):
     assert model_registry.load_latest(models) is None
     models.mkdir()
     for version, created_at in (("v1", "2026-01-01T00:00:00Z"), ("v2", "2026-02-01T00:00:00Z")):
-        joblib.dump({"version": version}, models / f"{version}.joblib")
+        integrity.save_model({"version": version}, models / f"{version}.joblib")
         (models / f"{version}.json").write_text(json.dumps({
             "version": version, "created_at": created_at, "horizon": 600,
             "classes": ["port_scan"], "metrics": {"f1": 0.7},

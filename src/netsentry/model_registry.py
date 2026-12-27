@@ -5,6 +5,7 @@ import logging
 import os
 from dataclasses import dataclass, replace
 from pathlib import Path
+from . import integrity
 
 LOG = logging.getLogger(__name__)
 MODEL_DIRECTORY_ENV = "NETSENTRY_V2_MODELS_DIR"
@@ -74,9 +75,7 @@ def load_latest(model_dir: Path | str | None = None) -> ModelVersion | None:
         return None
     latest = versions[-1]
     try:
-        import joblib
-
-        model = joblib.load(latest.model_path)
+        model = integrity.load_model(latest.model_path)
     except Exception as exc:
         LOG.error("Could not load model artifact %s (%s)", latest.model_path, type(exc).__name__)
         raise ModelRegistryError(f"Could not load model artifact: {latest.model_path}") from None
@@ -127,7 +126,6 @@ def read_session(version: str, model_dir: Path | str | None = None) -> dict:
 
 def activate_session(version: str | None, model_dir: Path | str | None = None) -> None:
     """Select only independently evaluated models, or explicitly disable inference."""
-    import tempfile
     path = _directory(model_dir)/"sessions"/"active"
     if version is None:
         path.unlink(missing_ok=True)
@@ -136,13 +134,7 @@ def activate_session(version: str | None, model_dir: Path | str | None = None) -
     if doc.get("schema")!="session-v1" or doc.get("state")!="evaluated" or not doc.get("approved"):
         raise ModelRegistryError("No independently qualified heads")
     path.parent.mkdir(parents=True,exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as stream:
-        tmp = Path(stream.name)
-        stream.write(version.encode("ascii"))
-    try:
-        os.replace(tmp,path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    integrity.publish(path, version.encode("ascii"), "active-session")
 
 
 def active_session(model_dir: Path | str | None = None) -> tuple[str,dict] | None:
@@ -150,7 +142,10 @@ def active_session(model_dir: Path | str | None = None) -> tuple[str,dict] | Non
     pointer = _directory(model_dir)/"sessions"/"active"
     if not pointer.is_file():
         return None
-    version = pointer.read_text(encoding="ascii").strip()
+    try:
+        version = integrity.checked(pointer,"active-session",64).decode("ascii")
+    except ValueError as exc:
+        raise ModelRegistryError("Untrusted active selection") from exc
     model = read_session(version,model_dir)
     if model.get("schema")!="session-v1" or model.get("state")!="evaluated" or not model.get("approved"):
         raise ModelRegistryError("Invalid active model")

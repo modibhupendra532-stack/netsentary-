@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-import joblib
+from netsentry import integrity
 from sklearn.metrics import (brier_score_loss, confusion_matrix, f1_score,
                              precision_score, recall_score)
 
@@ -81,9 +81,9 @@ def evaluate_models(dataset, model_dir=None, host: str | None = None,
                                 or metadata.get("with_rule_state", False) != with_rule_state):
                             model = None
                         else:
-                            encoder, model = joblib.load(path)
+                            encoder, model = integrity.load_model(path)
                     else:
-                        encoder, model = joblib.load(path)
+                        encoder, model = integrity.load_model(path)
                 except Exception:
                     model = None
         if model is None:

@@ -54,7 +54,6 @@ def test_interleaved_hosts_cannot_hide_overlapping_coverage(second_start: int) -
 
 
 def train_and_evaluate(tmp_path, separable):
-    import joblib
     from sklearn.ensemble import RandomForestClassifier
     from sklearn.feature_extraction import DictVectorizer
 
@@ -77,7 +76,8 @@ def train_and_evaluate(tmp_path, separable):
     model.fit(X, [label for _, label in train])
     model_dir = tmp_path / "models"
     model_dir.mkdir(parents=True)
-    joblib.dump((encoder, model), model_dir / "risk_port_scan.joblib")
+    from netsentry import integrity
+    integrity.save_model((encoder, model), model_dir / "risk_port_scan.joblib")
 
     dataset = {"port_scan": {"train": train, "test": test}}
     return evaluate_models(dataset, model_dir)["port_scan"], test

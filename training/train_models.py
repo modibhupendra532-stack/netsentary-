@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-import joblib
+from netsentry import integrity
 from sklearn import __version__ as sklearn_version
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.feature_extraction import DictVectorizer
@@ -59,7 +59,7 @@ def train_models(database_path, labels_path, model_dir, sequence_length=20, *,
         model = RandomForestClassifier(n_estimators=96, min_samples_leaf=2,
                                        random_state=42, n_jobs=1)
         model.fit(inputs, labels_values)
-        joblib.dump((encoder, model), joblib_path)
+        digest = integrity.save_model((encoder, model), joblib_path)
         counts = {str(label): labels_values.count(label) for label in set(labels_values)}
         metadata = {
             "trained_at": time.time_ns() // 1_000_000,
@@ -67,7 +67,7 @@ def train_models(database_path, labels_path, model_dir, sequence_length=20, *,
             "class_counts": counts,
             "labels_sha256": labels_sha,
             "labels_sha": labels_sha,
-            "joblib_sha256": hashlib.sha256(joblib_path.read_bytes()).hexdigest(),
+            "joblib_sha256": digest,
             "sklearn_version": sklearn_version,
             "schema_version": SCHEMA_VERSION,
             "model_version": MODEL_VERSION,

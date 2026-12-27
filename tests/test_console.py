@@ -5,7 +5,7 @@ import json
 import pytest
 from streamlit.testing.v1 import AppTest
 
-from netsentry import capture, console, dashboard, learning
+from netsentry import access, capture, console, dashboard, learning
 from netsentry.database import connect
 from netsentry.health import write_heartbeat
 from netsentry.settings import load_settings
@@ -105,6 +105,8 @@ def test_live_learning_source_and_adapter_selection(dashboard_config):
         add_event(db, "b", now)
         db.execute("UPDATE network_events SET interface='lan' WHERE id=2")
     app = AppTest.from_file(str(dashboard.__file__), default_timeout=25).run()
+    app.text_input[0].input(access.issue(dashboard_config,"viewer"))
+    app.button[0].click().run()
     assert not app.exception and not app.error
     assert app.selectbox[0].value == "Learning"
     app.selectbox[1].set_value("wifi").run()
@@ -123,6 +125,8 @@ def test_learning_review_does_not_change_labels(dashboard_config):
             VALUES('current','port_scan','test',1,2,'low','repeated')""")
     app = AppTest.from_string("from netsentry import dashboard as d\ns=d.load_settings()\n"
                               "d.scope(s,'alerts',filter_adapter=False)\nd.alerts(s)", default_timeout=25).run()
+    app.session_state["ns_grant"] = access.authenticate(dashboard_config, access.issue(dashboard_config,"operator"))
+    app.run()
     assert not app.exception and app.button[0].disabled
     app.selectbox[-1].set_value("False positive").run()
     app.button[0].click().run()

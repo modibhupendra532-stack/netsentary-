@@ -152,12 +152,14 @@ def sweep(db: sqlite3.Connection, reader: Reader, config: EndpointSettings, sett
     return previous
 
 
-def _claim(db: sqlite3.Connection, config: EndpointSettings) -> None:
+def _claim(db: sqlite3.Connection, config: EndpointSettings, *, automatic: bool = False) -> bool:
     """Prevent duplicate workers, including when the OS recycles a stale PID."""
     proc = psutil.Process()
     with write_transaction(db):
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT pid,birth FROM endpoint_control").fetchone()
+        row = db.execute("SELECT pid,birth,wanted FROM endpoint_control").fetchone()
+        if automatic and not row["wanted"]:
+            return False
         if row["pid"]:
             try:
                 if psutil.Process(row["pid"]).create_time()==row["birth"]:
@@ -166,16 +168,19 @@ def _claim(db: sqlite3.Connection, config: EndpointSettings) -> None:
                 pass
         db.execute("""UPDATE endpoint_control SET wanted=1,pid=?,birth=?,status='starting',
             last_ms=?,poll_seconds=?""",(proc.pid,proc.create_time(),now_ms(),config.poll_seconds))
+        return True
 
 
-def collect(path: Path, settings_path: Path, config: EndpointSettings, once: bool = False) -> None:
+def collect(path: Path, settings_path: Path, config: EndpointSettings, once: bool = False,
+            *, automatic: bool = False) -> None:
     """Observe only the current session. No service, scheduled task or event configuration."""
     if sys.platform != "win32":
         raise RuntimeError("Endpoint observation requires Windows")
     reader = Reader()
     ep.initialize(path)
     with connect(path) as db:
-        _claim(db,config)
+        if not _claim(db,config,automatic=automatic):
+            return
         previous, status = None, "interrupted"
         LOG.info("Read-only local endpoint observation started")
         try:
@@ -192,5 +197,7 @@ def collect(path: Path, settings_path: Path, config: EndpointSettings, once: boo
             status = "stopped"
         finally:
             with write_transaction(db):
-                db.execute("UPDATE endpoint_control SET pid=NULL,birth=NULL,wanted=0,status=?",(status,))
+                db.execute("""UPDATE endpoint_control SET pid=NULL,birth=NULL,
+                    wanted=CASE WHEN ? THEN wanted ELSE 0 END,status=?""",
+                    (status=="interrupted" and not once,status))
             LOG.info("Endpoint observation ended (%s)",status)

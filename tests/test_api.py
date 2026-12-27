@@ -11,7 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from netsentry import api
+from netsentry import access, api
 from netsentry.database import connect, initialize_database
 from netsentry.storage import Observation, store_observations
 from netsentry.tracking import ConnectionTracker
@@ -37,6 +37,7 @@ def path():
 async def client(path, monkeypatch):
     monkeypatch.setattr(api, "_now_ms", lambda: NOW)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.create_app(path)),
+                                 headers={"Authorization":"Bearer " + access.issue(path,"viewer")},
                                  base_url="http://test") as http:
         yield http
 
@@ -165,7 +166,8 @@ async def test_invalid_requests_and_missing_rows(client):
 
 async def test_missing_database_fails_without_creating_file(path, caplog):
     missing = path.parent / "private-storage-name.db"
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.create_app(missing)),base_url="http://test") as http:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.create_app(missing)),base_url="http://test",
+                                 headers={"Authorization":"Bearer " + access.issue(missing,"viewer")}) as http:
         for route in ("health","dashboard","events"):
             res = await http.get("/api/" + route)
             assert res.status_code == 503 and res.json() == {"detail":"Telemetry database unavailable."}
@@ -290,6 +292,8 @@ def test_dashboard_home_updates_latest_ten(dashboard_config):
         for index in range(12):
             add_event(db, str(index), NOW + index)
     app = AppTest.from_file(str(Path(dashboard.__file__)), default_timeout=25).run()
+    app.text_input[0].input(access.issue(dashboard_config,"viewer"))
+    app.button[0].click().run()
     assert not app.exception and not app.error
     assert app.dataframe[0].value["ID"].tolist() == list(range(12, 2, -1))
     assert len(app.get("page_link")) == 18

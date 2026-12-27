@@ -21,7 +21,7 @@ from netsentry.windows_events import Reader
 def main(argv: list[str] | None = None) -> int:
     """Start or inspect the observer. No automatic elevation or machine changes."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("start","once","status","stop","security-check"))
+    parser.add_argument("command", choices=("start","worker","once","status","stop","security-check"))
     parser.add_argument("--config",type=Path)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
@@ -33,12 +33,13 @@ def main(argv: list[str] | None = None) -> int:
         config = Path(args.config or os.environ.get("NETSENTRY_CONFIG") or DEFAULT_CONFIG).resolve()
         settings = load_settings(config)
         path = endpoint.location(settings)
-        if args.command in ("start","once"):
-            endpoint_poll.collect(path,config,settings.endpoint,once=args.command=="once")
+        if args.command in ("start","worker","once"):
+            endpoint_poll.collect(path,config,settings.endpoint,once=args.command=="once",
+                                  automatic=args.command=="worker")
         elif args.command=="stop":
             if path.is_file():
                 with connect(path) as db:
-                    db.execute("UPDATE endpoint_control SET wanted=0")
+                    db.execute("UPDATE endpoint_control SET wanted=0,status='stopped'")
             print("Endpoint stop requested. Network learning is independent.")
             return 0
         print(json.dumps(endpoint.report(path),indent=2))

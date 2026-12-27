@@ -14,7 +14,7 @@ from pathlib import Path
 from statistics import mean, pstdev
 from threading import Lock
 
-from . import tuning
+from . import integrity, tuning
 from .database import connect, write_transaction
 from .detect import ADMIN_PORTS, _zone
 from .features import SCHEMA_VERSION
@@ -433,14 +433,13 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
             return {}
         model_path, metadata_path = _model_paths(model_dir, model_name, host)
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        cache_key = f"saved:{host}:{model_name}:{model_path.stat().st_mtime_ns}"
+        cache_key = f"saved:{model_path.resolve()}:{metadata.get('joblib_sha256')}"
         with _FIT_CACHE_LOCK:
             fitted = _FIT_CACHE.get(cache_key)
             if fitted is not None:
                 _FIT_CACHE.move_to_end(cache_key)
         if fitted is None:
-            import joblib
-            fitted = joblib.load(model_path)
+            fitted = integrity.load_model(model_path)
             with _FIT_CACHE_LOCK:
                 _FIT_CACHE[cache_key] = fitted
                 if len(_FIT_CACHE) > _FIT_CACHE_SIZE:
@@ -475,7 +474,7 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
                     and metadata["schema_version"] == SCHEMA_VERSION
                     and metadata["model_version"] == MODEL_VERSION
                     and isinstance(metadata.get("explainability"), list)
-                    and metadata.get("joblib_sha256") == hashlib.sha256(model_path.read_bytes()).hexdigest()
+                    and metadata.get("joblib_sha256") == hashlib.sha256(integrity.checked(model_path,"joblib")).hexdigest()
                 )
                 if valid:
                     with _FIT_CACHE_LOCK:
@@ -483,8 +482,7 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
                         if fitted is not None:
                             _FIT_CACHE.move_to_end(signature)
                     if fitted is None:
-                        import joblib
-                        fitted = joblib.load(model_path)
+                        fitted = integrity.load_model(model_path)
                     needs_fit = False
         except Exception as exc:
             LOG.warning("Could not load saved forecast model %s (%s); retraining",
@@ -505,11 +503,9 @@ def _distribution(examples: list[tuple[Anchor, str | int]], anchor: Anchor,
         fitted = (encoder, model)
         explainability = _explainability_metadata(examples, anchor, encoder, model)
         if model_dir is not None and model_name is not None:
-            import joblib
             model_dir.mkdir(parents=True, exist_ok=True)
             model_path, metadata_path = _model_paths(model_dir, model_name, host)
-            joblib.dump(fitted, model_path)
-            joblib_sha = hashlib.sha256(model_path.read_bytes()).hexdigest()
+            joblib_sha = integrity.save_model(fitted, model_path)
             class_counts = {}
             for _, label in examples:
                 name = str(label)
@@ -647,7 +643,7 @@ def _saved_model_state(model_dir: Path, host: str, model_name: str,
             return "missing"
         if not model_path.exists():
             return "missing"
-        if metadata.get("joblib_sha256") != hashlib.sha256(model_path.read_bytes()).hexdigest():
+        if metadata.get("joblib_sha256") != hashlib.sha256(integrity.checked(model_path,"joblib")).hexdigest():
             return "missing"
         return "valid"
     except (OSError, KeyError, TypeError, ValueError, EOFError):
