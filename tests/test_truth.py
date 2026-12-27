@@ -267,3 +267,29 @@ def test_warning_scoring_does_not_hide_warmup_misses():
     report = truth._warnings(anchors,[True]*13,[1]*9+[0]*4,None)
     assert report["warmup_positives"]==report["windows"]["fn"]==9
     assert report["false_warnings"]==1 and report["windows"]["fp"]==4
+
+
+def test_persistent_votes_are_causal_and_a_dip_never_renews_a_warning():
+    anchors = [(T,T+i*M) for i in range(21)]
+    votes = [True]*14+[False,True,False,False]+[True]*3
+    bursts = [False]*len(votes)
+    ready,active,issued = truth._persistent_votes(anchors,votes,bursts)
+    assert not any(ready[:4]) and all(ready[4:])
+    assert [i for i,fire in enumerate(issued) if fire]==[4,15]
+    assert all(active[4:17]) and not any(active[17:])
+    for i in range(len(votes)):
+        prefix = truth._persistent_votes(anchors[:i],votes[:i],bursts[:i])
+        assert prefix == (ready[:i],active[:i],issued[:i])
+    bursts[5] = True
+    _,active,_ = truth._persistent_votes(anchors,votes,bursts)
+    assert active[4] and not any(active[5:10]) and active[10]
+
+
+def test_persistent_votes_reset_on_gap_or_new_recording():
+    anchors = [(T,T+i*M) for i in range(6)]
+    for at in ([(T,T+7*M)],[(T+M,T+6*M)]):
+        ready,active,issued = truth._persistent_votes(anchors+at,[True]*7,[False]*7)
+        assert ready[5] and not ready[-1] and not active[-1] and not issued[-1]
+    review = truth._warnings(anchors,[True]*6,[1]*4+[0]*2,None,bursts=[False]*6)
+    assert review["warmup_positives"]==review["windows"]["fn"]==4
+    assert review["windows"]["fp"]==2 and review["false_warnings"]==1

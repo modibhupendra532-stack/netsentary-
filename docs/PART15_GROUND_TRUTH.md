@@ -117,6 +117,16 @@ Run `python -m pytest -q tests/test_truth.py tests/test_datasets.py` for the iso
 
 ### Historical scan warning review
 
+#### Current comparison
+
+The curve now reports the previous ten-minute warm-up under `previous_policy`. The current policy opens after five consecutive high votes (half the forecast horizon) and holds through one isolated low vote. A second low vote, a burst, a recording change or a gap clears confirmation. A held low vote cannot issue a notification. The ten-minute notification interval stays fixed.
+
+The same 84 development minutes informed the policy, including checks of persistence lengths from four to six. False positives fell from 10/34 to 4/34 and recall rose from 35/50 to 40/50. Precision reached 40/44. Both versions issued seven notifications with two unmatched and all five events warned. Median lead dropped from 362 to 103 seconds. The shortest leads were about 2 and 13 seconds, so live processing delays could consume the entire warning. Keep this comparison offline. No test partition was scored.
+
+A separate frozen-model check used the 73, 47 and 5 minute owner-reviewed normal periods. Requiring ten full future minutes within the same continuous period left 100 eligible anchors. None triggered. This short negative-only check cannot establish generalization or attack recall.
+
+#### Previous comparison
+
 Run `python scripts/datasets.py curve VERSION port_scan --labels recordings.json` with the original annotation file. Its hash must match the registered batch. Only validation groups contribute to event counts. The scan candidate needs ten consecutive observed minutes and three consecutive votes at or above 0.75. A recording change or gap resets its state. A notification covers the next ten minutes. Suppressed votes never extend that interval. Every validation minute still counts, including missed positives during warm-up.
 
 On the reused lab validation recording with two training groups, false positive minutes fell from 22 to 10 of 34. Hits fell from 46 to 35 of 50. Five of the 15 missed minutes were in warm-up. Seven notifications preceded five distinct annotated events by 253–403 seconds, with two unmatched notifications. These data informed the policy. The 29.4% false positive rate still exceeds the 20% review limit. Keep the candidate offline. The replay supplies no independent accuracy estimate or V2 release evidence.

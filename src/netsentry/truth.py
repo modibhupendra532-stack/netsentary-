@@ -278,9 +278,37 @@ def _warning_policy(anchors: list, predictions: list) -> tuple[list, list, list]
     return eligible,confirmed,issued
 
 
-def _warnings(anchors: list, votes: list, actual: list, events: dict | None) -> dict:
+def _persistent_votes(anchors: list, votes: list, bursts: list) -> tuple[list, list, list]:
+    """Open after half a horizon of agreement. Bridge one isolated dip, never a traffic burst."""
+    ready, confirmed, issued = [], [], []
+    previous = None
+    coverage = streak = expiry = 0
+    active = dipped = False
+    for (group, at), vote, burst in zip(anchors, votes, bursts, strict=True):
+        if previous != (group, at-MINUTE):
+            coverage = streak = expiry = 0
+            active = dipped = False
+        previous = group, at
+        coverage += MINUTE
+        ready.append(coverage >= HORIZON_MS//2)
+        streak = streak+MINUTE if vote and not burst else 0
+        if burst or (not vote and dipped):
+            active = False
+        if streak >= HORIZON_MS//2:
+            active = True
+        dipped = not vote
+        confirmed.append(active)
+        issued.append(active and vote and at>=expiry)
+        if issued[-1]:
+            expiry = at+HORIZON_MS
+    return ready, confirmed, issued
+
+
+def _warnings(anchors: list, votes: list, actual: list, events: dict | None,
+              *, bursts: list | None = None) -> dict:
     """Score every positive window missed, including warm-up. Count notifications separately."""
-    ready,confirmed,issued = _warning_policy(anchors,votes)
+    ready,confirmed,issued = (_warning_policy(anchors,votes) if bursts is None
+                              else _persistent_votes(anchors,votes,bursts))
     calls = [anchor for anchor,fire in zip(anchors,issued,strict=True) if fire]
     good = sum(label for label,fire in zip(actual,issued,strict=True) if fire)
     result = dict(windows=_metrics(actual,confirmed),warmup=ready.count(False),
@@ -345,12 +373,14 @@ def curve(registry: Path, version: str, target: str, ledger: Path, *, labels: Pa
         if target=="port_scan":
             candidate,votes = measure(slice(None),0.75)
             timing,_ = measure(slice(3,4),0.5)
-            review = _warnings(anchors,votes,actual,events)
+            previous = _warnings(anchors,votes,actual,events)
+            review = _warnings(anchors,votes,actual,events,bursts=[r[1][-1] for r in validation])
             guarded = review["windows"]
             point.update(guarded,original=raw,unguarded=candidate,burst_timing=timing,score_cutoff=0.75,
-                         notification_review=review,
+                         notification_review=review,previous_policy=previous,
                          decision="reject" if guarded["fpr"]>0.2 or guarded["recall"]<0.5 or
-                         guarded["balanced_accuracy"]<=
+                         guarded["fp"]>previous["windows"]["fp"] or
+                         guarded["fn"]>previous["windows"]["fn"] or guarded["balanced_accuracy"]<=
                          max(raw["balanced_accuracy"],timing["balanced_accuracy"]) else "review_only")
     return dict(version=version,target=target,points=points,holdout_scored=False,
                 scope="historical_only" if info["source"]=="lab" else "validation_only")
