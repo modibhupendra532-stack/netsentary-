@@ -226,7 +226,7 @@ def main(argv: list[str] | None = None) -> int:
     """Explicit start/resume runs in the foreground. A worker resumes only if requested."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("start","pause","resume","worker","status","periods","review",
-                                            "export","memory","slow","incidents","close-incident"))
+                                            "export","memory","slow","incidents","close-incident","risk"))
     parser.add_argument("--incident-id", type=int)
     parser.add_argument("--history", action="store_true")
     parser.add_argument("--resolution", choices=incidents.CLOSURES)
@@ -260,6 +260,9 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(ledger.periods(path), indent=2))
         elif args.command == "incidents":
             print(json.dumps(incidents.report(path, args.incident_id, history=args.history), indent=2))
+        elif args.command == "risk":
+            from netsentry import advanced_risk
+            print(json.dumps(advanced_risk.report(settings, args.incident_id), indent=2))
         elif args.command == "close-incident":
             if not args.incident_id or not args.resolution:
                 parser.error("Closure requires --incident-id and --resolution")

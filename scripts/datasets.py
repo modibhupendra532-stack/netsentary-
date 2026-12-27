@@ -24,6 +24,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list")
+    review = commands.add_parser("risk-review")
+    review.add_argument("version")
+    review.add_argument("database",type=Path)
+    review.add_argument("labels",type=Path)
     sessions = commands.add_parser("sessions")
     sessions.add_argument("manifest",type=Path)
     sessions.add_argument("outcomes",type=Path)
@@ -54,6 +58,9 @@ def main(argv: list[str] | None = None) -> int:
         ledger = learning.location(settings)
         if args.command == "list":
             result = datasets.catalog(registry)
+        elif args.command == "risk-review":
+            from netsentry import risk_review
+            result = risk_review.review(registry,args.version,args.database,args.labels,settings.risk.weights)
         elif args.command == "sessions":
             batch = truth.read_sessions(ledger,args.manifest,args.outcomes)
             if args.name is None:
@@ -78,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
             result = (datasets.prepare(batch)[0] if args.command == "check"
                       else datasets.register(registry, args.name, batch))
         print(json.dumps(result, indent=2))
-    except (ValueError, OSError, sqlite3.Error, csv.Error, ForecastError, SettingsError) as exc:
+    except (ValueError, OSError, sqlite3.Error, csv.Error, ForecastError, SettingsError, RuntimeError) as exc:
         # Never echo a private source path or an untrusted CSV field.
         reason = str(exc) if type(exc) is ValueError and not str(exc).startswith("invalid literal") else type(exc).__name__
         LOG.error("Dataset operation failed (%s)", reason)

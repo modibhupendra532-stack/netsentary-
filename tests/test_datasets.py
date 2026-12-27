@@ -112,6 +112,23 @@ def test_lab_horizon_and_disjoint_splits(tmp_path):
         read("lab",path,labels=labels(tmp_path/"empty.json",[T+8*DAY]))
 
 
+def test_risk_review_excludes_holdout_and_checks_version(tmp_path):
+    from netsentry.risk_review import review
+    from netsentry.risk import DEFAULT_WEIGHTS
+    starts = [T+i*DAY for i in range(4)]
+    path = endpoint(tmp_path/"db",[s for s in starts])
+    annotations = labels(tmp_path/"labels", starts)
+    batch = read("lab",path,labels=annotations)
+    registry = tmp_path/"registry.db"
+    version = datasets.register(registry,"replay",batch)["version"]
+    report = review(registry,version,path,annotations,DEFAULT_WEIGHTS)
+    assert report["training"]["thresholds"][40]["fn"] == 2
+    assert report["validation"]["thresholds"][40]["fn"] == 1
+    annotations.write_text(annotations.read_text()+" ")
+    with pytest.raises(ValueError,match="match"):
+        review(registry,version,path,annotations,DEFAULT_WEIGHTS)
+
+
 def test_lab_unknown_and_no_derived_negatives(tmp_path):
     """No implicit ground truth, even when a different risk has coverage."""
     db = endpoint(tmp_path/"db",[T, T+2*MINUTE, T+DAY])

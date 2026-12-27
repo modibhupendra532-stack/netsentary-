@@ -460,6 +460,34 @@ def endpoint_view(settings: Settings) -> None:
           "cursor":"Record cursor","resets":"Resets","skipped":"Skipped observations"},"Waiting for a poll.")
 
 
+def _risk_view(settings: Settings) -> None:
+    """Present decayed scores separately from recorded case severity."""
+    from netsentry import advanced_risk
+
+    review = advanced_risk.report(settings)
+    if review["status"] == "waiting":
+        return
+    with st.expander("Current risk · review only", expanded=True):
+        st.caption(f"Six-hour half-life · Statistics {review['statistics']} · Forecast {review['model']} · "
+                   "Scores measure review priority. No automatic actions.")
+        rows = review["rows"]
+        if not rows:
+            st.info("No active evidence to score.")
+            return
+        by_identity = {f"{r['scope'].title()} {r['subject']}":r for r in rows}
+        chosen = st.selectbox("Inspect risk", list(by_identity),key="risk_identity")
+        item = by_identity[chosen]
+        st.metric("Current review score", f"{item['score']:g} / 100 · {item['severity'].title()}")
+        st.write(" · ".join(f"{key.title()} {points:+.2f}" for key,points in item["components"].items()))
+        st.caption(f"{item['minutes']} evidence minutes · Asset sensitivity {item['asset_sensitivity']}/100 · "
+                   "Total capped at 100")
+        for peak in item["peaks"].values():
+            st.caption(f"{peak['source']} · {peak['kind']} · {utc(peak['at_ms'])} UTC · "
+                       f"Reliability {peak['reliability']:.0%} · Retained {peak['decay']:.0%}")
+        if item["transitions"]:
+            st.write(" · ".join(item["transitions"]))
+
+
 def incident_view(settings: Settings) -> None:
     """Inspect open and historical cases. Closure is an explicit local CLI operation."""
     path = learning.location(settings)
@@ -472,9 +500,11 @@ def incident_view(settings: Settings) -> None:
                f"Basic sessions {result['basic_status']} · Latest 100 cases")
     if time_ns()//1_000_000-result["end_ms"] > 3*learning.MINUTE:
         st.warning("Incident evidence is stale. Check Learning Mode.")
+    if not closed:
+        _risk_view(settings)
     rows = result["cases"]
     table(rows, {"id":"Case","first_ms":"First (UTC)","last_ms":"Latest (UTC)","stages":"Stages",
-                 "severity":"Severity","score":"Score","confidence":"Link confidence",
+                 "severity":"Recorded severity","score":"Recorded score","confidence":"Link confidence",
                  "resolution":"Resolution"}, "No cases in this view.")
     if not rows:
         return
