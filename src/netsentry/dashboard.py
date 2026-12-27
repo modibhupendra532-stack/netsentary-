@@ -23,7 +23,7 @@ if not __package__:
         sys.path.insert(0, source_root)
 
 from netsentry import anomaly, attribution, datasets, endpoint, forecast_v2, incidents, memory, slow, statistical
-from netsentry import console, learning
+from netsentry import console, learning, monitoring_status
 from netsentry.database import connect, storage_usage
 from netsentry.settings import Settings, SettingsError, load_settings
 
@@ -180,6 +180,8 @@ def traffic_chart(path: Path, adapter: str | None) -> None:
 def overview(settings: Settings) -> None:
     """Keep host-wide detections separate from the selected adapter's traffic."""
     path, adapter = selected(settings)
+    for message in monitoring_status.report(settings)["alerts"]:
+        st.warning(f"{message}. Check System Health.")
     now = learning.now_ms()
     snapshot = console.traffic(path, adapter, now)
     links = [r for r in console.components(path, now) if r["component"].startswith("capture:")
@@ -983,9 +985,31 @@ def health(settings: Settings) -> None:
     now = learning.now_ms()
     st.caption(f"Checked {utc(now)} UTC · {settings.app.environment.title()} · "
                f"Refresh every {settings.dashboard.refresh_seconds} s · Capture counters are cumulative per worker.")
+    monitoring = monitoring_status.report(settings, history=True)
+    for message in monitoring["alerts"]:
+        st.warning(message)
+    a,b,c = st.columns(3)
+    for col, key in ((a,"learning"), (b,"endpoint")):
+        item = monitoring[key]
+        col.metric(key.title(), item["status"].replace("_", " ").title(), border=True)
+        col.caption(f"Last sample · {utc(item['last_ms'])} UTC")
+    free = monitoring["free_bytes"]
+    c.metric("Free storage", "Unknown" if free is None else f"{free/1024**3:.2f} GiB", border=True)
+    c.caption(f"Learning reserve · {settings.learning.reserve_mb:,} MiB")
+    activity = monitoring["learning"]
+    if "gaps" in activity:
+        st.subheader("Monitoring history")
+        st.caption(f"24 hours through {utc(activity['end_ms'])} UTC · "
+                   f"{activity['observed_ms']/learning.HOUR:.2f} hours observed · "
+                   f"{activity['complete_minutes']:,} complete minutes. "
+                   "The latest 20 recorded gaps below can include older sessions.")
+        table(activity["gaps"], {"start_ms":"Start (UTC)", "end_ms":"End (UTC)",
+              "seconds":"Seconds", "reason":"Reason"}, "No recorded gaps.")
     sizes, links, coverage = [], [], []
     for source, path in (("Learning", learning.location(settings)), ("Primary", settings.database.path),
                          ("Endpoint", endpoint.location(settings))):
+        if monitoring.get(source.lower(), {}).get("status") == "unavailable":
+            continue
         if not path.is_file():
             st.caption(f"{source} · database unavailable")
             continue
@@ -1016,7 +1040,8 @@ def health(settings: Settings) -> None:
     table(coverage, {"source":"Database","last_ms":"Latest flow (UTC)","total":"Latest buckets",
                      "linked":"Linked to PID","missing":"No PID"}, "No flow databases available.")
     st.caption("Up to 200 newest flows per source, including pending and ineligible flows. See Processes for eligibility.")
-    host = endpoint.report(endpoint.location(settings))
+    host = (endpoint.report(endpoint.location(settings)) if monitoring["endpoint"]["status"] != "unavailable"
+            else {"status":"unavailable"})
     st.caption(f"Endpoint · {host['status']} · Last sample {utc(host.get('last_ms'))} UTC")
     for row in host.get("health", []):
         if row["status"] != "ok":
@@ -1026,7 +1051,7 @@ def health(settings: Settings) -> None:
                   "since_ms":"Since (UTC)","wal_bytes":"WAL (B)","shm_bytes":"Shared (B)",
                   "reusable_bytes":"Reusable (B)"}, "No storage measurements.")
     st.caption("Main file change since the first reading in this browser session. WAL is shown separately.")
-    report = dict(at_ms=now, storage=sizes, attribution=coverage, endpoint=host["status"],
+    report = dict(at_ms=now, storage=sizes, attribution=coverage, endpoint=host["status"], monitoring=monitoring,
                   workers=[dict({k:v for k,v in r.items() if k != "component"},
                                 worker=r["component"].split(":")[0]) for r in links])
     st.download_button("Download health report", json.dumps(report, indent=2),

@@ -291,6 +291,14 @@ Open [NetSentry](http://127.0.0.1:8501). Home prefers Learning when it has a fre
 
 Use **System Health** to check heartbeat freshness, queue pressure, packet loss, process attribution and storage before starting another worker. The [Part 20 console guide](./docs/PART20_DASHBOARD.md) covers investigation, local feedback, historical activity, risk reconstruction and report downloads. All displayed observation times are UTC.
 
+### Part 21 · Monitoring interruptions
+
+**Home** and **System Health** check the passive workers independently of the selected traffic source. The command `python run_netsentry.py --health` prints the same monitoring status, 24-hour coverage, up to 20 recent learning gaps and the configured disk reserve. It leaves the database schema unchanged. The health download includes these measurements. A successful command means the check ran. Inspect the `alerts` list and each worker's status to determine coverage.
+
+Learning reports a stale sample after 30 seconds. A healthy sample also requires a successful adapter heartbeat from the same session within 15 seconds. Endpoint becomes stale after the greater of one minute or three polling intervals. Timestamps in the future indicate a clock error. Intentional pauses and stops are separate states. Disk space is measured on the learning volume against `learning.reserve_mb`.
+
+Coverage uses observed milliseconds in the 24 hours ending at the last UTC minute boundary. Complete minutes require successful analysis, full observation and no quality issue. The recent gap list is independent of this window. A current interruption can appear as stale until the next session records the restart gap. The dashboard shows local warnings while open. This check installs no service or automatic login task and sends no external notifications.
+
 ## Passive learning on the monitored laptop
 
 Choose a single adapter under `learning.interface` in `config/settings.yaml` (default `Wi-Fi`). With the virtual environment active, run `python scripts/learn.py start`. In a second terminal use `python scripts/learn.py status` or `python scripts/learn.py pause`. To continue after a pause or restart, run `python scripts/learn.py resume`. No login task is installed.

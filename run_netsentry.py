@@ -16,7 +16,7 @@ from threading import Event
 # Direct execution from a source checkout uses the project-local src package.
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
-from netsentry import prevention
+from netsentry import monitoring_status, prevention
 from netsentry.correlate import CorrelationError, build_sequences, correlate_events, follow_correlations
 from netsentry.database import initialize_database, storage_usage
 from netsentry.detect import DetectionError, run_detection
@@ -211,7 +211,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--forecast", action="store_true", help="Forecast from saved feature vectors")
     parser.add_argument("--forecast-labels", type=Path, help="Annotated recordings JSON (implies --forecast)")
     parser.add_argument("--risk", action="store_true", help="Score existing detection and forecast outputs")
-    parser.add_argument("--health", action="store_true", help="Print component heartbeat age and status")
+    parser.add_argument("--health", action="store_true", help="Read coverage, interruptions, disk and heartbeats")
     parser.add_argument("--prevention", choices=("decide", "watch", "audit", "approve", "deny", "execute",
                         "rollback", "report", "emergency-stop", "release-stop", "false-block", "justified"))
     parser.add_argument("--request-id", type=int, help="Root prevention request ID from the audit trail")
@@ -324,19 +324,24 @@ def main() -> int:
         tuning.configure(settings.detection.thresholds)
         if args.prevention == "report":
             return _prevention(args,settings)
-        initialize_database(settings.database.path)
-        if args.prevention and not any((args.capture,args.host,args.interface,args.live,args.correlate,
-                                       args.features,args.detect,args.forecast,args.forecast_labels,args.risk)):
-            return _prevention(args,settings)
         if args.health:
+            monitoring = monitoring_status.report(settings, history=True)
+            print("Monitoring | " + json.dumps(monitoring))
+            if not settings.database.path.is_file():
+                print("Primary database unavailable.")
+                return 0
             print("SQLite | " + " | ".join(f"{k}={v}" for k, v in storage_usage(settings.database.path).items()))
             reports = health_report(settings.database.path)
             if not reports:
-                print("No component heartbeats recorded.")
+                print("Primary | No component heartbeats recorded.")
             for item in reports:
                 detail = f" | {item.detail}" if item.component.startswith("capture:") and item.detail else ""
                 print(f"{item.component} | age={item.age_seconds:.1f}s | {item.status}{detail}")
             return 0
+        initialize_database(settings.database.path)
+        if args.prevention and not any((args.capture,args.host,args.interface,args.live,args.correlate,
+                                       args.features,args.detect,args.forecast,args.forecast_labels,args.risk)):
+            return _prevention(args,settings)
         removed = purge_expired(settings.database.path)
     except (SettingsError, tuning.TuningError, OSError, sqlite3.Error) as exc:
         print(f"Startup failed: {exc}", file=sys.stderr)

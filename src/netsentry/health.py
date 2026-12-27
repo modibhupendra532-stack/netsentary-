@@ -57,13 +57,15 @@ def health_report(database_path: Path | str, *, now_ms: int | None = None,
     if type(now) is not int:
         raise ValueError("Health time must be integer milliseconds")
     with connect(database_path, read_only=True) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='component_heartbeat'").fetchone():
+            return []
         rows = db.execute(
             "SELECT component,ts,status,detail FROM component_heartbeat ORDER BY component"
         ).fetchall()
     report = []
     for row in rows:
         age = max(0.0, (now - row["ts"]) / 1000)
-        status = "OK" if age <= stale_after_seconds and row["status"] == "ok" else "STALE"
+        status = "OK" if row["ts"] <= now and age <= stale_after_seconds and row["status"] == "ok" else "STALE"
         report.append(ComponentHealth(row["component"], row["ts"], age, status, row["detail"]))
     return report
 
