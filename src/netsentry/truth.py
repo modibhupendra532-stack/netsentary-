@@ -280,18 +280,18 @@ def _warning_policy(anchors: list, predictions: list) -> tuple[list, list, list]
 
 
 def _persistent_votes(anchors: list, votes: list, bursts: list, *,
-                      adaptive: bool = False) -> tuple[list, list, list]:
+                      adaptive: bool = False, verify_vote: bool = False) -> tuple[list, list, list]:
     """Require more agreement after clustered bursts. Never use future event times."""
     ready, confirmed, issued = [], [], []
     previous = None
     coverage = streak = expiry = 0
-    active = dipped = False
+    active = dipped = prior_positive = False
     last_burst = None
     required = HORIZON_MS//2
     for (group, at), vote, burst in zip(anchors, votes, bursts, strict=True):
         if previous != (group, at-MINUTE):
             coverage = streak = expiry = 0
-            active = dipped = False
+            active = dipped = prior_positive = False
             last_burst = None
         previous = group, at
         if last_burst is None or at-last_burst > 2*HORIZON_MS:
@@ -309,17 +309,20 @@ def _persistent_votes(anchors: list, votes: list, bursts: list, *,
             active = True
         dipped = not vote
         confirmed.append(active)
-        issued.append(active and vote and at>=expiry)
+        # A fresh, contiguous vote must still support delivery. Never backdate the call.
+        positive = active and vote
+        issued.append(positive and (prior_positive or not verify_vote) and at>=expiry)
+        prior_positive = positive
         if issued[-1]:
             expiry = at+HORIZON_MS
     return ready, confirmed, issued
 
 
 def _warnings(anchors: list, votes: list, actual: list, events: dict | None,
-              *, bursts: list | None = None, adaptive: bool = False) -> dict:
+              *, bursts: list | None = None, adaptive: bool = False, verify_vote: bool = False) -> dict:
     """Score every positive window missed, including warm-up. Count notifications separately."""
     ready,confirmed,issued = (_warning_policy(anchors,votes) if bursts is None
-                              else _persistent_votes(anchors,votes,bursts,adaptive=adaptive))
+                              else _persistent_votes(anchors,votes,bursts,adaptive=adaptive,verify_vote=verify_vote))
     calls = [anchor for anchor,fire in zip(anchors,issued,strict=True) if fire]
     good = sum(label for label,fire in zip(actual,issued,strict=True) if fire)
     result = dict(windows=_metrics(actual,confirmed),warmup=ready.count(False),
@@ -333,11 +336,20 @@ def _warnings(anchors: list, votes: list, actual: list, events: dict | None,
                     for group in {g for g,_ in anchors} for stamp in events[group]]
         leads = matched(0)
         seconds = sorted(n/1000 for n in leads if n)
+        sensitivity = {}
+        for offset in (-2,-1,0,1,2):
+            shifted = matched(offset*MINUTE)
+            unmatched = sum(not any(at < t+offset*MINUTE <= at+HORIZON_MS for t in events[group])
+                            for group,at in calls)
+            sensitivity[str(offset)] = dict(warned=len(shifted)-shifted.count(0),
+                missed=shifted.count(0),false_warnings=unmatched,
+                minimum_lead_seconds=min(shifted)/1000 if shifted and all(shifted) else None)
         result.update(events=len(leads),warned_events=sum(bool(n) for n in leads),
                       missed_events=leads.count(0),lead_seconds=seconds,
                       median_lead_seconds=median(seconds) if seconds else None,
                       over_one_minute=sum(n>MINUTE for n in leads),
-                      shifted_events_warned={str(i):sum(bool(n) for n in matched(i*MINUTE)) for i in (-1,1)})
+                      timing_sensitivity=sensitivity,
+                      shifted_events_warned={k:sensitivity[k]["warned"] for k in ("-1","1")})
     return result
 
 
@@ -391,14 +403,16 @@ def curve(registry: Path, version: str, target: str, ledger: Path, *, labels: Pa
             timing,_ = measure(slice(3,4),0.5)
             bursts = [r[1][-1] for r in validation]
             previous = _warnings(anchors,votes,actual,events,bursts=bursts)
-            review = _warnings(anchors,votes,actual,events,bursts=bursts,adaptive=True)
+            immediate = _warnings(anchors,votes,actual,events,bursts=bursts,adaptive=True)
+            review = _warnings(anchors,votes,actual,events,bursts=bursts,adaptive=True,verify_vote=True)
             guarded = review["windows"]
-            late = events is not None and (review["warned_events"]<previous["warned_events"] or
+            late = events is not None and (review["warned_events"]<max(previous["warned_events"],immediate["warned_events"]) or
+                       any(review["shifted_events_warned"][k]<immediate["shifted_events_warned"][k] for k in ("-1","1")) or
                        (review["median_lead_seconds"] or 0)<(previous["median_lead_seconds"] or 0))
             point.update(guarded,original=raw,unguarded=candidate,burst_timing=timing,score_cutoff=0.75,
-                         notification_review=review,previous_policy=previous,
+                         notification_review=review,previous_policy=immediate,fixed_policy=previous,
                          initial_guard=_warnings(anchors,votes,actual,events),
-                         decision="reject" if late or review["false_warnings"]>previous["false_warnings"] or
+                         decision="reject" if late or review["false_warnings"]>min(previous["false_warnings"],immediate["false_warnings"]) or
                          guarded["fpr"]>0.2 or guarded["recall"]<0.5 or
                          guarded["fp"]>previous["windows"]["fp"] or
                          guarded["fn"]>previous["windows"]["fn"] or guarded["balanced_accuracy"]<=

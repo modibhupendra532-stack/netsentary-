@@ -319,3 +319,31 @@ def test_warning_lead_and_clock_sensitivity_are_evaluation_only():
     assert report["shifted_events_warned"]=={"-1":1,"1":0}
     missed = truth._warnings(anchors,[False]*9,[0]*4+[1]*5,{T:[T+14*M]},bursts=[False]*9,adaptive=True)
     assert missed["median_lead_seconds"] is None and missed["windows"]["fn"]==5
+
+
+def test_verified_delivery_requires_fresh_votes_and_keeps_exact_expiry():
+    anchors = [(T,T+i*M) for i in range(17)]
+    def deliver(votes,bursts):
+        return truth._persistent_votes(anchors,votes,bursts,adaptive=True,verify_vote=True)[2]
+    sent = deliver([True]*17,[False]*17)
+    assert [i for i,fire in enumerate(sent) if fire]==[5,15]
+    assert not any(deliver([True]*5+[False]*12,[False]*17))
+    assert not deliver([True]*17,[False]*5+[True]+[False]*11)[5]
+    sent = deliver([True]*5+[False]+[True]*11,[False]*17)
+    assert sent[7] and not any(sent[:7])
+    for i in range(1,17):
+        assert truth._persistent_votes(anchors[:i],[True]*i,[False]*i,adaptive=True,
+                                       verify_vote=True)[2]==[j in (5,15) for j in range(i)]
+
+
+def test_verified_warning_shift_bounds_and_recording_isolation():
+    anchors = [(T,T+i*M) for i in range(6)]
+    result = truth._warnings(anchors,[True]*6,[0]*4+[1]*2,{T:[T+14*M]},
+                             bursts=[False]*6,adaptive=True,verify_vote=True)
+    assert result["lead_seconds"]==[540]
+    assert result["shifted_events_warned"]=={"-1":1,"1":1}
+    assert result["timing_sensitivity"]["1"]["minimum_lead_seconds"]==600
+    assert result["timing_sensitivity"]["2"]["false_warnings"]==1
+    for last in ((T+5*M,T+5*M),(T,T+6*M)):
+        assert not any(truth._persistent_votes(anchors[:5]+[last],[True]*6,[False]*6,
+                                                adaptive=True,verify_vote=True)[2])

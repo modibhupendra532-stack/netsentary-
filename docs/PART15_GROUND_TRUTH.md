@@ -117,7 +117,13 @@ Run `python -m pytest -q tests/test_truth.py tests/test_datasets.py` for the iso
 
 ### Historical scan warning review
 
-#### Current adaptive confirmation
+#### Delivery confirmation
+
+The current notification policy requires a second consecutive positive vote after the window first qualifies. A dip, gap or new recording breaks agreement. The notification is issued at the new observation and still covers exactly ten minutes. No event labels are available to the decision. The per-minute classifier is unchanged. The report keeps immediate adaptive delivery under `previous_policy`, fixed confirmation under `fixed_policy` and the first guard under `initial_guard`.
+
+On the same development recording a one-minute later shift of all event labels now gives 5/5 events warned and zero unmatched calls, previously 3/5 with two unmatched calls. Original median lead drops from 422 to 362 seconds. All five events remain covered at the original times and one minute earlier. Two minutes later still gives only 3/5. Timing sensitivity moves annotations while holding inputs fixed. It is not a new traffic replay or an independent estimate. No warning fired on 100 eligible reviewed-normal anchors. The policy remains offline.
+
+#### Earlier adaptive confirmation
 
 The curve keeps the fixed five-vote result under `previous_policy` and the original guard under `initial_guard`. After five consecutive observed minutes, confirmation normally needs half a horizon of votes. Following an isolated burst it needs a quarter of a horizon. Repeated bursts within two horizons raise the requirement to three quarters. Minute boundaries round these up to five, three and eight votes respectively. A gap or new recording resets the context. Input bursts are metadata heuristics. They do not establish an attack.
 
