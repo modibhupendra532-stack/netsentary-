@@ -117,7 +117,13 @@ Run `python -m pytest -q tests/test_truth.py tests/test_datasets.py` for the iso
 
 ### Historical scan warning review
 
-#### Current comparison
+#### Current adaptive confirmation
+
+The curve keeps the fixed five-vote result under `previous_policy` and the original guard under `initial_guard`. After five consecutive observed minutes, confirmation normally needs half a horizon of votes. Following an isolated burst it needs a quarter of a horizon. Repeated bursts within two horizons raise the requirement to three quarters. Minute boundaries round these up to five, three and eight votes respectively. A gap or new recording resets the context. Input bursts are metadata heuristics. They do not establish an attack.
+
+The 84 development minutes guided these choices. False minutes fell from 4/34 to 0/34, hits rose from 40/50 to 42/50 and unmatched notifications fell from two to zero. The five matched lead times were 374–562 seconds, with median 422 seconds versus 103 previously. The 100 eligible reviewed normal anchors produced no warnings. This is a reused lab comparison. A sensitivity check holding predictions fixed and shifting event labels one minute later covered only three of five events (previously four). The change remains offline and has no authority to trigger prevention. No reserved partition entered the comparison.
+
+#### Fixed confirmation comparison
 
 The curve now reports the previous ten-minute warm-up under `previous_policy`. The current policy opens after five consecutive high votes (half the forecast horizon) and holds through one isolated low vote. A second low vote, a burst, a recording change or a gap clears confirmation. A held low vote cannot issue a notification. The ten-minute notification interval stays fixed.
 

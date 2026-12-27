@@ -293,3 +293,29 @@ def test_persistent_votes_reset_on_gap_or_new_recording():
     review = truth._warnings(anchors,[True]*6,[1]*4+[0]*2,None,bursts=[False]*6)
     assert review["warmup_positives"]==review["windows"]["fn"]==4
     assert review["windows"]["fp"]==2 and review["false_warnings"]==1
+
+
+def test_adaptive_confirmation_uses_only_prior_bursts_and_resets():
+    anchors = [(T,T+i*M) for i in range(45)]
+    votes = [True]*45
+    bursts = [i in (5,15,37) for i in range(45)]
+    check = truth._persistent_votes(anchors,votes,bursts,adaptive=True)
+    ready,active,issued = check
+    assert not any(active[:4]) and active[4] and not any(active[5:8]) and active[8]
+    assert not any(active[15:23]) and active[23]
+    assert not any(active[37:40]) and active[40]
+    assert issued[4] and not issued[8]
+    for i in range(45):
+        assert truth._persistent_votes(anchors[:i],votes[:i],bursts[:i],adaptive=True)==tuple(
+            part[:i] for part in check)
+    fresh = truth._persistent_votes(anchors[:16]+anchors[17:],votes[:-1],bursts[:-1],adaptive=True)
+    assert fresh[1][20] and not fresh[1][19]
+
+
+def test_warning_lead_and_clock_sensitivity_are_evaluation_only():
+    anchors = [(T,T+i*M) for i in range(9)]
+    report = truth._warnings(anchors,[True]*9,[0]*4+[1]*5,{T:[T+14*M]},bursts=[False]*9,adaptive=True)
+    assert report["median_lead_seconds"]==600 and report["over_one_minute"]==1
+    assert report["shifted_events_warned"]=={"-1":1,"1":0}
+    missed = truth._warnings(anchors,[False]*9,[0]*4+[1]*5,{T:[T+14*M]},bursts=[False]*9,adaptive=True)
+    assert missed["median_lead_seconds"] is None and missed["windows"]["fn"]==5
