@@ -287,9 +287,9 @@ From the project directory, start the local dashboard with the same virtual envi
 .\.venv\Scripts\python.exe -m streamlit run src\netsentry\dashboard.py --server.address 127.0.0.1
 ```
 
-Open [NetSentry](http://127.0.0.1:8501). The dashboard reads the configured SQLite database directly. Home shows the ten newest flow buckets and refreshes that table every two seconds. The traffic chart measures changes in committed packet totals over the last minute while Home is open. Each direction gets its first rate after two samples. Other live sections use `dashboard.refresh_seconds`.
+Open [NetSentry](http://127.0.0.1:8501). Home prefers Learning when it has a fresh adapter heartbeat. Select Primary for the main database. Home refreshes the ten newest flow buckets every two seconds. All adapters shows changes in committed packet totals over the last minute, starting after two samples. Selecting one adapter shows minute totals over the last hour. Filters leave capture settings unchanged.
 
-To see new Wi-Fi traffic, run `python run_netsentry.py --capture --interface "Wi-Fi"` in a second activated terminal. Live Events, Alerts, Forecasts, Processes, Flows and Actions explore recorded telemetry. System Health shows the latest stored timestamp for each source. All displayed observation times are UTC.
+Use **System Health** to check heartbeat freshness, queue pressure, packet loss, process attribution and storage before starting another worker. The [Part 20 console guide](./docs/PART20_DASHBOARD.md) covers investigation, local feedback, historical activity, risk reconstruction and report downloads. All displayed observation times are UTC.
 
 ## Passive learning on the monitored laptop
 

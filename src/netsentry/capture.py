@@ -438,11 +438,14 @@ def _driver_drops(listener: object) -> int | None:
     return None
 
 
-def _report(path: Path, name: str, stats: CaptureStats, status: str) -> None:
+def _report(path: Path, name: str, stats: CaptureStats, status: str, inbox: _Inbox | None = None) -> None:
     """Publish loss and link health independently of application traffic."""
     try:
+        detail = {"link": status, **asdict(stats)}
+        if inbox is not None:
+            detail.update(queue_depth=inbox.queue.qsize(), queue_capacity=inbox.queue.maxsize)
         record_heartbeat(path, f"capture:{name}", status=status,
-                         detail=json.dumps({"link": status, **asdict(stats)}, separators=(",", ":")))
+                         detail=json.dumps(detail, separators=(",", ":")))
     except sqlite3.Error:
         LOG.warning("Could not publish adapter counters")
 
@@ -585,7 +588,7 @@ def _listen(iface: NetworkInterface, path: Path, capacity: int, stop: Event,
                 if now >= next_report:
                     drops = _driver_drops(listener)
                     stats.driver_drops = None if drops is None else previous + drops
-                    _report(path, name, stats, "ok")
+                    _report(path, name, stats, "ok", inbox)
                     next_report = now + 10
                 try:
                     if fast:

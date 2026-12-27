@@ -234,6 +234,22 @@ def test_advice_handles_stale_and_forecast_only():
     assert "stopped" in review._advice(risk,True)[0]["recommendation"]
 
 
+def test_pending_dashboard_is_read_only(ledger,monkeypatch):
+    """Even a current request needs a separate local operator decision."""
+    from streamlit.testing.v1 import AppTest
+    from netsentry import learning
+    request, = p.plan(ledger,HARD)
+    monkeypatch.setattr(learning,"now_ms",p._now)
+    app = AppTest.from_string(
+        "from netsentry import dashboard as d\nfrom dataclasses import replace\n"
+        "s=d.load_settings()\nd.actions(replace(s,prevention=replace(s.prevention, mode='hard')))",
+        default_timeout=35).run()
+    assert not app.exception and not app.button
+    assert any(f"approve --request-id {request}" in item.value for item in app.code)
+    with connect(ledger,read_only=True) as db:
+        assert [row["status"] for row in p._history(db,request)] == ["pending"]
+
+
 def test_cli_and_dashboard(ledger,monkeypatch,capsys):
     from streamlit.testing.v1 import AppTest
     def run(command):

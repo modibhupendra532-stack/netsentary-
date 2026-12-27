@@ -1,6 +1,8 @@
 """Streamlit console for the local NetSentry telemetry database."""
 
+import json
 import logging
+from html import escape
 import sqlite3
 import sys
 from collections.abc import Callable, Sequence
@@ -21,8 +23,8 @@ if not __package__:
         sys.path.insert(0, source_root)
 
 from netsentry import anomaly, attribution, datasets, endpoint, forecast_v2, incidents, memory, slow, statistical
-from netsentry import learning
-from netsentry.database import connect
+from netsentry import console, learning
+from netsentry.database import connect, storage_usage
 from netsentry.settings import Settings, SettingsError, load_settings
 
 # The API module validates its default configuration when imported.
@@ -83,7 +85,7 @@ def table(rows: Sequence[dict], fields: dict[str, str], empty: str) -> None:
 
 EVENT_FIELDS = {"id":"ID", "last_seen_ms":"Seen (UTC)", "direction":"Direction", "src_ip":"Source IP",
                 "src_port":"Source port", "dst_ip":"Destination IP", "dst_port":"Destination port",
-                "protocol":"Protocol", "process_name":"Process", "packet_count":"Packets",
+                "protocol":"Protocol", "interface":"Adapter", "process_name":"Process", "packet_count":"Packets",
                 "match_reason":"Attribution", "identity_confidence":"Identity confidence"}
 
 
@@ -103,12 +105,55 @@ def update_samples(samples: list[CounterSample], stamp: int, counts: tuple[int, 
     return [*samples[start:], (stamp, counts)]
 
 
-def traffic_chart(settings: Settings) -> None:
-    """Plot measured changes in committed directional packet counts during this session."""
-    rows = query(settings.database.path, "SELECT direction,packet_count AS packets FROM traffic_totals")
+@st.cache_data(ttl=60, show_spinner=False)
+def adapter_names(path: Path) -> list[str]:
+    """Avoid rescanning retained adapter names on every live tick."""
+    return console.adapters(path)
+
+
+def scope(settings: Settings, slug: str, *, filter_adapter: bool = True) -> None:
+    """Pin a display source for both Home fragments without changing collection."""
+    primary, ledger = settings.database.path, learning.location(settings)
+    sources = {"Primary": primary}
+    if ledger.is_file():
+        sources["Learning"] = ledger
+        if not primary.is_file() or any(r["status"] == "OK" and r["component"].startswith("capture:")
+                                        for r in console.components(ledger, learning.now_ms())):
+            sources = {"Learning": ledger, "Primary": primary} if primary.is_file() else {"Learning": ledger}
+    left, right = st.columns(2)
+    name = left.selectbox("Telemetry source", list(sources), key=f"source_{slug}")
+    path = sources[name]
+    adapter = None
+    if filter_adapter:
+        adapter = right.selectbox("Network adapter", [None, *adapter_names(path)],
+                                  format_func=lambda x: x or "All adapters", key=f"adapter_{slug}_{name}")
+    st.session_state["display_scope"] = (path, adapter)
+    st.caption("View filters only · Collection continues on the configured adapters.")
+
+
+def selected(settings: Settings) -> tuple[Path, str | None]:
+    """Use primary for standalone views and restrict UI state to known database paths."""
+    path, adapter = st.session_state.get("display_scope", (settings.database.path, None))
+    if path not in (settings.database.path, learning.location(settings)):
+        return settings.database.path, None
+    return path, adapter
+
+
+def traffic_chart(path: Path, adapter: str | None) -> None:
+    """Use counters for all adapters and indexed minute buckets for a selected link."""
+    if adapter:
+        st.subheader("Adapter traffic")
+        rows = console.history(path, adapter, "1 hour", end=learning.now_ms())
+        st.caption("Last hour · packets by minute (UTC) · empty intervals have no recorded flows")
+        if rows:
+            activity_chart(rows)
+        else:
+            st.info("No recent traffic on this adapter.")
+        return
+    rows = query(path, "SELECT direction,packet_count AS packets FROM traffic_totals")
     counts = {r["direction"]: r["packets"] for r in rows}
     stamp = time_ns() // 1_000_000
-    key = f"traffic:{settings.database.path}"
+    key = f"traffic:{path}"
     samples = update_samples(st.session_state.get(key, []), stamp, tuple(counts.get(d,0) for d in DIRECTIONS))
     st.session_state[key] = samples
     st.subheader("Live traffic")
@@ -133,43 +178,58 @@ def traffic_chart(settings: Settings) -> None:
 
 
 def overview(settings: Settings) -> None:
-    """Render overview metrics and current evidence from the same snapshot as the API."""
-    snap = api.dashboard_snapshot(settings.database.path, settings.prevention.mode)
-    last = snap.recent_events[0].last_seen_ms if snap.recent_events else None
-    st.caption(f"Last flow · {utc(last)} UTC   |   Refreshed · {utc(snap.as_of_ms)} UTC")
-    for col, (label, value, hint) in zip(st.columns(4), (
-        ("Packets / min", snap.packets_last_complete_minute, "Packets in the last completed UTC minute."),
-        ("Active flows", snap.active_flows, "Distinct directional flows observed in the last 60 seconds."),
-        ("Active alerts", snap.active_alerts, "Alerts whose stored state is active."),
-        ("Active forecasts", snap.active_forecasts, "Unexpired active horizon forecasts in the latest host batches."),
-    )):
-        col.metric(label, f"{value:,}", help=hint, border=True)
+    """Keep host-wide detections separate from the selected adapter's traffic."""
+    path, adapter = selected(settings)
+    now = learning.now_ms()
+    snapshot = console.traffic(path, adapter, now)
+    links = [r for r in console.components(path, now) if r["component"].startswith("capture:")
+             and (adapter is None or r["component"] == f"capture:{adapter}")]
+    status = " · ".join(f"{r['component'][8:]} {r['status']}" for r in links) or "No capture heartbeat"
+    st.caption(f"{status}   |   Last flow · {utc(snapshot['last'])} UTC   |   Updated · {utc(now)} UTC")
+    if any(r["queue_drops"] or r["driver_drops"] for r in links):
+        st.warning("Packet loss recorded. Review the counters in System Health.")
+    with connect(path, read_only=True) as db:
+        db.execute("BEGIN")
+        if path == learning.location(settings):
+            count = db.execute("SELECT COUNT(*) FROM learning_alerts WHERE variant='current'").fetchone()[0]
+            latest = db.execute("""SELECT detector,last_ms,confidence FROM learning_alerts
+                WHERE variant='current' ORDER BY last_ms DESC,id DESC LIMIT 1""").fetchone()
+            cases = db.execute("SELECT COUNT(*) FROM incident_cases WHERE closed_ms IS NULL").fetchone()[0] if (
+                console.has_table(db, "incident_cases")) else None
+            labels = ("Stored alerts", count, "Open incidents", cases)
+            finding = f"{latest[0]} · {latest[2]} confidence · {utc(latest[1])} UTC" if latest else None
+            outlook = "Open Incidents for case escalation and next-step predictions."
+        else:
+            count = db.execute(f"SELECT COUNT(*) FROM alerts a WHERE {api._STATE}='active'").fetchone()[0]
+            alerts = api._rows(db, api.Alert, api._ALERTS + f" WHERE {api._STATE}='active'" + api._ALERT_ORDER + " LIMIT 1")
+            finding = (f"{alerts[0].title} · {alerts[0].risk_score:g}/100 · {utc(alerts[0].created_at_ms)} UTC"
+                       if alerts else None)
+            forecasts = api._rows(db, api.Forecast, api._LIVE + " AND status='active'", (now-600_000, now))
+            labels = ("Active alerts", count, "Active forecasts", len(forecasts))
+            primary = max((r for r in forecasts if (r.details or {}).get("is_primary") is True),
+                          key=lambda r: (r.issued_at_ms, r.id), default=None)
+            outlook = f"{primary.class_name} · {primary.probability:.0%}" if primary else "No active primary forecast."
+    a,b,c,d = st.columns(4)
+    a.metric("Packets / min", f"{snapshot['packets']:,}", help="Last completed UTC minute", border=True)
+    b.metric("Active flows", f"{snapshot['active']:,}", help="Distinct flows in the last 60 seconds", border=True)
+    c.metric(labels[0], labels[1], help="All adapters", border=True)
+    d.metric(labels[2], labels[3] if labels[3] is not None else "—", help="All adapters", border=True)
     left, right = st.columns([1.6,1])
     with left, st.container(border=True):
-        traffic_chart(settings)
+        traffic_chart(path, adapter)
     with right, st.container(border=True):
-        st.subheader("Current detection")
-        if snap.latest_alert:
-            alert = snap.latest_alert
-            st.text(alert.title)
-            st.caption(f"{alert.severity.title()} · Risk {alert.risk_score:g}/100")
-        else:
-            st.caption("No active alerts.")
+        st.subheader("Latest detection")
+        st.caption("All adapters · selected database")
+        st.text(finding or "No matching alerts.")
         st.divider()
-        st.subheader("10-minute risk")
-        primary = snap.primary_forecast
-        if primary:
-            st.text(primary.class_name.replace("_"," ").title())
-            info = primary.details or {}
-            st.caption(f"Probability {primary.probability:.0%} · Supporting signals {len(info.get('signals', []))}")
-        else:
-            st.caption("No active primary forecast.")
+        st.subheader("10-minute outlook")
+        st.text(outlook)
 
 
 def latest_flows(settings: Settings) -> None:
     """Read precisely the ten newest buckets on each independent table refresh."""
     st.subheader("Latest network flows")
-    rows = query(settings.database.path,api._EVENTS + api._EVENT_ORDER + " LIMIT 10")
+    rows = console.flows(*selected(settings), limit=10)
     if rows:
         st.caption(f"Newest flow #{rows[0]['id']} · latest 10 · refreshes every 2 s")
     table(rows,EVENT_FIELDS,"Waiting for the first captured flow.")
@@ -182,34 +242,76 @@ def offset(key: str) -> int:
 
 
 def events(settings: Settings) -> None:
-    """Search all stored flow events and inspect a selected event's metadata."""
+    """Search stored flow metadata by endpoint, process, time, port and exact ID."""
+    path, adapter = selected(settings)
     search_col, filter_col, page_col = st.columns([3, 2, 1])
-    term = search_col.text_input("Search IP, host, process or protocol",key="event_search").strip().lower()
-    direction = filter_col.selectbox("Direction",["All","inbound","outbound","local","unknown"])
+    term = search_col.text_input("Search IP, host, process or protocol", max_chars=120).strip()
+    direction = filter_col.selectbox("Direction",["All", *DIRECTIONS])
+    a,b,c = st.columns(3)
+    port = a.number_input("Either port · 0 for all", 0, 65535)
+    event = b.number_input("Flow ID · 0 for all", 0, 2**53-1)
+    windows = {"All history":0, "Last 15 minutes":15, "Last hour":60, "Last day":1440}
+    window = c.selectbox("Time range", list(windows))
     with page_col:
-        skip = offset("event")
-    rows = query(settings.database.path,api._EVENTS + """ WHERE (?='All' OR COALESCE(n.direction,'unknown')=?)
-        AND instr(lower(n.host_id || ' ' || n.src_ip || ' ' || n.dst_ip || ' ' || n.protocol || ' ' ||
-        COALESCE(p.process_name,'')),?)>0""" + api._EVENT_ORDER + " LIMIT ? OFFSET ?",
-        (direction,direction,term,PAGE_SIZE,skip))
+        skip = offset(f"event_{hash((path, adapter, term, direction, port, event, window))}")
+    since = learning.now_ms() - windows[window]*learning.MINUTE if windows[window] else 0
+    rows = console.flows(path, adapter, term=term, direction=direction, port=port, event_id=event,
+                         since=since, skip=skip)
     table(rows, EVENT_FIELDS, "No events on this page match the current filters.")
     if rows:
         with st.expander("Event details"):
-            selected = st.selectbox("Event ID",[r["id"] for r in rows],key="event_details")
-            st.json(next(r for r in rows if r["id"]==selected), expanded=False)
+            event_id = st.selectbox("Event ID",[r["id"] for r in rows])
+            st.json(next(r for r in rows if r["id"]==event_id), expanded=False)
+
+
+def review_finding(path: Path, record: dict) -> None:
+    """Require a deliberate choice bound to the exact version of the displayed finding."""
+    st.subheader("Alert feedback")
+    st.caption("Local review only · No change to training labels, alert state or prevention.")
+    key = console.fingerprint(record)
+    verdict = st.selectbox("Review outcome", console.VERDICTS, index=None, key=f"review_{key}")
+    save = st.button("Save review", disabled=verdict is None, key=f"save_{key}")
+    result = console.feedback(path, record, verdict if save else None)
+    if result:
+        st.success(f"Reviewed · {result['verdict']} · {utc(result['reviewed_ms'])} UTC")
+
+
+def learning_findings(path: Path, term: str) -> None:
+    """Investigate current-rule findings separately from the comparison detector."""
+    skip = offset(f"learning_alert_{hash(term)}")
+    rows = query(path, """SELECT a.id,detector,start_ms,last_ms,confidence,basis,app,service,hits,f.flow
+        FROM learning_alerts a LEFT JOIN learning_alert_flows f ON f.alert=a.id
+        WHERE variant='current' AND (CAST(a.id AS TEXT)=? OR
+        instr(lower(detector||' '||basis||' '||COALESCE(app,'')),?)>0)
+        ORDER BY last_ms DESC,a.id DESC LIMIT ? OFFSET ?""", (term,term,PAGE_SIZE,skip))
+    table(rows, {"id":"ID","detector":"Signal","start_ms":"First (UTC)","last_ms":"Latest (UTC)",
+                 "confidence":"Confidence","basis":"Basis","app":"Application","service":"Port","hits":"Hits"},
+          "No matching Learning Mode findings.")
+    if rows:
+        selected_id = st.selectbox("Inspect learning alert", [r["id"] for r in rows])
+        record = next(r for r in rows if r["id"] == selected_id)
+        linked = console.flows(path, event_id=record["flow"]) if record["flow"] else []
+        table(linked, EVENT_FIELDS, "No retained flow link for this finding.")
+        review_finding(path, record)
 
 
 def alerts(settings: Settings) -> None:
     """Inspect active or withdrawn findings and the underlying evidence."""
+    path, _ = selected(settings)
+    term = st.text_input("Find an alert by ID, detection or evidence", max_chars=120).strip().lower()
+    if path == learning.location(settings):
+        learning_findings(path, term)
+        return
     state_col, severity_col, page_col = st.columns([2, 2, 1])
     state = state_col.selectbox("State",["active","withdrawn","all"],key="alert_state")
     severity = severity_col.selectbox("Severity",["all","critical","high","medium","low"])
     with page_col:
-        skip = offset("alert")
+        skip = offset(f"alert_{hash((term,state,severity))}")
     with connect(settings.database.path,read_only=True) as db:
         records = api._rows(db,api.Alert,api._ALERTS + f" WHERE (?='all' OR {api._STATE}=?)"
-                            + " AND (?='all' OR a.severity=?)" + api._ALERT_ORDER + " LIMIT ? OFFSET ?",
-                            (state,state,severity,severity,PAGE_SIZE,skip))
+                            + """ AND (?='all' OR a.severity=?) AND (CAST(a.id AS TEXT)=? OR
+                            instr(lower(a.title||' '||a.explanation),?)>0)""" + api._ALERT_ORDER + " LIMIT ? OFFSET ?",
+                            (state,state,severity,severity,term,term,PAGE_SIZE,skip))
     table([r.model_dump() for r in records],{"id":"ID","created_at_ms":"Created (UTC)","severity":"Severity",
           "risk_score":"Risk / 100","title":"Detection","state":"State"},"No alerts match this selection.")
     if records:
@@ -226,19 +328,18 @@ def alerts(settings: Settings) -> None:
             ids = [i for i in head.get("supporting_flow_ids", []) if type(i) is int and i > 0][-16:]
             if ids:
                 with st.expander("Investigate supporting flows"):
-                    rows = query(settings.database.path, """
-                        SELECT id,last_seen_ms,interface,direction,protocol,src_port,dst_port,
-                               packet_count,reply_count,byte_count,tcp_flags
-                        FROM network_events WHERE id IN (""" + ",".join("?" for _ in ids) +
-                        ") ORDER BY last_seen_ms,id", tuple(ids))
+                    rows = console.flows(path, supporting=ids)
+                    rows.sort(key=lambda row: (row["last_seen_ms"], row["id"]))
                     table(rows, {"id":"Flow", "last_seen_ms":"Seen (UTC)", "interface":"Adapter",
                           "direction":"Direction", "protocol":"Protocol", "src_port":"From port",
                           "dst_port":"To port", "packet_count":"Packets", "reply_count":"Replies",
-                          "byte_count":"Bytes", "tcp_flags":"TCP flags"}, "Supporting flows have expired.")
+                          "byte_count":"Bytes", "tcp_flags":"TCP flags", "process_name":"Process",
+                          "match_reason":"Attribution"}, "Supporting flows have expired.")
                     st.caption("Compare direction and replies with the application schedule. "
                                "Check the flow IDs in Live Events before classifying the alert.")
         with st.expander("Evidence"):
             st.json(record.evidence)
+        review_finding(path, record.model_dump())
 
 
 def forecasts(settings: Settings) -> None:
@@ -273,7 +374,12 @@ def processes(settings: Settings) -> None:
     """Explore recorded process identities and their sampled socket observations."""
     mode = st.radio("Process view",["Processes","Sockets","Attribution","Applications",
                                     "Process traffic","Lifecycle"],horizontal=True)
-    path = settings.database.path
+    path, _ = selected(settings)
+    with connect(path, read_only=True) as db:
+        if mode in ("Attribution","Applications","Process traffic","Lifecycle") and not console.has_table(
+                db, "process_lifecycle"):
+            st.info("This archive predates process attribution. Select a newer telemetry source.")
+            return
     if mode == "Attribution":
         with connect(path, read_only=True) as db:
             report = attribution.coverage(db)
@@ -343,7 +449,7 @@ def processes(settings: Settings) -> None:
         fields = {"observed_at_ms":"Sampled (UTC)","host_id":"Host","pid":"PID","protocol":"Protocol",
                   "local_ip":"Local IP","local_port":"Local port","remote_ip":"Remote IP",
                   "remote_port":"Remote port","socket_status":"Socket state"}
-    rows = query(settings.database.path,sql+" ORDER BY observed_at_ms DESC,id DESC LIMIT ? OFFSET ?",(term,PAGE_SIZE,skip))
+    rows = query(path,sql+" ORDER BY observed_at_ms DESC,id DESC LIMIT ? OFFSET ?",(term,PAGE_SIZE,skip))
     table(rows,fields,"No matching host samples. Start host collection to record process and socket metadata.")
 
 
@@ -356,12 +462,13 @@ def flows(settings: Settings) -> None:
         skip = offset("flow")
     now = time_ns()//1_000_000
     start = {"All history":0,"Last hour":now-3_600_000,"Last 15 minutes":now-900_000}[window]
-    rows = query(settings.database.path,"""SELECT host_id,interface,src_ip,src_port,dst_ip,dst_port,
+    path, adapter = selected(settings)
+    rows = query(path,"""SELECT host_id,interface,src_ip,src_port,dst_ip,dst_port,
         direction,protocol,COUNT(*) AS buckets,SUM(packet_count) AS packets,SUM(byte_count) AS bytes,
         MAX(last_seen_ms) AS last_ms FROM network_events WHERE last_seen_ms BETWEEN ? AND ?
-        AND instr(lower(host_id || ' ' || src_ip || ' ' || dst_ip),?)>0
+        AND (? IS NULL OR interface=?) AND instr(lower(host_id || ' ' || src_ip || ' ' || dst_ip),?)>0
         GROUP BY host_id,interface,direction,src_ip,src_port,dst_ip,dst_port,protocol
-        ORDER BY last_ms DESC,MAX(id) DESC LIMIT ? OFFSET ?""",(start,now,term,PAGE_SIZE,skip))
+        ORDER BY last_ms DESC,MAX(id) DESC LIMIT ? OFFSET ?""",(start,now,adapter,adapter,term,PAGE_SIZE,skip))
     table(rows,{"last_ms":"Last seen (UTC)","host_id":"Host","src_ip":"Source IP","src_port":"Source port",
           "dst_ip":"Destination IP","dst_port":"Destination port","protocol":"Protocol","direction":"Direction",
           "interface":"Interface","buckets":"Buckets","packets":"Packets","bytes":"Bytes"},"No matching flows.")
@@ -392,6 +499,22 @@ def actions(settings: Settings) -> None:
                f"{audit['rollback_failures']} failed removal attempts")
     st.caption(f"Soft policy preview · {preview['eligible']} eligible alerts · "
                f"{preview['forecast_supported']} supported by a forecast. No changes from this view.")
+    st.subheader("Prevention approval")
+    pending = [r for r in audit["outstanding"] if r["state"] == "pending"]
+    st.caption("Read-only queue · Review the target and expiry before using the local operator CLI.")
+    if pending:
+        request = st.selectbox("Pending request", [r["request"] for r in pending])
+        root = query(settings.database.path, api._ACTIONS + " WHERE id=?", (request,))[0]
+        table([root], {"id":"Request","alert_id":"Alert","target":"Target","action_type":"Action",
+                       "expires_at_ms":"Expires (UTC)","reason":"Reason"}, "")
+        if (review["status"] == "ok" and not review["stopped"] and review["mode"] in ("soft","hard")
+                and (root["expires_at_ms"] or 0) > learning.now_ms()):
+            st.code(f"python run_netsentry.py --prevention approve --request-id {request}")
+        else:
+            st.warning("Approval unavailable. Check mode, audit integrity, emergency stop and expiry.")
+        st.code(f"python run_netsentry.py --prevention deny --request-id {request}")
+    else:
+        st.caption("No requests awaiting approval.")
     with st.expander("Incident recommendations and emergency controls"):
         st.caption("Recommendations require local review. Case IDs and action request IDs are separate.")
         for row in review["incident_advice"]:
@@ -552,7 +675,26 @@ def incident_view(settings: Settings) -> None:
             for name,prob in forecast["next_steps"]:
                 st.write(f"{name} · {prob:.1%}")
         st.caption(" · ".join(forecast["reasons"]))
-    st.subheader(" → ".join(detail["progression"]))
+    st.subheader("Observed attack chain")
+    nodes = [f'<span style="border:1px solid #258c88;border-radius:8px;padding:8px 12px">'
+             f'{i} · {escape(stage.replace("_", " ").title())}</span>'
+             for i, stage in enumerate(detail["progression"], 1)]
+    st.html('<div style="display:flex;align-items:center;flex-wrap:wrap;gap:8px">' +
+            " → ".join(nodes) + "</div>")
+    st.caption("Observed order only. Review the links below before inferring causality.")
+    points = console.risk_history(detail["timeline"], settings.risk.weights)
+    if points:
+        st.subheader("Incident risk history")
+        frame = pd.DataFrame(points)
+        frame["UTC"] = pd.to_datetime(frame.at_ms, unit="ms", utc=True)
+        chart = alt.Chart(frame).mark_line(point=True, color="#168579").encode(
+            x=alt.X("UTC:T", scale=alt.Scale(type="utc"), title="Observation (UTC)"),
+            y=alt.Y("score:Q", scale=alt.Scale(domain=[0,100]), title="Risk / 100"),
+            tooltip=["UTC:T","score:Q"])
+        st.altair_chart(chart.properties(height=165), width="stretch")
+        st.caption("Reconstructed from retained case evidence at up to 120 event times using current weights. "
+                   "Excludes forecasts and asset adjustments. Scores are review priorities.")
+    st.subheader("Incident timeline")
     st.caption("Times and identity links are evidence for review. ATT&CK codes are possible mappings.")
     table(detail["timeline"], {"id":"Event","at_ms":"Time (UTC)","source":"Source","kind":"Signal",
           "relation":"Link","prior_id":"Prior event","actor":"Process","account":"Account",
@@ -786,30 +928,114 @@ def dataset_view(settings: Settings) -> None:
         st.json(item)
 
 
-def health(settings: Settings) -> None:
-    """Report stored collection timestamps and counts without inferring worker liveness."""
-    path = settings.database.path
-    sources = [
-        ("Network capture","network_events","last_seen_ms"),("Process and socket samples","process_events","observed_at_ms"),
-        ("Host counters","host_network_counters","observed_at_ms"),("Correlation","correlated_events","observed_at_ms"),
-        ("Features","feature_vectors","window_end_ms"),("Alerts","alerts","created_at_ms"),
-        ("Forecasts","forecasts","issued_at_ms"),("Prevention audit","actions","recorded_at_ms"),
-    ]
+def activity_chart(rows: list[dict]) -> None:
+    """Plot observations without connecting gaps in capture."""
+    frame = pd.DataFrame(rows)
+    frame["UTC"] = pd.to_datetime(frame.bucket_ms, unit="ms", utc=True)
+    chart = alt.Chart(frame).mark_bar(color="#168579").encode(
+        x=alt.X("UTC:T", scale=alt.Scale(type="utc"), title="Bucket start (UTC)"),
+        y=alt.Y("packets:Q", title="Packets"), tooltip=["UTC:T", "flows:Q", "packets:Q", "bytes:Q"])
+    st.altair_chart(chart.properties(height=190), width="stretch")
+
+
+def history(settings: Settings) -> None:
+    """Show retained activity and a metadata-minimized aggregate export."""
+    path, adapter = selected(settings)
+    window = st.radio("Window ending at latest retained flow", console.WINDOWS.keys(), index=1, horizontal=True)
+    rows = console.history(path, adapter, window)
+    if not rows:
+        st.info("No retained flows for this selection.")
+        return
+    st.caption(f"Through {utc(rows[-1]['last_ms'])} UTC · {console.WINDOWS[window][1]} min buckets · "
+               "Empty intervals have no recorded flows. The last interval can be partial.")
+    for col, key, title in zip(st.columns(4), ("flows","packets","sent","received"),
+                               ("Flow buckets","Packets","Sent bytes","Received bytes")):
+        col.metric(title, f"{sum(r[key] for r in rows):,}", border=True)
+    activity_chart(rows)
+    table(rows[::-1], {"bucket_ms":"Start (UTC)", "flows":"Flows", "packets":"Packets",
+                       "bytes":"Wire bytes", "sent":"Sent bytes", "received":"Received bytes"}, "")
+    report = dict(source="Learning" if path == learning.location(settings) else "Primary",
+                  filtered=bool(adapter), window=window, bucket_minutes=console.WINDOWS[window][1], activity=rows)
+    st.download_button("Download activity report", json.dumps(report, indent=2),
+                       "netsentry-activity.json", "application/json", on_click="ignore")
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def inventory(path: Path) -> list[dict]:
+    """Count retained primary records only when requested, at most once per minute."""
+    sources = (
+        ("Network capture","network_events","last_seen_ms"), ("Process samples","process_events","observed_at_ms"),
+        ("Host counters","host_network_counters","observed_at_ms"), ("Correlation","correlated_events","observed_at_ms"),
+        ("Features","feature_vectors","window_end_ms"), ("Alerts","alerts","created_at_ms"),
+        ("Forecasts","forecasts","issued_at_ms"), ("Prevention audit","actions","recorded_at_ms"),
+    )
     rows = []
-    with connect(path,read_only=True) as db:
+    with connect(path, read_only=True) as db:
         db.execute("BEGIN")
         for name, source, stamp in sources:
             count, last = db.execute(f"SELECT COUNT(*),MAX({stamp}) FROM {source}").fetchone()
-            rows.append({"source":name,"records":count,"last_ms":last})
-    a,b,c = st.columns(3)
-    a.metric("SQLite","Readable",border=True)
-    b.metric("Environment",settings.app.environment.title(),border=True)
-    c.metric("Refresh interval",f"{settings.dashboard.refresh_seconds} s",border=True)
-    st.subheader("Telemetry sources")
-    table(rows,{"source":"Source","records":"Stored records","last_ms":"Latest timestamp (UTC)"},"No sources available.")
-    st.caption("Collector queue and drop counters are reported by the collector CLI.")
-    with st.expander("Database location"):
-        st.code(str(path),language=None)
+            rows.append(dict(source=name, records=count, last_ms=last))
+    return rows
+
+
+def health(settings: Settings) -> None:
+    """Measure heartbeat freshness, loss, process links and file growth without writing."""
+    now = learning.now_ms()
+    st.caption(f"Checked {utc(now)} UTC · {settings.app.environment.title()} · "
+               f"Refresh every {settings.dashboard.refresh_seconds} s · Capture counters are cumulative per worker.")
+    sizes, links, coverage = [], [], []
+    for source, path in (("Learning", learning.location(settings)), ("Primary", settings.database.path),
+                         ("Endpoint", endpoint.location(settings))):
+        if not path.is_file():
+            st.caption(f"{source} · database unavailable")
+            continue
+        usage = storage_usage(path)
+        baseline, first = st.session_state.setdefault(f"size:{path}", (usage["database_bytes"], now))
+        sizes.append(dict(source=source, since_ms=first, change=usage["database_bytes"]-baseline, **usage))
+        if source == "Endpoint":
+            continue
+        workers = console.components(path, now)
+        if not workers:
+            st.caption(f"{source} · no heartbeat data")
+        links.extend(dict(source=source, **r) for r in workers)
+        recent = console.flows(path, limit=200)
+        linked = sum(r["pid"] is not None for r in recent)
+        coverage.append(dict(source=source, total=len(recent), linked=linked, missing=len(recent)-linked,
+                             last_ms=recent[0]["last_seen_ms"] if recent else None))
+    st.subheader("Collector and adapter health")
+    if any(r["status"] != "OK" for r in links):
+        st.warning("A heartbeat is stale, unavailable or has a clock mismatch. Check the affected component.")
+    if any(r["queue_drops"] or r["driver_drops"] for r in links):
+        st.warning("Packet drops recorded. Review capture quality before interpreting missing detections.")
+    table(links, {"source":"Database","component":"Worker","status":"Status","at_ms":"Heartbeat (UTC)",
+                  "queue_depth":"Queued","queue_capacity":"Capacity","queue_waits":"Waits",
+                  "queue_drops":"Queue drops","driver_drops":"Driver drops","received_packets":"Received",
+                  "stored_packets":"Stored","disconnects":"Disconnects"}, "No collector heartbeats recorded.")
+    st.caption("Blank counters are unavailable. Queue length is sampled. Heartbeats expire after 120 seconds.")
+    st.subheader("Process attribution")
+    table(coverage, {"source":"Database","last_ms":"Latest flow (UTC)","total":"Latest buckets",
+                     "linked":"Linked to PID","missing":"No PID"}, "No flow databases available.")
+    st.caption("Up to 200 newest flows per source, including pending and ineligible flows. See Processes for eligibility.")
+    host = endpoint.report(endpoint.location(settings))
+    st.caption(f"Endpoint · {host['status']} · Last sample {utc(host.get('last_ms'))} UTC")
+    for row in host.get("health", []):
+        if row["status"] != "ok":
+            st.text(f"{row['source']} · {row['status']}")
+    st.subheader("Database growth")
+    table(sizes, {"source":"Database","database_bytes":"Database (B)","change":"Change (B)",
+                  "since_ms":"Since (UTC)","wal_bytes":"WAL (B)","shm_bytes":"Shared (B)",
+                  "reusable_bytes":"Reusable (B)"}, "No storage measurements.")
+    st.caption("Main file change since the first reading in this browser session. WAL is shown separately.")
+    report = dict(at_ms=now, storage=sizes, attribution=coverage, endpoint=host["status"],
+                  workers=[dict({k:v for k,v in r.items() if k != "component"},
+                                worker=r["component"].split(":")[0]) for r in links])
+    st.download_button("Download health report", json.dumps(report, indent=2),
+                       "netsentry-health.json", "application/json", on_click="ignore")
+    if settings.database.path.is_file() and st.toggle("Primary inventory and database location"):
+        st.code(str(settings.database.path), language=None)
+        st.caption("Inventory cached for 60 seconds.")
+        table(inventory(settings.database.path), {"source":"Source","records":"Stored records",
+              "last_ms":"Latest timestamp (UTC)"}, "No sources available.")
 
 
 def live(view: Callable[[Settings], None], settings: Settings, seconds: int) -> None:
@@ -828,11 +1054,13 @@ def live(view: Callable[[Settings], None], settings: Settings, seconds: int) -> 
 PAGES = (
     ("Home","home","space_dashboard",overview),
     ("Live Events","live-events","sensors",events),
+    ("Flows","flows","swap_horiz",flows),
+    ("Historical Activity","history","bar_chart",history),
+    ("System Health","system-health","monitor_heart",health),
     ("Alerts","alerts","notifications_active",alerts),
     ("Incidents","incidents","account_tree",incident_view),
     ("Forecasts","forecasts","timeline",forecasts),
     ("Processes","processes","memory",processes),
-    ("Flows","flows","swap_horiz",flows),
     ("Actions","actions","history",actions),
     ("Learning","learning","school",learning_view),
     ("Endpoint","endpoint","devices",endpoint_view),
@@ -842,7 +1070,6 @@ PAGES = (
     ("Slow Activity","slow-activity","timeline",slow_view),
     ("Datasets","datasets","dataset",dataset_view),
     ("ML Training Center","training","model_training",training_view),
-    ("System Health","system-health","monitor_heart",health),
 )
 
 
@@ -850,11 +1077,20 @@ def make_page(title: str, slug: str, icon: str, view: Callable[[Settings],None],
     """Register a callable page so deep links and sidebar navigation share the same renderer."""
     def render() -> None:
         st.title("Live overview" if title == "Home" else title)
+        if view in (overview, events, history, flows, alerts, processes):
+            try:
+                scope(settings, slug, filter_adapter=view not in (alerts, processes))
+            except (sqlite3.Error, OSError):
+                st.error("Unable to read telemetry sources. Check the local database and reload.")
+                return
+        if view in (actions, forecasts):
+            st.caption("Primary database · Learning Mode session forecasts appear under Incidents.")
         if view is training_view:
             training_view(settings)
             return
         seconds = settings.dashboard.refresh_seconds
-        live(view, settings, max(30, seconds) if view in (statistical_view, anomaly_view, slow_view, incident_view, actions) else seconds)
+        live(view, settings, max(30, seconds) if view in (
+            statistical_view, anomaly_view, slow_view, incident_view, actions, history, processes, flows) else seconds)
         if title == "Home":
             live(latest_flows, settings, 2)
     return st.Page(render,title=title,icon=f":material/{icon}:",url_path=slug,default=title=="Home")
@@ -877,6 +1113,10 @@ def main() -> None:
     with st.sidebar:
         st.html('<div class="ns-brand"><span>NS</span>NetSentry</div>')
         for page in pages:
+            section = {"Home":"MONITOR", "Alerts":"INVESTIGATE", "Learning":"BEHAVIOUR",
+                       "Datasets":"DATA & MODELS"}.get(page.title)
+            if section:
+                st.caption(section)
             st.page_link(page)
         st.divider()
         st.caption(f"Prevention · {settings.prevention.mode.title()}")
