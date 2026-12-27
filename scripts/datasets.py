@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from netsentry import datasets, learning
+from netsentry import datasets, learning, truth
 from netsentry.dataset_sources import KINDS, read
 from netsentry.forecast import ForecastError
 from netsentry.settings import SettingsError, load_settings
@@ -24,6 +24,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list")
+    sessions = commands.add_parser("sessions")
+    sessions.add_argument("manifest",type=Path)
+    sessions.add_argument("outcomes",type=Path)
+    sessions.add_argument("--name",help="Register the checked sessions under this name")
+    curve = commands.add_parser("curve")
+    curve.add_argument("version")
+    curve.add_argument("target")
+    audit = commands.add_parser("audit-recordings")
+    audit.add_argument("version")
+    audit.add_argument("labels",type=Path)
+    audit.add_argument("directories",type=Path,nargs="+")
     for action in ("check", "import"):
         command = commands.add_parser(action)
         command.add_argument("source", choices=KINDS)
@@ -42,6 +53,22 @@ def main(argv: list[str] | None = None) -> int:
         ledger = learning.location(settings)
         if args.command == "list":
             result = datasets.catalog(registry)
+        elif args.command == "sessions":
+            batch = truth.read_sessions(ledger,args.manifest,args.outcomes)
+            if args.name is None:
+                result = datasets.prepare(batch)[0]
+                if registry.is_file():
+                    from netsentry.database import connect
+                    with connect(registry,read_only=True) as db:
+                        if not db.execute("SELECT 1 FROM dataset_versions WHERE version=?",
+                                          (result["version"],)).fetchone():
+                            truth.check_overlap(db,result)
+            else:
+                result = datasets.register(registry,args.name,batch)
+        elif args.command == "curve":
+            result = truth.curve(registry,args.version,args.target,ledger)
+        elif args.command == "audit-recordings":
+            result = truth.audit(registry,args.version,args.labels,args.directories,ledger)
         elif args.command == "export":
             count = datasets.export(registry, args.version, args.partition, args.output, ledger=ledger)
             result = {"version": args.version, "partition": args.partition, "rows": count}

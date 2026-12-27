@@ -1,0 +1,325 @@
+"""Join independent lab outcomes to complete, time-aligned endpoint observations."""
+
+import hashlib
+import json
+import logging
+import re
+import sqlite3
+from bisect import bisect_right
+from collections import Counter
+from pathlib import Path
+
+from . import learning
+from .database import connect
+from .dataset_sources import Batch, Sample, MINUTE, _time
+from .forecast import HORIZON_MS, POLICIES
+
+LOG = logging.getLogger(__name__)
+PARTITIONS = ("train","validation","test")
+OUTCOMES = ("normal","suspicious","escalated","unknown")
+
+
+def _require(ok: object, message: str) -> None:
+    if not ok:
+        raise ValueError(message)
+
+
+def _digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",",":")).encode()).hexdigest()
+
+
+def _unique(fields: list) -> dict:
+    result = dict(fields)
+    _require(len(fields) == len(result), "Duplicate session field")
+    return result
+
+
+def _read(path: Path, expected: str | None = None) -> dict:
+    """Reject duplicate JSON keys and compare the exact bytes used for the import."""
+    _require(path.is_file() and not path.is_symlink(), "Missing or linked session document")
+    data = path.read_bytes()
+    if expected is not None:
+        _require(hashlib.sha256(data).hexdigest() == expected, "Independent outcome digest mismatch")
+    value = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_unique)
+    _require(isinstance(value,dict), "Expected session object")
+    return value
+
+
+def _shape(item: object, fields: str) -> None:
+    _require(isinstance(item,dict) and set(item) == set(fields.split()), "Invalid session fields")
+
+
+def _clock(item: dict, start: int, end: int) -> tuple[int,int]:
+    """Check clock measurements bracketing the session, in endpoint and lab UTC milliseconds."""
+    checks = item["clock"]
+    _require(isinstance(checks,list) and len(checks)==2, "Two clock samples required")
+    offsets = []
+    for pair in checks:
+        _require(isinstance(pair,list) and len(pair)==2, "Missing clock pair")
+        local, remote = pair
+        _time(local)
+        _time(remote)
+        offsets.append(remote-local)
+    _require(start-5*MINUTE <= checks[0][0] <= start and end <= checks[1][0] <= end+5*MINUTE,
+             "Clock checks must bracket the recording")
+    _require(max(map(abs,offsets)) <= 2000 and abs(offsets[1]-offsets[0]) <= 500,
+             "Excessive clock skew or drift")
+    return min(offsets),max(offsets)
+
+
+def _events(doc: dict, session: str, start: int, end: int, offsets: tuple) -> tuple:
+    """An explicit reviewed outcome is the only authority for escalation or its absence."""
+    _shape(doc,"id outcome observed_risks events")
+    outcome, risks, events = doc["outcome"],doc["observed_risks"],doc["events"]
+    _require(doc["id"] == session and outcome in OUTCOMES and isinstance(events,list)
+             and isinstance(risks,list) and all(isinstance(k,str) and k in POLICIES for k in risks)
+             and len(set(risks)) == len(risks), "Invalid outcome or observation scope")
+    if outcome == "unknown":
+        _require(not risks and not events, "Unknown outcome cannot supply targets")
+        return outcome,{},0
+    _require(risks and (bool(events) == (outcome != "normal")), "Outcome contradicts recorded stages")
+    times = {risk:[] for risk in risks+["escalation"]}
+    last = -1
+    for event in events:
+        _shape(event,"risk lab_ms escalation")
+        stamp,risk,escalates = event["lab_ms"],event["risk"],event["escalation"]
+        _time(stamp)
+        _require(risk in risks and type(escalates) is bool and stamp > last and
+                 start <= stamp-offsets[1] <= stamp-offsets[0] < end, "Unordered or out-of-session event")
+        times[risk].append(stamp)
+        if escalates:
+            times["escalation"].append(stamp)
+        last = stamp
+    _require(bool(times["escalation"]) == (outcome=="escalated"), "Unverified escalation")
+    return outcome,times,len(set(e["risk"] for e in events))
+
+
+def _coverage(db: sqlite3.Connection, meta: dict) -> list:
+    """Include the entire label horizon when checking continuity and the source fingerprint."""
+    start,end = meta["start"],meta["end"]
+    rows = [tuple(r) for r in db.execute(f"""SELECT minute,session,flows,packets,bytes,review,
+        ({learning.TRUSTED}) FROM learning_minutes WHERE minute>=? AND minute<? AND {learning.GOOD}
+        AND review!='exclude' ORDER BY minute""",(start,end))]
+    _require(len(rows)==(end-start)//MINUTE and len({r[1] for r in rows})==1
+             and all(r[0]==start+i*MINUTE for i,r in enumerate(rows)),
+             "Missing observation, capture issue or collector restart")
+    _require(not db.execute("SELECT 1 FROM learning_gaps WHERE start_ms<? AND end_ms>? LIMIT 1",
+                            (end,start)).fetchone(), "Capture gap in recording")
+    if meta["outcome"]=="normal":
+        _require(all(r[6] for r in rows), "Normal recording needs full owner review")
+    elif meta["outcome"]!="unknown":
+        _require(all(r[5]=="pending" for r in rows), "Conflict with prior normal review")
+    if meta["split"]=="test" and db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='anomaly_models'").fetchone():
+        _require(not db.execute("""SELECT 1 FROM anomaly_models,json_each(document,'$.minutes') m
+                                  WHERE m.value>=? AND m.value<? LIMIT 1""",(start,end)).fetchone(),
+                 "Holdout overlaps prior model development")
+    return rows
+
+
+def recheck(path: Path, sessions: list) -> None:
+    """Reject revoked reviews, changed telemetry or a no-longer-independent holdout."""
+    with connect(path,read_only=True) as db:
+        db.execute("BEGIN")
+        for meta in sessions:
+            _require(_digest(_coverage(db,meta)) == meta["snapshot"], "Recording changed since registration")
+
+
+def _target(times: list[int], offsets: tuple[int,int], anchor: int) -> int | None:
+    """Use (anchor, anchor + horizon]. Abstain on any unresolved boundary."""
+    low, high = offsets
+    # Source stamps are sorted. Only a stamp strictly inside both clock bounds is certain.
+    certain = bisect_right(times, anchor+high)
+    if certain < len(times) and times[certain] <= anchor+HORIZON_MS+low:
+        return 1
+    possible = bisect_right(times, anchor+low)
+    if possible < len(times) and times[possible] <= anchor+HORIZON_MS+high:
+        return None
+    return 0
+
+
+def read_sessions(ledger: Path, manifest: Path, directory: Path) -> Batch:
+    """Read one endpoint's owner-approved manifest and independently produced outcome files."""
+    plan = _read(manifest)
+    _shape(plan,"schema authorized environment host_id sessions")
+    _require(type(plan["schema"]) is int and plan["schema"]==1 and plan["authorized"] is True
+             and plan["environment"]=="isolated_lab" and isinstance(plan["sessions"],list)
+             and plan["sessions"] and isinstance(plan["host_id"],str) and plan["host_id"].strip(),
+             "Expected an authorized isolated lab manifest")
+    batch = Batch("sessions",_digest(plan),[])
+    seen, campaigns, previous = set(),{},None
+    with connect(ledger,read_only=True) as db:
+        db.execute("BEGIN")
+        for item in plan["sessions"]:
+            _shape(item,"id campaign split start_ms end_ms clock sha256 reserved")
+            sid,campaign,split = item["id"],item["campaign"],item["split"]
+            _require(all(isinstance(s,str) and re.fullmatch("[a-f0-9]{32}",s) for s in (sid,campaign))
+                     and sid not in seen and split in PARTITIONS, "Bad session identifier or partition")
+            seen.add(sid)
+            _require(item["reserved"] is (split=="test"), "Test sessions must be independently reserved")
+            _require(campaigns.setdefault(campaign,split)==split, "Campaign crosses partitions")
+            start,end = item["start_ms"],item["end_ms"]
+            _require(_time(start)==start and _time(end)==end and end-start>HORIZON_MS+MINUTE,
+                     "Expected aligned recording longer than the forecast horizon")
+            if previous:
+                _require(start>=previous["end"], "Overlapping or unordered sessions")
+                if split!=previous["split"]:
+                    _require(PARTITIONS.index(split)>PARTITIONS.index(previous["split"])
+                             and start>=previous["end"]+HORIZON_MS, "Bad chronology or missing embargo")
+            offsets = _clock(item,start,end)
+            _require(isinstance(item["sha256"],str), "Expected pinned outcome")
+            doc = _read(directory/(sid+".json"),item["sha256"])
+            outcome,times,stages = _events(doc,sid,start,end,offsets)
+            meta = dict(id=_digest(sid),campaign=_digest(campaign),split=split,start=start,end=end,
+                        outcome=outcome,stages=stages,offsets=offsets)
+            previous = meta
+            batch.sessions.append(meta)
+            batch.counts[outcome]+=1
+            batch.counts["multi_stage"]+=int(stages>1)
+            batch.counts["long_sessions"]+=int(end-start>=24*learning.HOUR)
+            if outcome=="unknown":
+                continue
+            rows = _coverage(db,meta)
+            observed = [tuple(r) for r in db.execute(f"""SELECT last_seen_ms/{MINUTE}*{MINUTE},
+                host_id,COUNT(*),SUM(packet_count),SUM(byte_count) FROM network_events
+                WHERE last_seen_ms>=? AND last_seen_ms<? GROUP BY 1,2 ORDER BY 1,2""",(start,end))]
+            expected = [(r[0],plan["host_id"],*r[2:5]) for r in rows if r[2]]
+            _require(observed and observed==expected, "Host or flow counts differ, or raw observations expired")
+            meta["snapshot"] = _digest(rows)
+            # Label only when every plausible clock offset gives the same verdict.
+            before = len(batch.rows)
+            for minute,_,flows,packets,size,*_ in rows:
+                anchor = minute+MINUTE
+                if anchor+HORIZON_MS >= end or not flows or not packets:
+                    batch.counts["outside_coverage"]+=1
+                    continue
+                targets = {}
+                for risk in times:
+                    value = _target(times[risk],offsets,anchor)
+                    if value is not None:
+                        targets[risk] = value
+                    else:
+                        batch.counts["clock_ambiguous"]+=1
+                if targets:
+                    batch.rows.append(Sample(minute,start,flows,packets,size,targets))
+            _require(len(batch.rows)>before, "No fully covered anchors in session")
+    batch.labels_hash = _digest([s["sha256"] for s in plan["sessions"]])
+    _require(batch.rows, "No known outcomes to import")
+    LOG.info("Checked %d independent session documents",len(seen))
+    return batch
+
+
+def check_overlap(db: sqlite3.Connection, report: dict) -> None:
+    """Reserve approved intervals, including horizons, against cross-version reuse."""
+    def spans(info: dict) -> list:
+        return info.get("sessions") or [dict(start=info["quality"]["first_ms"],
+            end=info["quality"]["end_ms"]+info["horizon_ms"])]
+    for row in db.execute("SELECT report FROM dataset_versions WHERE source!='cicids2017'"):
+        old = json.loads(row[0])
+        if "sessions" not in report and "sessions" not in old:
+            continue
+        for a in spans(report):
+            for b in spans(old):
+                _require(a["end"]+HORIZON_MS<=b["start"] or b["end"]+HORIZON_MS<=a["start"],
+                         "Recording overlaps an existing version or embargo")
+                if "id" in a and "id" in b:
+                    _require(a["id"]!=b["id"] and a["campaign"]!=b["campaign"],
+                             "Recording or campaign already registered")
+
+
+def curve(registry: Path, version: str, target: str, ledger: Path) -> dict:
+    """Compare chronological training prefixes on validation only, without deploying models."""
+    from sklearn.ensemble import RandomForestClassifier
+    from .datasets import _read_version
+
+    with connect(registry,read_only=True) as db:
+        db.execute("BEGIN")
+        info,rows = _read_version(db,version)
+    _require(info["task"]=="forecast" and target in info["quality"]["labels"], "Unknown forecast target")
+    if info["source"]=="sessions":
+        recheck(ledger,[s for s in info["sessions"] if s["outcome"]!="unknown"])
+    train,validation = [],[]
+    for minute,group,part,*data in rows:
+        if part not in ("train","validation"):
+            continue
+        labels = json.loads(data[-1])
+        if target in labels:
+            (train if part=="train" else validation).append((group,data[:-1],labels[target]))
+    _require(train and validation, "Training and validation recordings required")
+    groups = list(dict.fromkeys(r[0] for r in train))
+    _require(max(groups)<min(r[0] for r in validation), "Interleaved learning curve groups")
+    points = []
+    actual = [r[2] for r in validation]
+    for i,group in enumerate(groups,1):
+        selected = [r for r in train if r[0]<=group]
+        point = dict(sessions=i,train=len(selected),validation=len(actual))
+        points.append(point)
+        if len({r[2] for r in selected})<2 or len(set(actual))<2:
+            point["status"] = "single_class"
+            continue
+        model = RandomForestClassifier(n_estimators=64,random_state=42,n_jobs=1,class_weight="balanced")
+        model.fit([r[1] for r in selected],[r[2] for r in selected])
+        predicted = model.predict([r[1] for r in validation])
+        counts = Counter(zip(actual,predicted.tolist()))
+        tp,fp,fn,tn = (counts[pair] for pair in ((1,1),(0,1),(1,0),(0,0)))
+        point.update(status="ok",tp=tp,fp=fp,fn=fn,tn=tn,precision=tp/(tp+fp) if tp+fp else None,
+                     recall=tp/(tp+fn),balanced_accuracy=(tp/(tp+fn)+tn/(tn+fp))/2)
+    return dict(version=version,target=target,points=points,holdout_scored=False,
+                scope="historical_only" if info["source"]=="lab" else "validation_only")
+
+
+def audit(registry: Path, version: str, labels: Path, directories: list[Path], ledger: Path) -> dict:
+    """Reconcile older paired logs against pinned labels without granting trusted status."""
+    from datetime import datetime, timezone
+    from .datasets import _read_version
+    from .dataset_sources import digest
+    from .forecast import load_recordings
+
+    with connect(registry,read_only=True) as db:
+        db.execute("BEGIN")
+        info,rows = _read_version(db,version)
+    _require(info["source"]=="lab" and digest(labels)==info["labels_sha256"],"Mismatched legacy annotations")
+    recordings = load_recordings(labels)
+    _require(digest(labels)==info["labels_sha256"],"Annotations changed")
+    runs,duplicate = {},0
+    for directory in directories:
+        metadata,truth = [{p.stem:p for p in (directory/sub).glob("*.json")}
+                          for sub in ("metadata","ground_truth")]
+        _require(metadata and metadata.keys()==truth.keys(),"Unpaired lab runs")
+        for key,path in metadata.items():
+            a,b = _read(path),_read(truth[key])
+            _require(a.get("run_id")==b.get("run_id")==key and a.get("environment")=="isolated_lab"
+                     and a.get("mode")==b.get("mode")=="remote" and b.get("outcome")=="completed"
+                     and a.get("scenario")==b.get("scenario")=="port-scan","Inconsistent legacy metadata")
+            try:
+                stamp = datetime.fromisoformat(a["created_at"].replace("Z","+00:00"))
+                _require(stamp.tzinfo is not None,"Legacy clock lacks timezone")
+                at = int(stamp.astimezone(timezone.utc).timestamp()*1000)
+            except (KeyError,ValueError,TypeError,AttributeError):
+                raise ValueError("Invalid legacy timestamp") from None
+            row = at,_digest([a,b])
+            if key in runs:
+                _require(runs[key]==row,"Conflicting duplicate run")
+                duplicate+=1
+            runs[key]=row
+    expected = sorted(t for rec in recordings for t in rec.times.get("port_scan",()))
+    actual = sorted(t for t,_ in runs.values())
+    _require(len(expected)==len(actual) and actual,"Missing legacy labels")
+    offsets = [x-y for x,y in zip(expected,actual)]
+    _require(max(offsets)==min(offsets),"Inconsistent recording clock offsets")
+    missing = []
+    for rec in recordings:
+        first = (rec.start+MINUTE-1)//MINUTE*MINUTE
+        eligible = set(range(first,rec.end-HORIZON_MS-MINUTE+1,MINUTE))
+        retained = {r[0] for r in rows if r[1]==rec.start}
+        _require(retained<=eligible, "Minute outside annotation coverage")
+        missing.append(len(eligible-retained))
+    with connect(ledger,read_only=True) as db:
+        normal = [r[0] for r in db.execute(f"""SELECT COUNT(*) FROM (
+            SELECT session,minute-{MINUTE}*ROW_NUMBER() OVER(PARTITION BY session ORDER BY minute) AS block
+            FROM learning_minutes WHERE {learning.TRUSTED}) GROUP BY session,block ORDER BY block""")]
+    return dict(runs=len(actual),duplicate_runs=duplicate,recordings=len(recordings),offset_ms=offsets[0],
+                missing_candidate_minutes=missing,registered_minutes=len(rows),reviewed_normal_minutes=sum(normal),
+                normal_period_lengths=normal,
+                independent_holdout=False,clock_verified=False,authorization_verified=False,
+                scope="historical_only",outcomes={"port_scan":len(actual)})

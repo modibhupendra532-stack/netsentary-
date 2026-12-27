@@ -681,7 +681,14 @@ def dataset_view(settings: Settings) -> None:
     c.metric("Duplicates removed", item["counts"].get("duplicates", 0))
     if item["overlapping_versions"]:
         st.warning("Another version covers some of this time range. Keep all splits on this one version.")
-    if not item["split_ready"]:
+    if item["source"] == "sessions":
+        st.caption("Session outcomes come from the independent recording files. Unknown outcomes are excluded.")
+        sessions = [dict(s, start_ms=s["start"], end_ms=s["end"]) for s in item["sessions"]]
+        table(sessions, {"start_ms":"Start (UTC)","end_ms":"End (UTC, exclusive)","split":"Partition",
+                         "outcome":"Outcome","stages":"Distinct risks"}, "No session records.")
+    if not item["split_ready"] and item["source"] == "sessions":
+        st.warning("Some preassigned partitions are missing. Keep the original recording assignments.")
+    elif not item["split_ready"]:
         st.warning("Insufficient independent groups or time separation. Only an unsplit export is available.")
     elif not item["two_class_targets"]:
         st.warning("No target has both positive and negative examples in every split.")

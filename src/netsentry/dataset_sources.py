@@ -46,6 +46,7 @@ class Batch:
     rows: list[Sample]
     counts: Counter = field(default_factory=Counter)
     labels_hash: str | None = None
+    sessions: list[dict] = field(default_factory=list)
 
 
 def digest(path: Path) -> str:

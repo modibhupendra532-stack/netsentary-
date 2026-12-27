@@ -18,9 +18,9 @@ LOG = logging.getLogger(__name__)
 VERSION = 1
 FEATURES = ("flows", "packets", "bytes")
 SPLITS = ("train", "validation", "test")
-TASKS = {"lab": "forecast", "learning": "reviewed_normal", "historical": "unlabelled",
+TASKS = {"lab": "forecast", "sessions": "forecast", "learning": "reviewed_normal", "historical": "unlabelled",
          "cicids2017": "flow_activity"}
-TARGETS = {"lab": set(POLICIES), "learning": {"normal"}, "historical": set(),
+TARGETS = {"lab": set(POLICIES), "sessions": set(POLICIES) | {"escalation"}, "learning": {"normal"}, "historical": set(),
            "cicids2017": {"benign", "brute_force", "bot_activity", "port_scan"}}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dataset_versions(
@@ -99,7 +99,7 @@ def prepare(batch: Batch) -> tuple[dict, list[tuple]]:
     if not rows or batch.source not in TASKS:
         raise ValueError("Missing or unknown dataset")
     if not re.fullmatch("[0-9a-f]{64}", batch.fingerprint) or (
-            batch.source == "lab" and not re.fullmatch("[0-9a-f]{64}", batch.labels_hash or "")):
+            TASKS[batch.source]=="forecast" and not re.fullmatch("[0-9a-f]{64}", batch.labels_hash or "")):
         raise ValueError("Missing provenance")
     previous = -1
     for row in rows:
@@ -110,11 +110,17 @@ def prepare(batch: Batch) -> tuple[dict, list[tuple]]:
                (row.group, row.minute, row.flows, row.packets, row.bytes)) or not row.flows or not row.packets:
             raise ValueError("Missing or invalid feature counts")
         allowed = TARGETS[batch.source]
-        if (not row.targets.keys() <= allowed or (batch.source != "lab" and row.targets.keys() != allowed)
-                or (batch.source == "lab" and not row.targets)
+        if (not row.targets.keys() <= allowed or (TASKS[batch.source] != "forecast" and row.targets.keys() != allowed)
+                or (TASKS[batch.source] == "forecast" and not row.targets)
                 or any(type(v) is not int or v not in (0, 1) for v in row.targets.values())):
             raise ValueError("Invalid target")
-    split = _split(rows)
+    if batch.source == "sessions":
+        assignment = {s["start"]:s["split"] for s in batch.sessions if s["outcome"]!="unknown"}
+        if not assignment or set(assignment)!={r.group for r in rows}:
+            raise ValueError("Missing recording provenance")
+        split = {r.minute:assignment[r.group] for r in rows}
+    else:
+        split = _split(rows)
     data = [(r.minute, r.group, split[r.minute], r.flows, r.packets, r.bytes, _encode(r.targets)) for r in rows]
     counts = dict(batch.counts)
     parts = {}
@@ -126,13 +132,15 @@ def prepare(batch: Batch) -> tuple[dict, list[tuple]]:
     report = dict(schema=VERSION, source=batch.source, source_sha256=batch.fingerprint,
                   labels_sha256=batch.labels_hash, task=TASKS[batch.source],
                   clock="dataset_clock" if batch.source == "cicids2017" else "utc",
-                  horizon_ms=HORIZON_MS if batch.source == "lab" else 0, embargo_ms=HORIZON_MS,
+                  horizon_ms=HORIZON_MS if TASKS[batch.source]=="forecast" else 0, embargo_ms=HORIZON_MS,
                   features=list(FEATURES), groups=len({r.group for r in rows}),
                   counts=counts, quality=_quality(retained), partitions=parts,
                   split_ready=all(part in parts for part in SPLITS))
     report["two_class_targets"] = [key for key in sorted(report["quality"]["labels"])
         if all(key in parts.get(part, {}).get("labels", {})
                and not parts[part]["labels"][key]["single_class"] for part in SPLITS)]
+    if batch.source == "sessions":
+        report["sessions"] = batch.sessions
     report["version"] = hashlib.sha256(_encode([report, data]).encode()).hexdigest()
     return report, data
 
@@ -158,6 +166,9 @@ def register(path: Path, name: str, batch: Batch) -> dict:
             return report
         if db.execute("SELECT 1 FROM dataset_versions WHERE name=? AND source<>?", (name, batch.source)).fetchone():
             raise ValueError("A dataset name cannot change source families")
+        if report["clock"]=="utc":
+            from .truth import check_overlap
+            check_overlap(db,report)
         db.execute("""INSERT INTO dataset_versions(name,source,version,registered_ms,report)
                    VALUES(?,?,?,?,?)""", (name, batch.source, version, learning.now_ms(), _encode(report)))
         db.executemany("INSERT INTO dataset_samples VALUES(?,?,?,?,?,?,?,?)",
@@ -205,6 +216,11 @@ def export(path: Path, version: str, partition: str, output: Path, *, ledger: Pa
     selected = [row for row in data if row[2] == partition]
     if not selected:
         raise ValueError("Partition unavailable. Inspect the version report")
+    if report["source"]=="sessions":
+        from .truth import recheck
+        if not ledger:
+            raise ValueError("Session export needs current coverage")
+        recheck(ledger,[s for s in report["sessions"] if s["outcome"]!="unknown"])
     if report["source"] == "learning":
         if not ledger:
             raise ValueError("Learning export needs a fresh trust check")
