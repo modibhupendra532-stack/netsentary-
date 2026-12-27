@@ -31,6 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     curve = commands.add_parser("curve")
     curve.add_argument("version")
     curve.add_argument("target")
+    curve.add_argument("--labels",type=Path,help="Pinned historical scan annotations for warning lead time")
     audit = commands.add_parser("audit-recordings")
     audit.add_argument("version")
     audit.add_argument("labels",type=Path)
@@ -66,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 result = datasets.register(registry,args.name,batch)
         elif args.command == "curve":
-            result = truth.curve(registry,args.version,args.target,ledger)
+            result = truth.curve(registry,args.version,args.target,ledger,labels=args.labels)
         elif args.command == "audit-recordings":
             result = truth.audit(registry,args.version,args.labels,args.directories,ledger)
         elif args.command == "export":

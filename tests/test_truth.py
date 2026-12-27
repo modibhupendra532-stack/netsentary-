@@ -238,5 +238,32 @@ def test_curve_preserves_original_and_rejects_high_false_positive_rate(setup):
     result = truth.curve(registry,version,"port_scan",ledger)
     point = result["points"][-1]
     assert point["decision"]=="reject" and not result["holdout_scored"]
-    for stats in (point,point["original"],point["burst_timing"]):
+    with pytest.raises(ValueError,match="matching historical"):
+        truth.curve(registry,version,"port_scan",ledger,labels=manifest)
+    for stats in (point,point["original"],point["unguarded"],point["burst_timing"]):
         assert stats["tp"]+stats["fn"]+stats["fp"]+stats["tn"]==point["validation"]
+
+
+def test_warning_policy_causality_expiry_and_resets():
+    anchors = [(T,T+i*M) for i in range(1,22)]
+    eligible,positive,issued = truth._warning_policy(anchors,[True]*21)
+    assert not any(eligible[:9]) and all(positive[9:])
+    assert [i for i,b in enumerate(issued,1) if b]==[10,20]
+    ready,_,_ = truth._warning_policy(anchors[:12]+anchors[13:],[True]*20)
+    assert not ready[-1]
+    ready,_,_ = truth._warning_policy(anchors+[(T+22*M,T+22*M)],[True]*22)
+    assert not ready[-1]
+    votes = [True]*9+[False]+[True]*11
+    _,confirmed,warnings = truth._warning_policy(anchors,votes)
+    assert not any(confirmed[:12]) and warnings[12]
+    review = truth._warnings(anchors,votes,[0]*12+[1]*9,{T:[T+13*M,T+23*M]})
+    assert review["warned_events"]==1 and review["missed_events"]==1
+    assert review["lead_seconds"]==[600] and review["correct_warnings"]==1
+    assert review["windows"]["tp"]==9
+
+
+def test_warning_scoring_does_not_hide_warmup_misses():
+    anchors = [(T,T+i*M) for i in range(1,14)]
+    report = truth._warnings(anchors,[True]*13,[1]*9+[0]*4,None)
+    assert report["warmup_positives"]==report["windows"]["fn"]==9
+    assert report["false_warnings"]==1 and report["windows"]["fp"]==4

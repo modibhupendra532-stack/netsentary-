@@ -259,7 +259,45 @@ def _metrics(actual: list, predicted: list) -> dict:
                 balanced_accuracy=(tp/(tp+fn)+tn/(tn+fp))/2)
 
 
-def curve(registry: Path, version: str, target: str, ledger: Path) -> dict:
+def _warning_policy(anchors: list, predictions: list) -> tuple[list, list, list]:
+    """Require continuous coverage and persistent votes. A warning never extends its own expiry."""
+    eligible,confirmed,issued = [],[],[]
+    previous = None
+    coverage = streak = expiry = 0
+    for (group,at),hit in zip(anchors,predictions,strict=True):
+        if previous != (group,at-MINUTE):
+            coverage = streak = expiry = 0
+        previous = group,at
+        coverage += MINUTE
+        streak = streak+1 if hit else 0
+        eligible.append(coverage>=HORIZON_MS)
+        confirmed.append(eligible[-1] and streak>=3)
+        issued.append(confirmed[-1] and at>=expiry)
+        if issued[-1]:
+            expiry = at+HORIZON_MS
+    return eligible,confirmed,issued
+
+
+def _warnings(anchors: list, votes: list, actual: list, events: dict | None) -> dict:
+    """Score every positive window missed, including warm-up. Count notifications separately."""
+    ready,confirmed,issued = _warning_policy(anchors,votes)
+    calls = [anchor for anchor,fire in zip(anchors,issued,strict=True) if fire]
+    good = sum(label for label,fire in zip(actual,issued,strict=True) if fire)
+    result = dict(windows=_metrics(actual,confirmed),warmup=ready.count(False),
+                  warmup_positives=sum(y for y,r in zip(actual,ready) if not r),
+                  warnings=len(calls),correct_warnings=good,false_warnings=len(calls)-good)
+    if events is not None:
+        leads = []
+        for group in {g for g,_ in anchors}:
+            for stamp in events[group]:
+                leads.append(max([stamp-at for g,at in calls if g==group and at<stamp<=at+HORIZON_MS],
+                                 default=0))
+        result.update(events=len(leads),warned_events=sum(bool(n) for n in leads),
+                      missed_events=leads.count(0),lead_seconds=sorted(n/1000 for n in leads if n))
+    return result
+
+
+def curve(registry: Path, version: str, target: str, ledger: Path, *, labels: Path | None = None) -> dict:
     """Compare chronological training prefixes on validation only, without deploying models."""
     from sklearn.ensemble import RandomForestClassifier
     from .datasets import _read_version
@@ -271,6 +309,18 @@ def curve(registry: Path, version: str, target: str, ledger: Path) -> dict:
     if info["source"]=="sessions":
         recheck(ledger,[s for s in info["sessions"] if s["outcome"]!="unknown"])
     train,validation = _windows(rows,target)
+    anchors = [(group,minute+MINUTE) for minute,group,part,*data in rows
+               if part=="validation" and target in json.loads(data[-1])]
+    events = None
+    if labels is not None:
+        from .dataset_sources import digest
+        from .forecast import load_recordings
+        _require(info["source"]=="lab" and target=="port_scan" and digest(labels)==info["labels_sha256"],
+                 "Require the matching historical scan annotations")
+        groups = {g for g,_ in anchors}
+        events = {rec.start:rec.times[target] for rec in load_recordings(labels)
+                  if rec.start in groups and target in rec.times}
+        _require(events.keys()==groups and digest(labels)==info["labels_sha256"],"Invalid annotation coverage")
     _require(train and validation, "Training and validation recordings required")
     groups = list(dict.fromkeys(r[0] for r in train))
     _require(max(groups)<min(r[0] for r in validation), "Interleaved learning curve groups")
@@ -283,20 +333,24 @@ def curve(registry: Path, version: str, target: str, ledger: Path) -> dict:
         if len({r[2] for r in selected})<2 or len(set(actual))<2:
             point["status"] = "single_class"
             continue
-        def measure(cols: slice, threshold: float, baseline: bool=False) -> dict:
+        def measure(cols: slice, threshold: float, baseline: bool=False) -> tuple[dict,list]:
             model = RandomForestClassifier(n_estimators=64 if baseline else 128,random_state=42,
                 min_samples_leaf=1 if baseline else 4,n_jobs=1,class_weight="balanced")
             model.fit([r[1][cols] for r in selected],[r[2] for r in selected])
             features = [r[1][cols] for r in validation]
             pred = model.predict(features) if baseline else model.predict_proba(features)[:,1]>=threshold
-            return _metrics(actual,pred.tolist())
-        raw = measure(slice(0,3),0.5,True)
+            return _metrics(actual,pred.tolist()),pred.tolist()
+        raw,_ = measure(slice(0,3),0.5,True)
         point.update(status="ok",**raw)
         if target=="port_scan":
-            candidate = measure(slice(None),0.75)
-            timing = measure(slice(3,4),0.5)
-            point.update(candidate,original=raw,burst_timing=timing,score_cutoff=0.75,
-                         decision="reject" if candidate["fpr"]>0.2 or candidate["balanced_accuracy"]<=
+            candidate,votes = measure(slice(None),0.75)
+            timing,_ = measure(slice(3,4),0.5)
+            review = _warnings(anchors,votes,actual,events)
+            guarded = review["windows"]
+            point.update(guarded,original=raw,unguarded=candidate,burst_timing=timing,score_cutoff=0.75,
+                         notification_review=review,
+                         decision="reject" if guarded["fpr"]>0.2 or guarded["recall"]<0.5 or
+                         guarded["balanced_accuracy"]<=
                          max(raw["balanced_accuracy"],timing["balanced_accuracy"]) else "review_only")
     return dict(version=version,target=target,points=points,holdout_scored=False,
                 scope="historical_only" if info["source"]=="lab" else "validation_only")

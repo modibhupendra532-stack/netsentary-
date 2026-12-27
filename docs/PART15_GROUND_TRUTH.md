@@ -114,3 +114,9 @@ Preview is read-only. Registration stores pseudonymous session references, revie
 - The program can check recorded provenance and local reuse. External use of the same data elsewhere requires independent review.
 
 Run `python -m pytest -q tests/test_truth.py tests/test_datasets.py` for the isolated checks, including a generated 24-hour metadata fixture. A fixture verifies handling of duration and gaps. It supplies no real-world attack labels.
+
+### Historical scan warning review
+
+Run `python scripts/datasets.py curve VERSION port_scan --labels recordings.json` with the original annotation file. Its hash must match the registered batch. Only validation groups contribute to event counts. The scan candidate needs ten consecutive observed minutes and three consecutive votes at or above 0.75. A recording change or gap resets its state. A notification covers the next ten minutes. Suppressed votes never extend that interval. Every validation minute still counts, including missed positives during warm-up.
+
+On the reused lab validation recording with two training groups, false positive minutes fell from 22 to 10 of 34. Hits fell from 46 to 35 of 50. Five of the 15 missed minutes were in warm-up. Seven notifications preceded five distinct annotated events by 253–403 seconds, with two unmatched notifications. These data informed the policy. The 29.4% false positive rate still exceeds the 20% review limit. Keep the candidate offline. The replay supplies no independent accuracy estimate or V2 release evidence.
