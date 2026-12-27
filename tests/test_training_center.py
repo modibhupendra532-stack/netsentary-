@@ -37,6 +37,7 @@ def test_frozen_development_comparison_and_history(local,tmp_path,capsys):
     result = center.run(cfg,"random_forest",dataset,trees=32,progress=lambda i,_:progress.append(i))
     assert progress==sorted(progress) and progress[-1]==100
     assert result["status"]=="offline" and not result["holdout_scored"]
+    assert result["recipe"]["confirmation"] == "adaptive-v3"
     assert sum(result["metrics"][k] for k in ("tp","tn","fp","fn"))==30
     alt = replace(cfg,database=replace(cfg.database,path=tmp_path/"other"/"local.db"))
     second = center.run(alt,"random_forest",register(alt,True),trees=32)

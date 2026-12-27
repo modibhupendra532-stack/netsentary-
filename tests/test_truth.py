@@ -324,7 +324,7 @@ def test_warning_lead_and_clock_sensitivity_are_evaluation_only():
 def test_verified_delivery_requires_fresh_votes_and_keeps_exact_expiry():
     anchors = [(T,T+i*M) for i in range(17)]
     def deliver(votes,bursts):
-        return truth._persistent_votes(anchors,votes,bursts,adaptive=True,verify_vote=True)[2]
+        return truth._persistent_votes(anchors,votes,bursts,adaptive=True,delivery_votes=2)[2]
     sent = deliver([True]*17,[False]*17)
     assert [i for i,fire in enumerate(sent) if fire]==[5,15]
     assert not any(deliver([True]*5+[False]*12,[False]*17))
@@ -333,17 +333,47 @@ def test_verified_delivery_requires_fresh_votes_and_keeps_exact_expiry():
     assert sent[7] and not any(sent[:7])
     for i in range(1,17):
         assert truth._persistent_votes(anchors[:i],[True]*i,[False]*i,adaptive=True,
-                                       verify_vote=True)[2]==[j in (5,15) for j in range(i)]
+                                       delivery_votes=2)[2]==[j in (5,15) for j in range(i)]
 
 
 def test_verified_warning_shift_bounds_and_recording_isolation():
     anchors = [(T,T+i*M) for i in range(6)]
     result = truth._warnings(anchors,[True]*6,[0]*4+[1]*2,{T:[T+14*M]},
-                             bursts=[False]*6,adaptive=True,verify_vote=True)
+                             bursts=[False]*6,adaptive=True,delivery_votes=2)
     assert result["lead_seconds"]==[540]
     assert result["shifted_events_warned"]=={"-1":1,"1":1}
     assert result["timing_sensitivity"]["1"]["minimum_lead_seconds"]==600
     assert result["timing_sensitivity"]["2"]["false_warnings"]==1
     for last in ((T+5*M,T+5*M),(T,T+6*M)):
         assert not any(truth._persistent_votes(anchors[:5]+[last],[True]*6,[False]*6,
-                                                adaptive=True,verify_vote=True)[2])
+                                                adaptive=True,delivery_votes=2)[2])
+
+
+def test_three_vote_delivery_restarts_and_never_backdates():
+    anchors = [(T,T+i*M) for i in range(18)]
+    def delivered(rows, votes, bursts):
+        return truth._persistent_votes(rows,votes,bursts,adaptive=True,delivery_votes=3)[2]
+    votes, bursts = [True]*18, [False]*18
+    sent = delivered(anchors,votes,bursts)
+    assert [i for i,fire in enumerate(sent) if fire] == [6,16]
+    for size in range(1,19):
+        assert delivered(anchors[:size],votes[:size],bursts[:size]) == sent[:size]
+    for last in ((T+6*M,T+6*M),(T,T+7*M)):
+        assert not any(delivered(anchors[:6]+[last],votes[:7],bursts[:7]))
+    assert not any(delivered(anchors[:7],votes[:7],[False]*6+[True]))
+    assert delivered(anchors,votes[:6]+[False]+votes[7:],bursts).index(True) == 9
+    with pytest.raises(ValueError):
+        truth._persistent_votes(anchors,votes,bursts,delivery_votes=0)
+
+
+def test_continuous_margin_needs_one_warning_for_both_endpoints():
+    anchors = [(T,T+i*M) for i in range(17)]
+    def report(stamp):
+        return truth._warnings(anchors,[True]*17,[0]*7+[1]*10,{T:[stamp]},
+                               bursts=[False]*17,adaptive=True,delivery_votes=3)
+    assert report(T+14*M)["robust_events_120s"] == 1
+    assert report(T+8*M)["robust_events_120s"] == 0
+    assert report(T+8*M+1)["robust_events_120s"] == 1
+    split = report(T+15*M)
+    assert all(r["warned"] == 1 for r in split["timing_sensitivity"].values())
+    assert split["robust_events_120s"] == 0

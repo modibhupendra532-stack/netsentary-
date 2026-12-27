@@ -117,9 +117,17 @@ Run `python -m pytest -q tests/test_truth.py tests/test_datasets.py` for the iso
 
 ### Historical scan warning review
 
-#### Delivery confirmation
+#### Two-minute timing review
 
-The current notification policy requires a second consecutive positive vote after the window first qualifies. A dip, gap or new recording breaks agreement. The notification is issued at the new observation and still covers exactly ten minutes. No event labels are available to the decision. The per-minute classifier is unchanged. The report keeps immediate adaptive delivery under `previous_policy`, fixed confirmation under `fixed_policy` and the first guard under `initial_guard`.
+The offline scan candidate now requires three consecutive positive, qualified observations before issuing a ten-minute notification. A low vote, burst, recording change or sampling gap breaks agreement. A short signal may end before delivery. The classifier and its per-minute decisions stay unchanged. The Training Center records this recipe as `adaptive-v3`. The curve keeps the two-vote comparison under `previous_policy`, immediate delivery under `immediate_policy` and fixed confirmation under `fixed_policy`.
+
+On the reused development recording, moving annotations 120 seconds later increased event coverage from 3/5 to 5/5 with zero unmatched notifications. The same warning for each event covers every offset in the continuous range from −120 to +120 seconds. The `robust_events_120s` check requires the earliest possible event to follow the warning strictly and the latest to fall at or before expiry. Original median lead fell from 362 to 302 seconds. The shortest original lead was 254 seconds. Window recall remained 42/50 with 0/34 false positives. The separate 100 eligible reviewed-normal anchors produced no notifications.
+
+These recordings informed the change. Timing checks keep traffic fixed and shift annotations only. No holdout was scored, no live model changed and the policy stays offline pending independent evidence.
+
+#### Earlier two-vote delivery confirmation
+
+The earlier policy required a second consecutive positive vote after the window first qualified. A dip, gap or new recording broke agreement. The notification covered exactly ten minutes from the new observation.
 
 On the same development recording a one-minute later shift of all event labels now gives 5/5 events warned and zero unmatched calls, previously 3/5 with two unmatched calls. Original median lead drops from 422 to 362 seconds. All five events remain covered at the original times and one minute earlier. Two minutes later still gives only 3/5. Timing sensitivity moves annotations while holding inputs fixed. It is not a new traffic replay or an independent estimate. No warning fired on 100 eligible reviewed-normal anchors. The policy remains offline.
 

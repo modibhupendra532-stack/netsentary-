@@ -151,7 +151,7 @@ def _experiment(cfg: Settings, dataset: str, target: str, model: str, trees: int
         anchors = [(g,t+learning.MINUTE) for t,g,part,*values in rows
                    if part=="validation" and target in json.loads(values[-1])]
         warnings = truth._warnings(anchors,votes,actual,None,bursts=[a[-1] for a in features],
-                                   adaptive=True,verify_vote=True)
+                                   adaptive=True,delivery_votes=3)
         measured = warnings["windows"]
         baseline = RandomForestClassifier(n_estimators=128,min_samples_leaf=4,class_weight="balanced",
                                            n_jobs=1,random_state=42)
@@ -162,7 +162,7 @@ def _experiment(cfg: Settings, dataset: str, target: str, model: str, trees: int
         comparison = truth._metrics(actual,[int(sum(y)*2>=len(y))]*len(actual))
     recipe = dict(dataset=dataset,model=model,target=target,trees=trees,leaf=leaf,seed=42,
                   cutoff=cutoff,sklearn=sklearn.__version__,task=info["task"],
-                  confirmation="adaptive-v2" if scan else None)
+                  confirmation="adaptive-v3" if scan else None)
     return dict(status="offline",version=registry.session_hash([recipe,x,y,features,scores]),
                 recipe=recipe,training=len(y),validation=len(actual),holdout_scored=False,
                 metrics=measured,raw=raw,baseline=comparison,notifications=warnings,
