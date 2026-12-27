@@ -138,18 +138,24 @@ class PreventionSettings:
     mode: str
     require_approval: bool
     auto_approve_peers: list[str] = field(default_factory=list)
+    protected_peers: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         """Accept only explicit host addresses for unattended soft controls."""
         if self.mode not in {"monitor-only", "soft", "hard"} or type(self.require_approval) is not bool:
             raise SettingsError("Invalid prevention policy")
-        try:
-            if not isinstance(self.auto_approve_peers, list) or not all(isinstance(v, str) for v in self.auto_approve_peers):
-                raise ValueError
-            peers = sorted({str(ip_address(peer)) for peer in self.auto_approve_peers})
-        except ValueError:
-            raise SettingsError("'prevention.auto_approve_peers' must list individual IP addresses") from None
-        object.__setattr__(self, "auto_approve_peers", peers)
+        for name in ("auto_approve_peers", "protected_peers"):
+            values = getattr(self, name)
+            try:
+                if not isinstance(values, list) or any(not isinstance(v,str) or "%" in v for v in values):
+                    raise ValueError
+                addresses = [ip_address(v) for v in values]
+                peers = sorted({str(getattr(ip,"ipv4_mapped",None) or ip) for ip in addresses})
+            except ValueError:
+                raise SettingsError(f"'prevention.{name}' must list individual IP addresses") from None
+            object.__setattr__(self, name, peers)
+        if set(self.protected_peers).intersection(self.auto_approve_peers):
+            raise SettingsError("Protected peers cannot be auto-approved")
 
 
 @dataclass(frozen=True)

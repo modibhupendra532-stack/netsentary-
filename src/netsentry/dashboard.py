@@ -369,6 +369,35 @@ def flows(settings: Settings) -> None:
 
 def actions(settings: Settings) -> None:
     """Display the prevention audit chain and operator decisions."""
+    from netsentry.prevention_review import report
+
+    review = report(settings)
+    if review["status"] == "waiting":
+        st.info("Waiting for the primary database.")
+        return
+    audit = review["audit"]
+    preview = review["soft_preview"]
+    st.caption(f"Mode {review['mode']} · Inbound observation only · Incident data {review['incident_status']}")
+    if review["stopped"]:
+        st.warning("Emergency stop active. Verify all outstanding removals before releasing.")
+    if review["status"] == "audit_error":
+        st.error("Audit inconsistency detected. Check the local prevention report before taking action.")
+    columns = st.columns(3)
+    for col,key,label in zip(columns,("application","rollback","false_block"),
+                             ("Verified application","Verified removal","Reviewed false blocks")):
+        metric = audit[key]
+        col.metric(label,"No samples" if not metric["total"] else
+                   f"{metric['rate']:.1%} ({metric['count']}/{metric['total']})")
+    st.caption(f"{len(audit['outstanding'])} outstanding · {audit['unreviewed']} applied without review · "
+               f"{audit['rollback_failures']} failed removal attempts")
+    st.caption(f"Soft policy preview · {preview['eligible']} eligible alerts · "
+               f"{preview['forecast_supported']} supported by a forecast. No changes from this view.")
+    with st.expander("Incident recommendations and emergency controls"):
+        st.caption("Recommendations require local review. Case IDs and action request IDs are separate.")
+        for row in review["incident_advice"]:
+            st.write(f"Case {row['case']} · {row['severity']} · {row['recommendation']}")
+        st.code("python run_netsentry.py --prevention emergency-stop")
+        st.code("python run_netsentry.py --prevention report")
     filter_col, page_col = st.columns([4, 1])
     alert_id = filter_col.number_input("Filter by alert ID",min_value=0,max_value=2**31-1,step=1,
                               help="Use 0 to show all alerts.")
@@ -812,7 +841,7 @@ def make_page(title: str, slug: str, icon: str, view: Callable[[Settings],None],
     def render() -> None:
         st.title("Live overview" if title == "Home" else title)
         seconds = settings.dashboard.refresh_seconds
-        live(view, settings, max(30, seconds) if view in (statistical_view, anomaly_view, slow_view, incident_view) else seconds)
+        live(view, settings, max(30, seconds) if view in (statistical_view, anomaly_view, slow_view, incident_view, actions) else seconds)
         if title == "Home":
             live(latest_flows, settings, 2)
     return st.Page(render,title=title,icon=f":material/{icon}:",url_path=slug,default=title=="Home")

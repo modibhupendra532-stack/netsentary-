@@ -241,6 +241,8 @@ The original detection alert IDs retain their evidence, final score, severity an
 
 ## Prevention
 
+Open **Actions** or run `python run_netsentry.py --prevention report` for a read-only audit, policy preview and incident recommendations. Use `python run_netsentry.py --prevention emergency-stop` to latch prevention off and request cleanup of owned controls. Check for outstanding removals. See [Part 18 safety controls and verification](./docs/PART18_ADAPTIVE_PREVENTION.md) before releasing the stop or enabling enforcement.
+
 Start the local policy worker with `python run_netsentry.py --prevention watch`. It reads committed risk assessments, reloads policy and checks leases every three seconds. Capture and scoring can run in a separate terminal. For one pass that only records decisions, use `python run_netsentry.py --prevention decide`. Its output lists the new request IDs.
 
 | Operator task | CLI arguments after `run_netsentry.py` |

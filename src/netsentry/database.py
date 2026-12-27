@@ -302,6 +302,14 @@ CREATE TABLE IF NOT EXISTS actions (
 );
 CREATE INDEX IF NOT EXISTS ix_actions_alert_time ON actions(alert_id, recorded_at_ms);
 CREATE INDEX IF NOT EXISTS ix_actions_previous ON actions(previous_action_id);
+CREATE TABLE IF NOT EXISTS prevention_switch (
+    id INTEGER PRIMARY KEY, recorded_at_ms INTEGER NOT NULL,
+    stopped INTEGER NOT NULL CHECK(stopped IN (0,1)), actor TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS prevention_reviews (
+    request INTEGER PRIMARY KEY REFERENCES actions(id) ON DELETE CASCADE,
+    recorded_at_ms INTEGER NOT NULL, outcome TEXT NOT NULL CHECK(outcome IN ('false_block','justified'))
+);
 """
 
 

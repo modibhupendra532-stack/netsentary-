@@ -16,6 +16,7 @@ from typing import Iterator
 from uuid import UUID, uuid4
 
 from .database import connect, write_transaction
+from .forecast import MODEL_VERSION, POLICIES, classify
 from .settings import PreventionSettings
 from .storage import RISK_SOURCE
 
@@ -24,6 +25,9 @@ SOURCE = "netsentry.prevention.v1"
 LEASE_MS = 300_000
 MAX_AGE_MS = 600_000
 OPERATION_STALE_MS = 30_000
+PROTECTED_PORTS = frozenset((53, 67, 68, 88, 123, 389, 464, 546, 547, 636, 3268, 3269))
+PROTECTED_PROCESSES = frozenset(("system", "lsass.exe", "services.exe", "svchost.exe",
+                                 "wininit.exe", "csrss.exe", "msmpeng.exe", "winlogon.exe"))
 
 
 class PreventionError(RuntimeError):
@@ -48,9 +52,11 @@ class Decision:
 
 _INPUT = """SELECT a.*,f.window_end_ms,n.id AS flow_id,n.host_id,n.direction,n.src_ip,n.src_port,n.dst_ip,n.dst_port,n.protocol,
     p.status AS forecast_status,p.class_name AS forecast_name,p.probability,p.issued_at_ms AS forecast_at,
-    p.kind AS forecast_kind,json_extract(p.details_json,'$.is_primary') AS is_primary
+    p.kind AS forecast_kind,json_type(p.details_json,'$.is_primary') AS is_primary,
+    p.model_version,p.horizon_seconds,p.details_json AS forecast_details,proc.process_name,proc.pid
     FROM alerts a JOIN feature_vectors f ON f.id=a.feature_vector_id
     JOIN correlated_events c ON c.id=f.correlated_event_id JOIN network_events n ON n.id=c.network_event_id
+    LEFT JOIN process_events proc ON proc.id=c.process_event_id
     LEFT JOIN forecasts p ON p.id=a.primary_forecast_id AND p.feature_vector_id=f.id
     WHERE json_extract(a.evidence_json,'$[#-1].source')=?
     AND json_extract(a.evidence_json,'$[#-1].state')='active'"""
@@ -68,15 +74,63 @@ def _now() -> int:
     return time.time_ns() // 1_000_000
 
 
-def decide(row: sqlite3.Row, policy: PreventionSettings, now: int) -> Decision:
+def _critical(name: str | None, pid: int | None) -> bool:
+    """Recognize a small conservative set of critical Windows process identities."""
+    base = (name or "").replace("\\","/").rsplit("/",1)[-1].casefold()
+    return pid in (0,4) or base in PROTECTED_PROCESSES
+
+
+def _protected(row: sqlite3.Row, policy: PreventionSettings) -> bool:
+    """Protect essential infrastructure and never interpret mapped IPv6 as a separate peer."""
+    try:
+        peer = ip_address(row["dst_ip"])
+        local = ip_address(row["src_ip"])
+    except ValueError:
+        return True
+    return (peer.version != local.version or peer == local or "%" in str(local)
+            or getattr(peer,"ipv4_mapped",None) is not None or str(peer) in policy.protected_peers
+            or row["dst_port"] in PROTECTED_PORTS or _critical(row["process_name"],row["pid"]))
+
+
+def _shared_service(db: sqlite3.Connection, row: sqlite3.Row, now: int) -> bool:
+    """A hard block spans local ports, including other recent users of the remote service."""
+    matches = db.execute("""SELECT DISTINCT p.process_name,p.pid FROM network_events n
+        JOIN correlated_events c ON c.network_event_id=n.id JOIN process_events p ON p.id=c.process_event_id
+        WHERE n.host_id=? AND n.last_seen_ms BETWEEN ? AND ? AND n.direction='outbound'
+        AND n.dst_ip=? AND n.dst_port=? AND n.protocol=?""",
+        (row["host_id"], now-MAX_AGE_MS, now, row["dst_ip"],row["dst_port"],row["protocol"]))
+    return any(_critical(name,pid) for name,pid in matches)
+
+
+def _corroborates(row: sqlite3.Row, detector: str | None) -> bool:
+    """Only an active, matching primary ten-minute forecast can support soft approval."""
+    if not (row["forecast_kind"] == "horizon_risk" and row["forecast_status"] == "active"
+            and row["is_primary"] == "true" and row["forecast_at"] == row["window_end_ms"]
+            and row["model_version"] == MODEL_VERSION and row["horizon_seconds"] == 600
+            and row["forecast_name"] == detector and isinstance(row["probability"],(int,float))
+            and .85 <= row["probability"] <= 1):
+        return False
+    details = json.loads(row["forecast_details"])
+    signals = details.get("signals")
+    return (detector in POLICIES and details.get("as_of_ms") == row["window_end_ms"]
+            and isinstance(signals,list) and all(isinstance(v,str) and v for v in signals)
+            and classify(detector,row["probability"],signals)[0] == "active")
+
+
+def decide(row: sqlite3.Row, policy: PreventionSettings, now: int, *,
+           db: sqlite3.Connection | None = None) -> Decision:
     """Constrain enforcement to a recent, local, evidence-backed outbound service."""
     evidence = json.loads(row["evidence_json"])
     head = evidence[0]
     at = row["window_end_ms"]
+    protected = _protected(row,policy) or (policy.mode=="hard" and 0<=now-at<MAX_AGE_MS
+                and (db is None or _shared_service(db,row,now)))
     fingerprint = sha256(json.dumps([row["feature_vector_id"], at, row["risk_score"], row["evidence_json"],
         row["primary_forecast_id"], row["forecast_status"], row["probability"], row["is_primary"],
         row["host_id"], row["direction"], row["src_ip"], row["src_port"], row["dst_ip"], row["dst_port"], row["protocol"], policy.mode,
-        policy.require_approval, sorted(policy.auto_approve_peers)]).encode()).hexdigest()
+        policy.require_approval, sorted(policy.auto_approve_peers), sorted(policy.protected_peers),
+        row["forecast_kind"],row["forecast_name"],row["forecast_at"],row["model_version"],
+        row["horizon_seconds"],row["forecast_details"],protected]).encode()).hexdigest()
     action, reason = "observe", "Monitoring policy"
     peer, port, protocol, deadline, auto = "", 0, "", None, False
     local_ip, local_port = "", 0
@@ -88,6 +142,10 @@ def decide(row: sqlite3.Row, policy: PreventionSettings, now: int) -> Decision:
             reason = "Observation outside the response window"
         elif row["host_id"].casefold() != socket.gethostname().casefold():
             reason = "Observation belongs to another host"
+        elif row["direction"] != "outbound":
+            reason = "Inbound and local traffic are observation only"
+        elif protected:
+            reason = "Protected peer, critical service or unsafe address scope"
         elif (row["risk_score"] >= 70 and row["direction"] == "outbound" and row["protocol"] in ("TCP", "UDP")
               and head.get("source") == "netsentry.detect.v1" and head.get("state") == "active"
               and head.get("detector") in ("c2_beaconing", "data_exfiltration", "lateral_movement")
@@ -104,9 +162,7 @@ def decide(row: sqlite3.Row, policy: PreventionSettings, now: int) -> Decision:
                 reason = f"Scored {head['detector']} on observed outbound service"
                 deadline = at + MAX_AGE_MS
                 auto = (action == "restrict_connection" and not policy.require_approval and peer in policy.auto_approve_peers
-                        and row["forecast_kind"] == "horizon_risk" and row["forecast_status"] == "active"
-                        and row["is_primary"] == 1 and row["forecast_at"] == at
-                        and row["forecast_name"] == head["detector"] and row["probability"] >= .85)
+                        and _corroborates(row,head["detector"]))
     return Decision(action, peer, port, protocol, reason, fingerprint, deadline, auto, local_ip, local_port)
 
 
@@ -201,6 +257,48 @@ def audit(path: str | Path, request: int) -> list[dict]:
         return [dict(row) for row in _history(db, request)]
 
 
+_TRANSITIONS = {
+    "pending": {"approved","denied","cancelled"}, "approved": {"applying","cancelled"},
+    "applying": {"applied","apply_failed","reverting"}, "applied": {"reverting"},
+    "apply_failed": {"reverting"}, "reverting": {"rolled_back","rollback_failed"},
+    "rollback_failed": {"reverting"},
+}
+
+
+def _consistent(rows: list[sqlite3.Row]) -> bool:
+    """Validate linkage, scope, approval order, expiry and chronological audit entries."""
+    root = rows[0]
+    if root["action_type"] == "observe":
+        if root["status"] != "observed" or root["expires_at_ms"] is not None:
+            return False
+    elif (root["action_type"] not in ("block","restrict_connection") or root["status"] != "pending"
+          or not root["expires_at_ms"] or not 0 < root["expires_at_ms"]-root["recorded_at_ms"] <= LEASE_MS):
+        return False
+    for i,row in enumerate(rows):
+        details = json.loads(row["details_json"] or "null")
+        if not row["actor"] or not isinstance(details,dict) or details.get("source") != SOURCE:
+            return False
+        if not i:
+            continue
+        parent = rows[i-1]
+        if (row["previous_action_id"] != parent["id"]
+                or row["recorded_at_ms"] < parent["recorded_at_ms"]
+                or row["status"] not in _TRANSITIONS.get(parent["status"],())
+                or any(row[k] != root[k] for k in ("alert_id","action_type","target","expires_at_ms"))
+                or (row["status"] in ("approved","applying","applied")
+                    and row["recorded_at_ms"] >= root["expires_at_ms"])
+                or (row["status"] == "approved" and row["actor"] == "netsentry"
+                    and root["action_type"] != "restrict_connection")):
+            return False
+    return True
+
+
+def _stopped(db: sqlite3.Connection) -> bool:
+    """The stop latch survives worker exits and is independent of YAML reloads."""
+    row = db.execute("SELECT stopped FROM prevention_switch ORDER BY id DESC LIMIT 1").fetchone()
+    return bool(row and row[0])
+
+
 def _append(db: sqlite3.Connection, parent: sqlite3.Row, state: str, actor: str, reason: str) -> None:
     db.execute("""INSERT INTO actions(alert_id,previous_action_id,recorded_at_ms,action_type,target,status,
         actor,expires_at_ms,details_json) VALUES(?,?,?,?,?,?,?,?,?)""",
@@ -209,13 +307,18 @@ def _append(db: sqlite3.Connection, parent: sqlite3.Row, state: str, actor: str,
 
 
 def _current(db: sqlite3.Connection, root: sqlite3.Row, details: dict, policy: PreventionSettings) -> bool:
+    if _stopped(db):
+        return False
     row = db.execute(_INPUT + " AND a.id=?", (RISK_SOURCE, root["alert_id"])).fetchone()
     newest = db.execute("""SELECT MAX(id) FROM actions WHERE alert_id=? AND previous_action_id IS NULL
         AND json_extract(details_json,'$.source')=?""", (root["alert_id"], SOURCE)).fetchone()[0]
     if row is None or newest != root["id"] or _now() >= root["expires_at_ms"]:
         return False
-    d = decide(row, policy, _now())
-    return (d.fingerprint == details["fingerprint"] and d.action == root["action_type"]
+    d = decide(row, policy, _now(),db=db)
+    chain = _history(db,root["id"])
+    automatic = any(r["status"]=="approved" and r["actor"]=="netsentry" for r in chain)
+    return (_consistent(chain) and (not automatic or d.auto)
+            and d.fingerprint == details["fingerprint"] and d.action == root["action_type"]
             and (d.peer, d.port, d.protocol, d.local_ip, d.local_port) ==
             (details["peer"], details["port"], details["protocol"], details["local_ip"], details["local_port"]))
 
@@ -224,9 +327,11 @@ def plan(path: str | Path, policy: PreventionSettings) -> list[int]:
     """Audit monitor decisions and create one request per distinct risk/policy snapshot."""
     requests = []
     with _transaction(path) as db:
+        if _stopped(db):
+            return []
         for row in db.execute(_INPUT + " ORDER BY a.id", (RISK_SOURCE,)):
             now = _now()
-            d = decide(row, policy, now)
+            d = decide(row, policy, now,db=db)
             previous = db.execute("""SELECT id,details_json FROM actions WHERE alert_id=?
                 AND previous_action_id IS NULL AND json_extract(details_json,'$.source')=? ORDER BY id DESC LIMIT 1""",
                 (row["id"], SOURCE)).fetchone()
@@ -285,6 +390,9 @@ def _operate(path: str | Path, request: int, policy: PreventionSettings, *, remo
         if (last["status"] in ("applying", "reverting")
                 and _now() - last["recorded_at_ms"] < OPERATION_STALE_MS):
             return last["status"]
+        if not remove and last["status"] == "applying":
+            # A prior worker may have exited after installation. Recover by removal only.
+            intent, done, remove = "reverting", "rolled_back", True
         if not remove and last["status"] == "approved" and not _current(db, root, details, policy):
             _append(db, last, "cancelled", actor, "Approval scope or expiry changed")
             return "cancelled"
@@ -398,3 +506,49 @@ def reconcile(path: str | Path, policy: PreventionSettings) -> dict[int, str]:
     if failures:
         raise PreventionError(f"Prevention operations failed for request IDs {failures}. Inspect their audit history.")
     return changes
+
+
+def emergency_stop(path: str | Path, policy: PreventionSettings) -> dict:
+    """Commit the stop before cleanup. Retain the latch even if native removal fails."""
+    with _transaction(path) as db:
+        if not _stopped(db):
+            db.execute("INSERT INTO prevention_switch(recorded_at_ms,stopped,actor) VALUES(?,1,'operator')",
+                       (_now(),))
+    changes = reconcile(path,policy)
+    with _transaction(path) as db:
+        return {"stopped":_stopped(db),"transitions":changes,"outstanding":_open_requests(db)}
+
+
+def _open_requests(db: sqlite3.Connection) -> list[int]:
+    """Find unfinished local requests, including uncertain and in-flight native operations."""
+    result = []
+    for root in db.execute("""SELECT * FROM actions WHERE previous_action_id IS NULL
+            AND action_type IN ('block','restrict_connection') AND json_extract(details_json,'$.source')=?""",
+            (SOURCE,)):
+        if json.loads(root["details_json"])["host"].casefold() == socket.gethostname().casefold():
+            rows = _history(db,root["id"])
+            if not _consistent(rows) or rows[-1]["status"] not in ("rolled_back","denied","cancelled"):
+                result.append(root["id"])
+    return result
+
+
+def release_stop(path: str | Path) -> None:
+    """Explicitly release a drained stop. This command never creates or executes a request."""
+    with _transaction(path) as db:
+        if _stopped(db):
+            if _open_requests(db):
+                raise PreventionError("Resolve outstanding controls or audit errors before release.")
+            db.execute("INSERT INTO prevention_switch(recorded_at_ms,stopped,actor) VALUES(?,0,'operator')",
+                       (_now(),))
+
+
+def record_outcome(path: str | Path, request: int, outcome: str) -> None:
+    """Record one explicit operator judgement of a confirmed block or restriction."""
+    with _transaction(path) as db:
+        rows = _history(db,request)
+        if (outcome not in ("false_block","justified") or not _consistent(rows)
+                or not any(row["status"]=="applied" for row in rows)):
+            raise PreventionError("Only a verified application can receive a review.")
+        if not db.execute("INSERT OR IGNORE INTO prevention_reviews VALUES(?,?,?)",
+                          (request,_now(),outcome)).rowcount:
+            raise PreventionError("An outcome is already recorded for this request.")

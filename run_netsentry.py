@@ -130,13 +130,32 @@ def _prevention(args: argparse.Namespace, settings: Settings) -> int:
     path, policy = settings.database.path, settings.prevention
     command, request = args.prevention, args.request_id
     try:
-        if command == "watch":
+        if command == "report":
+            from netsentry.prevention_review import report
+            result = report(settings)
+            print(json.dumps(result,indent=2))
+            return int(result["status"] != "ok")
+        elif command == "emergency-stop":
+            result = prevention.emergency_stop(path,policy)
+            print(json.dumps(result,indent=2))
+            return int(bool(result["outstanding"]) or not result["stopped"])
+        elif command == "release-stop":
+            prevention.release_stop(path)
+            print("Stop released. No control was applied by this command.")
+        elif command in ("false-block","justified"):
+            prevention.record_outcome(path,request,command.replace("-","_"))
+            print("Outcome recorded for request",request)
+        elif command == "watch":
             while True:
                 current = load_settings(args.config)
                 if current.database.path != path:
                     raise prevention.PreventionError("Database path changed. Restart the prevention watcher.")
                 try:
                     ids = prevention.plan(path, current.prevention)
+                except prevention.PreventionError as exc:
+                    logging.error("Prevention planning failed: %s", exc)
+                    ids = []
+                try:
                     changed = prevention.reconcile(path, current.prevention)
                     if ids or changed:
                         print(f"Prevention | decisions={ids} transitions={changed}", flush=True)
@@ -169,7 +188,7 @@ def _prevention(args: argparse.Namespace, settings: Settings) -> int:
             print(prevention.rollback(path, request, policy))
     except KeyboardInterrupt:
         return 0
-    except (prevention.PreventionError, SettingsError) as exc:
+    except (prevention.PreventionError, SettingsError, sqlite3.Error, ValueError, OSError) as exc:
         print(f"Prevention failed: {exc}", file=sys.stderr)
         return 1
     return 0
@@ -193,7 +212,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--forecast-labels", type=Path, help="Annotated recordings JSON (implies --forecast)")
     parser.add_argument("--risk", action="store_true", help="Score existing detection and forecast outputs")
     parser.add_argument("--health", action="store_true", help="Print component heartbeat age and status")
-    parser.add_argument("--prevention", choices=("decide", "watch", "audit", "approve", "deny", "execute", "rollback"))
+    parser.add_argument("--prevention", choices=("decide", "watch", "audit", "approve", "deny", "execute",
+                        "rollback", "report", "emergency-stop", "release-stop", "false-block", "justified"))
     parser.add_argument("--request-id", type=int, help="Root prevention request ID from the audit trail")
     args = parser.parse_args(argv)
     if args.interface:
@@ -215,9 +235,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--collect runs collectors only; remove analysis and prevention options")
     if args.analyze and (args.correlate or args.features or args.detect or args.risk or args.prevention):
         parser.error("--analyze runs its live analysis loops; remove batch and prevention options")
-    needs_id = args.prevention in ("audit", "approve", "deny", "execute", "rollback")
+    needs_id = args.prevention in ("audit", "approve", "deny", "execute", "rollback","false-block","justified")
     if needs_id != (args.request_id is not None) or (args.request_id is not None and args.request_id <= 0):
-        parser.error("Supply a positive --request-id only for audit, approve, deny, execute or rollback")
+        parser.error("Supply a positive --request-id only for per-request prevention commands")
+    if args.prevention in ("emergency-stop","release-stop","report","false-block","justified") and any(
+            (args.capture,args.host,args.interface,args.live,args.correlate,args.features,args.detect,
+             args.forecast,args.forecast_labels,args.risk)):
+        parser.error("Run safety controls and reports separately from capture and analysis")
     return args
 
 
@@ -298,7 +322,12 @@ def main() -> int:
                             datefmt="%H:%M:%S")
         logging.info("Starting mode=%s pid=%d", mode, os.getpid())
         tuning.configure(settings.detection.thresholds)
+        if args.prevention == "report":
+            return _prevention(args,settings)
         initialize_database(settings.database.path)
+        if args.prevention and not any((args.capture,args.host,args.interface,args.live,args.correlate,
+                                       args.features,args.detect,args.forecast,args.forecast_labels,args.risk)):
+            return _prevention(args,settings)
         if args.health:
             print("SQLite | " + " | ".join(f"{k}={v}" for k, v in storage_usage(settings.database.path).items()))
             reports = health_report(settings.database.path)
