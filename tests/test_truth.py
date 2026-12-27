@@ -218,3 +218,25 @@ def test_day_long_session_and_dashboard(setup):
                               default_timeout=40).run()
     assert not app.exception and len(app.dataframe)==3 and app.warning
     assert "preassigned" in app.warning[0].value
+
+
+def test_context_is_causal_and_isolated_from_other_recordings_and_holdout():
+    def row(at,group,part,n):
+        return (at,group,part,n,n,60*n,'{"port_scan":0}')
+    train,val = truth._windows([row(T,1,"train",30),row(T+M,1,"train",2),
+        row(T+2*M,1,"train",2),row(T+3*M,1,"train",30),row(T+4*M,2,"validation",1),
+        row(T+5*M,3,"test",100)],"port_scan")
+    assert [r[1][3] for r in train]==[0,1,2,0]
+    assert len(val)==1 and val[0][1][3]==2
+    assert truth._metrics([0,0,1,1],[0,0,0,0])["fn"]==2
+
+
+def test_curve_preserves_original_and_rejects_high_false_positive_rate(setup):
+    ledger,manifest,folder = setup
+    registry = datasets.location(load_settings())
+    version = datasets.register(registry,"checked",truth.read_sessions(ledger,manifest,folder))["version"]
+    result = truth.curve(registry,version,"port_scan",ledger)
+    point = result["points"][-1]
+    assert point["decision"]=="reject" and not result["holdout_scored"]
+    for stats in (point,point["original"],point["burst_timing"]):
+        assert stats["tp"]+stats["fn"]+stats["fp"]+stats["tn"]==point["validation"]

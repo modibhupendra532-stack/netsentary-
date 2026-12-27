@@ -227,6 +227,38 @@ def check_overlap(db: sqlite3.Connection, report: dict) -> None:
                              "Recording or campaign already registered")
 
 
+def _windows(rows: list, target: str) -> tuple[list,list]:
+    """Use only current and preceding observations in the same recording for each anchor."""
+    from .tuning import current
+
+    train, validation = [], []
+    prior = {}
+    rule = current["port_scan"]
+    for minute,group,part,flows,packets,size,encoded in rows:
+        if part not in ("train","validation"):
+            continue
+        key = (part,group)
+        # Aggregate counts can suggest a burst but cannot establish a scan.
+        burst = flows >= rule["min_ports"] and packets <= flows*rule["max_probe_packets"]
+        age = 0 if burst else 1 if prior.get(key)==minute-MINUTE else 2
+        if burst:
+            prior[key] = minute
+        labels = json.loads(encoded)
+        if target in labels:
+            features = [flows,packets,size,age,int(burst)] if target=="port_scan" else [flows,packets,size]
+            (train if part=="train" else validation).append((group,features,labels[target]))
+    return train,validation
+
+
+def _metrics(actual: list, predicted: list) -> dict:
+    """Report false alerts and missed positives even when the deployment gate rejects a fit."""
+    counts = Counter(zip(actual,predicted))
+    tp,fp,fn,tn = (counts[pair] for pair in ((1,1),(0,1),(1,0),(0,0)))
+    return dict(tp=tp,fp=fp,fn=fn,tn=tn,precision=tp/(tp+fp) if tp+fp else None,
+                recall=tp/(tp+fn),fpr=fp/(tn+fp),f1=2*tp/(2*tp+fp+fn),
+                balanced_accuracy=(tp/(tp+fn)+tn/(tn+fp))/2)
+
+
 def curve(registry: Path, version: str, target: str, ledger: Path) -> dict:
     """Compare chronological training prefixes on validation only, without deploying models."""
     from sklearn.ensemble import RandomForestClassifier
@@ -238,13 +270,7 @@ def curve(registry: Path, version: str, target: str, ledger: Path) -> dict:
     _require(info["task"]=="forecast" and target in info["quality"]["labels"], "Unknown forecast target")
     if info["source"]=="sessions":
         recheck(ledger,[s for s in info["sessions"] if s["outcome"]!="unknown"])
-    train,validation = [],[]
-    for minute,group,part,*data in rows:
-        if part not in ("train","validation"):
-            continue
-        labels = json.loads(data[-1])
-        if target in labels:
-            (train if part=="train" else validation).append((group,data[:-1],labels[target]))
+    train,validation = _windows(rows,target)
     _require(train and validation, "Training and validation recordings required")
     groups = list(dict.fromkeys(r[0] for r in train))
     _require(max(groups)<min(r[0] for r in validation), "Interleaved learning curve groups")
@@ -257,13 +283,21 @@ def curve(registry: Path, version: str, target: str, ledger: Path) -> dict:
         if len({r[2] for r in selected})<2 or len(set(actual))<2:
             point["status"] = "single_class"
             continue
-        model = RandomForestClassifier(n_estimators=64,random_state=42,n_jobs=1,class_weight="balanced")
-        model.fit([r[1] for r in selected],[r[2] for r in selected])
-        predicted = model.predict([r[1] for r in validation])
-        counts = Counter(zip(actual,predicted.tolist()))
-        tp,fp,fn,tn = (counts[pair] for pair in ((1,1),(0,1),(1,0),(0,0)))
-        point.update(status="ok",tp=tp,fp=fp,fn=fn,tn=tn,precision=tp/(tp+fp) if tp+fp else None,
-                     recall=tp/(tp+fn),balanced_accuracy=(tp/(tp+fn)+tn/(tn+fp))/2)
+        def measure(cols: slice, threshold: float, baseline: bool=False) -> dict:
+            model = RandomForestClassifier(n_estimators=64 if baseline else 128,random_state=42,
+                min_samples_leaf=1 if baseline else 4,n_jobs=1,class_weight="balanced")
+            model.fit([r[1][cols] for r in selected],[r[2] for r in selected])
+            features = [r[1][cols] for r in validation]
+            pred = model.predict(features) if baseline else model.predict_proba(features)[:,1]>=threshold
+            return _metrics(actual,pred.tolist())
+        raw = measure(slice(0,3),0.5,True)
+        point.update(status="ok",**raw)
+        if target=="port_scan":
+            candidate = measure(slice(None),0.75)
+            timing = measure(slice(3,4),0.5)
+            point.update(candidate,original=raw,burst_timing=timing,score_cutoff=0.75,
+                         decision="reject" if candidate["fpr"]>0.2 or candidate["balanced_accuracy"]<=
+                         max(raw["balanced_accuracy"],timing["balanced_accuracy"]) else "review_only")
     return dict(version=version,target=target,points=points,holdout_scored=False,
                 scope="historical_only" if info["source"]=="lab" else "validation_only")
 

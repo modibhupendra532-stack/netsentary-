@@ -17,6 +17,14 @@ The diagnostic random forest uses only per-minute flow, packet and byte counts. 
 
 Both points use the same 84 validation windows. Adjacent horizons overlap, so the windows are correlated. High false positives limit the second fit. Neither fit was deployed. The curve skips the test partition and reports a single-class point when a meaningful comparison is unavailable.
 
+### Replay after the false-positive review
+
+The port-scan curve keeps the original three-count fit in `original`. The new candidate adds the age of a compact traffic burst in the current or immediately preceding minute and a burst indicator. The existing port-scan minimum port count and maximum packets per probe provide coarse count thresholds. Aggregate flows cannot identify distinct ports. The model uses 128 trees, minimum leaf size four and an experimental vote cutoff of 0.75. This is an uncalibrated vote. Repeated inspection of validation results informed the design and cutoff.
+
+On the same two-recording fit, false positives dropped from 29 to 22 of 34 negatives, with 46 of 50 positives found versus 48 previously. Balanced accuracy rose from 55.4% to 63.6%. On the one-recording fit false positives increased from 17 to 22 and positives found increased from 27 to 46. The burst-age-only baseline on two recordings found 49 positives with 25 false positives. Its F1 was 0.790 versus the candidate's 0.780. This differs from the separate 300-second event-based benchmark.
+
+The review gate rejects a candidate above 20% false positives or without a balanced-accuracy improvement over both comparisons. This provisional limit is a project decision. A passing curve would still require independent evaluation. Both fits were rejected, no live model was replaced and the held-out partition remained unscored.
+
 ## Why four public replay minutes remain context only
 
 The separate CIC replay marked 20 of 24 attack-labelled minutes directly. Three other minutes had earlier evidence and one acquired context later. Two of 116 benign minutes raised a direct flag. Three more benign minutes were linked only. The comparison below checks how often a simple rule on the remaining flow shapes would encounter benign data.
