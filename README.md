@@ -279,6 +279,8 @@ List endpoints use `limit` (1–200, default 50) and `offset` (default 0). Times
 
 ## Streamlit dashboard
 
+Open **ML Training Center** to check dataset readiness, run bounded development comparisons, inspect confusion matrices, download reports and review model health. Use the [Part 19 operator guide](./docs/PART19_TRAINING_CENTER.md) for session evidence, independent evaluation, explicit approval, deployment and rollback.
+
 From the project directory, start the local dashboard with the same virtual environment as the collectors.
 
 ```powershell

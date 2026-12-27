@@ -735,6 +735,15 @@ def memory_view(settings: Settings) -> None:
             table(item["weekdays"], {"weekday":"Day (Monday = 0)",**fields}, "")
 
 
+def training_view(settings: Settings) -> None:
+    """Open the operator training center from a checkout or container."""
+    project = str(Path(__file__).resolve().parents[2])
+    if project not in sys.path:
+        sys.path.insert(0,project)
+    from training import center_view
+    center_view.render(settings)
+
+
 def dataset_view(settings: Settings) -> None:
     """Show source, quality and split eligibility without reading input files."""
     versions = datasets.catalog(datasets.location(settings))
@@ -832,6 +841,7 @@ PAGES = (
     ("ML Anomalies","anomalies","insights",anomaly_view),
     ("Slow Activity","slow-activity","timeline",slow_view),
     ("Datasets","datasets","dataset",dataset_view),
+    ("ML Training Center","training","model_training",training_view),
     ("System Health","system-health","monitor_heart",health),
 )
 
@@ -840,6 +850,9 @@ def make_page(title: str, slug: str, icon: str, view: Callable[[Settings],None],
     """Register a callable page so deep links and sidebar navigation share the same renderer."""
     def render() -> None:
         st.title("Live overview" if title == "Home" else title)
+        if view is training_view:
+            training_view(settings)
+            return
         seconds = settings.dashboard.refresh_seconds
         live(view, settings, max(30, seconds) if view in (statistical_view, anomaly_view, slow_view, incident_view, actions) else seconds)
         if title == "Home":

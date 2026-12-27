@@ -83,7 +83,8 @@ def test_live_issuance_is_idempotent_without_backdating(local,monkeypatch):
         assert not db.execute("SELECT count(*) FROM actions").fetchone()[0]
 
 
-def test_session_pipeline(local,tmp_path,monkeypatch,capsys):
+@pytest.fixture
+def session_evidence(local,tmp_path,monkeypatch):
     """Known separable metadata fixtures exercise all stages. They are never deployment evidence."""
     plan = dict(schema=1,authorized=True,environment="isolated_lab",host_id="test",sessions=[])
     manifest = tmp_path/"plan.json"
@@ -121,6 +122,11 @@ def test_session_pipeline(local,tmp_path,monkeypatch,capsys):
     registry = datasets.location(load_settings())
     batch = truth.read_sessions(local,manifest,tmp_path)
     dataset = datasets.register(registry,"test-sessions",batch)["version"]
+    return registry,dataset,manifest
+
+
+def test_session_pipeline(local,tmp_path,capsys,session_evidence):
+    registry,dataset,manifest = session_evidence
     args = [dataset,str(manifest),str(tmp_path)]
     assert len(pipeline.examples(local,registry,dataset,manifest,tmp_path,test=False))==80
     assert pipeline.main(["train",*args])==0

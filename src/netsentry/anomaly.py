@@ -153,15 +153,22 @@ def _summary(version: str, model: dict) -> dict:
                 partitions=model["partitions"], results=results)
 
 
-def train(path: Path, *, reference: str | None = None) -> dict:
+def train(path: Path, *, reference: str | None = None, interval: tuple[int,int] | None = None) -> dict:
     """Build an inactive candidate outside the writer lock. The operator controls activation."""
     if not path.is_file():
         raise ValueError("Learning has not started")
     with connect(path, read_only=True) as db:
         db.execute("BEGIN")
+        if interval is not None and (reference is not None or len(interval)!=2
+                or any(type(t) is not int or not 0<=t<2**63 or t%MINUTE for t in interval)
+                or interval[0]>=interval[1]):
+            raise ValueError("Select one chronological training interval or a pinned reference")
+        bounds = interval if interval is not None else (0,2**63-1)
         minutes = _load(db, reference)["minutes"] if reference else [r[0] for r in db.execute(f"""SELECT minute FROM learning_minutes
             JOIN memory_minutes USING(minute) WHERE {learning.TRUSTED} AND status='ok'
-            ORDER BY minute DESC LIMIT ?""", (LIMIT,))][::-1]
+            AND minute>=? AND minute<? ORDER BY minute DESC LIMIT ?""", (*bounds,LIMIT+int(interval is not None)))][::-1]
+        if len(minutes)>LIMIT:
+            raise ValueError("Select at most 1440 trusted minutes")
         if len(minutes) < 80:
             raise ValueError("Need at least 80 trusted minutes")
         fingerprint, rows = _snapshot(db, minutes)
