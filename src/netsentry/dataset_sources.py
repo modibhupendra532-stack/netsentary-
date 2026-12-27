@@ -4,6 +4,7 @@ import csv
 import hashlib
 import json
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -182,7 +183,8 @@ def _session(name: str, stamp: int) -> int:
 
 
 def _cic(path: Path, contacts: dict[int, activity.Contacts] | None = None,
-         evaluation_pairs: dict | None = None) -> Batch:
+         evaluation_pairs: dict | None = None, *,
+         on_flow: Callable[[int, tuple], None] | None = None) -> Batch:
     """Validate the Part 6 normalized CSV and aggregate activity at flow completion."""
     batch = Batch("cicids2017", digest(path), [])
     minutes = {}
@@ -224,6 +226,9 @@ def _cic(path: Path, contacts: dict[int, activity.Contacts] | None = None,
                 continue
             signatures[signature] = label
             minute = _time(stamp+duration//1000)
+            if on_flow is not None:
+                # Only validated, deduplicated metadata. Never expose the target to a predictor.
+                on_flow(minute, tuple(row[:11]))
             if contacts is not None:
                 if minute not in contacts:
                     contacts[minute] = activity.Contacts()

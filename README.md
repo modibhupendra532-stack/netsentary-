@@ -301,6 +301,10 @@ Learning reports a stale sample after 30 seconds. A healthy sample also requires
 
 Coverage uses observed milliseconds in the 24 hours ending at the last UTC minute boundary. Complete minutes require successful analysis, full observation and no quality issue. The recent gap list is independent of this window. A current interruption can appear as stale until the next session records the restart gap. The dashboard shows local warnings while open. This check installs no service or automatic login task and sends no external notifications.
 
+### Part 22 · Research evaluation
+
+Use the [evaluation guide](./docs/PART22_EVALUATION.md) to compare detection methods on the same minutes, check warning calibration and lead time, audit prevention outcomes and benchmark the local pipeline. The command `python -m training.research run --help` lists required source files and registered versions. Each run writes an aggregate HTML report, JSON measurements and checksums under `data/reports/`. The lab forecast test split stays reserved.
+
 ## Passive learning on the monitored laptop
 
 Choose a single adapter under `learning.interface` in `config/settings.yaml` (default `Wi-Fi`). With the virtual environment active, run `python scripts/learn.py start`. In a second terminal use `python scripts/learn.py status` or `python scripts/learn.py pause`. To continue after a pause or restart, run `python scripts/learn.py resume`. No login task is installed.
