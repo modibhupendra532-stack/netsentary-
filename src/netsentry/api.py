@@ -270,6 +270,15 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
             latest = db.execute("SELECT MAX(last_seen_ms) FROM network_events").fetchone()[0]
         return Health(status="ok", app_name=settings.app.name, environment=settings.app.environment, latest_flow_ms=latest)
 
+    @api.get("/api/indicators")
+    def review_indicators() -> dict:
+        """Return local review prompts and their visibility limits under the standard grant."""
+        from . import indicators
+        try:
+            return indicators.report(path)
+        except (ValueError, KeyError, OSError, TypeError) as exc:
+            raise HTTPException(status_code=503, detail="Indicator ledger unavailable") from exc
+
     @api.get("/api/connections")
     def connections(limit: Limit = 50, offset: Offset = 0) -> list[Connection]:
         """List observed sessions in order of most recent activity."""

@@ -305,6 +305,10 @@ Coverage uses observed milliseconds in the 24 hours ending at the last UTC minut
 
 Use the [evaluation guide](./docs/PART22_EVALUATION.md) to compare detection methods on the same minutes, check warning calibration and lead time, audit prevention outcomes and benchmark the local pipeline. The command `python -m training.research run --help` lists required source files and registered versions. Each run writes an aggregate HTML report, JSON measurements and checksums under `data/reports/`. The lab forecast test split stays reserved.
 
+### Part 23 · Additional attack indicators
+
+Open **Endpoint → Additional attack indicators** or run `python scripts/indicators.py status`. The current-session supervisor checks twelve metadata patterns every 30 seconds while monitoring is running. These prompts are for review only. The [indicator guide](./docs/PART23_INDICATORS.md) explains which evidence each check needs, visibility gaps and common benign explanations.
+
 ## Passive learning on the monitored laptop
 
 Choose a single adapter under `learning.interface` in `config/settings.yaml` (default `Wi-Fi`). With the virtual environment active, run `python scripts/learn.py start`. In a second terminal use `python scripts/learn.py status` or `python scripts/learn.py pause`. To continue after a pause or restart, run `python scripts/learn.py resume`. No login task is installed.

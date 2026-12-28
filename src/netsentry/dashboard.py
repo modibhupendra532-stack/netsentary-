@@ -590,9 +590,40 @@ def learning_view(settings: Settings) -> None:
           "No application activity yet.")
 
 
+def indicator_view(settings: Settings) -> None:
+    """Show local prompts even if the Windows observer has not started."""
+    from netsentry import indicator_rules, indicators
+
+    st.subheader("Additional attack indicators")
+    try:
+        review = indicators.report(settings.database.path)
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        st.warning("Indicator evidence unavailable.")
+        return
+    if review["status"] == "not_started":
+        st.caption("Waiting for a passive review. Start the current-session supervisor or run python scripts/indicators.py once.")
+        return
+    if review["status"] != "current":
+        st.warning("Indicator review is stale. These findings are historical.")
+    source = review["coverage"]
+    st.caption(f"Last review · {utc(review['last_ms'])} UTC  |  "
+               f"Scored minutes · {source.get('scored_minutes', 0)} of the last 10. "
+               "Review prompts never block traffic. Missing coverage can hide activity.")
+    limited = [f"{k} ({v})" for k, v in {**{key: source.get(key) for key in ('host','network','route','arp')},
+               **source.get("channels", {})}.items() if v != "ok"]
+    if limited:
+        st.warning("Limited inputs · "+", ".join(limited))
+    table(review["recent"], {"at_ms":"Time (UTC)", "label":"Review", "reason":"Signal",
+          "observations":"Count", "confidence":"Confidence"}, "No retained review prompts.")
+    with st.expander("What the 12 checks cover"):
+        table([dict(code=k,label=v) for k,v in indicator_rules.CATEGORIES.items()],
+              {"code":"Category","label":"Observed pattern"}, "")
+
+
 def endpoint_view(settings: Settings) -> None:
     """Display channel visibility before interpreting missing evidence."""
     result = endpoint.report(endpoint.location(settings))
+    indicator_view(settings)
     if result["status"] == "not_started":
         st.info("The local endpoint observer has not started.")
         st.code("python scripts/endpoint.py start")

@@ -14,7 +14,7 @@ import time
 
 import psutil
 
-from . import audit_guard, endpoint, learning, recovery
+from . import audit_guard, endpoint, indicators, learning, recovery
 from .database import connect
 from .settings import Settings
 
@@ -175,6 +175,7 @@ def run(cfg: Settings, config: Path, event: Event | None = None) -> None:
     children = {}
     detail = {}
     next_check = 0.
+    next_review = 0.
     try:
         while not stopping.is_set():
             if not _record(path,detail):
@@ -190,6 +191,18 @@ def run(cfg: Settings, config: Path, event: Event | None = None) -> None:
                     detail[name] = state
                 except (ValueError,OSError,sqlite3.Error,psutil.Error):
                     detail[name] = "unavailable"
+            if time.monotonic() >= next_review:
+                next_review = time.monotonic()+30
+                if "running" in (detail.get("endpoint"), detail.get("learning")):
+                    try:
+                        coverage = indicators.collect(cfg)
+                        detail["indicators"] = ("running" if coverage["network"] == coverage["host"] == "ok"
+                                                else "partial")
+                    except (ValueError, OSError, sqlite3.Error, TypeError, KeyError) as exc:
+                        LOG.warning("Review poll unavailable (%s)", type(exc).__name__)
+                        detail["indicators"] = "unavailable"
+                else:
+                    detail["indicators"] = "idle"
             if "backup" in children:
                 code = children["backup"].poll()
                 if code is not None:

@@ -19,7 +19,8 @@ CHANNELS = {
                 "Microsoft-Windows-TerminalServices-LocalSessionManager",
                 {21:"session_logon",23:"session_logoff",24:"session_disconnect",25:"session_reconnect"}),
     "defender": ("Microsoft-Windows-Windows Defender/Operational","Microsoft-Windows-Windows Defender",
-                 {1116:"threat_detected",1117:"threat_action",5001:"protection_disabled",
+                 {1116:"threat_detected",1117:"threat_action",1121:"attack_surface_block",
+                  1123:"controlled_folder_block",5001:"protection_disabled",
                   5007:"protection_setting"}),
     "sysmon": ("Microsoft-Windows-Sysmon/Operational","Microsoft-Windows-Sysmon", {
         1:"process_start",3:"network_connect",6:"driver_load",11:"file_create",
