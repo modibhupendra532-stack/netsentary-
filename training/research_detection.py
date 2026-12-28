@@ -8,6 +8,7 @@ from netsentry import activity, anomaly, dataset_sources, detect, tuning
 from netsentry.settings import Settings
 
 from .center import _dataset
+from .contact_review import Bucket, Review
 from .research_metrics import binary
 
 
@@ -83,7 +84,14 @@ def evaluate(cfg: Settings, version: str, path: Path) -> dict:
     test = [r for r in rows if r[2] == "test"]
     rules = MinuteRules({r[0] for r in test})
     contacts, labelled = {}, {}
-    batch = dataset_sources._cic(path, contacts, labelled, on_flow=rules.observe)
+    buckets = {r[0]: Bucket() for r in rows if r[2] in ("validation", "test")}
+
+    def observe(at: int, fields: tuple) -> None:
+        rules.observe(at, fields)
+        if at in buckets:
+            buckets[at].observe(fields)
+
+    batch = dataset_sources._cic(path, contacts, labelled, on_flow=observe)
     if batch.fingerprint != info["source_sha256"]:
         raise ValueError("CSV differs from the registered source")
     train, calibration = ([(r[0], r[3:6]) for r in rows if r[2] == part and json.loads(r[-1])["benign"]]
@@ -97,6 +105,8 @@ def evaluate(cfg: Settings, version: str, path: Path) -> dict:
     history = activity.PairHistory()
     predicted = defaultdict(list)
     relations = defaultdict(lambda: defaultdict(set))
+    review = Review()
+    extra = []
     for at, session, _, flows, packets, size, _ in test:
         values = anomaly._values((flows, packets, size), 3)
         high = max((x-c)/s for x, c, s in zip(values, forest["center"], forest["scale"])) >= 2.5
@@ -105,6 +115,10 @@ def evaluate(cfg: Settings, version: str, path: Path) -> dict:
         for pair, minute, anchor, relation in history.step(at, session, contacts[at], limits):
             relations[minute][relation].add(pair)
         followup = bool(relations[at]["followup"])
+        adjusted, first = review.step(at, session, buckets.pop(at), limits, high and raw)
+        predicted["Directional context"].append(adjusted)
+        predicted["Including review prompts"].append(adjusted or first)
+        extra.append(first and not adjusted)
         predicted["Rules only"].append(at in rule_hits)
         predicted["Isolation Forest"].append(raw)
         predicted["Context model"].append(direct)
@@ -120,7 +134,16 @@ def evaluate(cfg: Settings, version: str, path: Path) -> dict:
             key = next((k for k in ("direct", "followup", "prior")
                         if relations[at][k] & labelled[at]), "unlinked")
             matched[key] += 1
+    # An additional sanity check only. Validation was already used for calibration.
+    review = Review()
+    prompt_check, labels = [], []
+    for at, session, split, *_, encoded in rows:
+        if split == "validation":
+            _, first = review.step(at, session, buckets.pop(at), limits, False)
+            prompt_check.append(first)
+            labels.append(1-json.loads(encoded)["benign"])
     return dict(version=version, source_sha256=batch.fingerprint, split="test",
+                review_only=binary(actual, extra), validation_prompts=binary(labels, prompt_check),
                 training=len(train), calibration=len(calibration), threshold=forest["threshold"],
                 models={k: binary(actual, v) for k, v in predicted.items()}, labelled_pair_minutes=matched,
                 by_label={key: sum(json.loads(r[-1])[key] for r in test)

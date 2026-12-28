@@ -61,6 +61,12 @@ The raw forest Brier score was 0.2225 and the burst-age control scored 0.2157. L
 
 The short callback trials stored all 160,000 packets. The 60-second extension stored all 600,000 at an offered rate of 10,000 per second. The synthetic analysis fixture crossed the rule threshold after 550 ms of event time at packet 14 including background. These measurements describe the offline path on one machine.
 
+## Directional replay review
+
+The December 28 revision preserves the original rows for comparison. Two apparent bursts were short exporter fragments accompanying a larger transfer on the same TCP tuple, and service replies to many client ports. One extra follow-up was a short service response without data. The added comparison filters probable response fragments and empty, SYN-free short fragments with a substantial same-minute transfer. A low source port alone does not establish a reply. This heuristic can discard legitimate evidence on a reused socket. It applies only to the CIC adapter because its byte fields differ from Windows wire bytes.
+
+Directional context flagged 23/24 positive and 0/116 benign minutes. A new review prompt covers the remaining minute. It requires a previously unseen directed pair in continuous coverage, a stalled inbound connection to a system port and a short, empty exact reverse exchange in the same completed minute. A service outage can look identical. The prompt by itself also appeared in one positive and zero of 78 benign validation minutes. Validation informed calibration. Neither split establishes independent performance. The prompt never initiates an automatic action. Later pair evidence stays retrospective.
+
 ## Evidence still needed
 
 Use a new labelled collection with disjoint campaign groups and frozen thresholds to estimate field performance. The earlier lab test split remains unscored. For independent session models follow the existing training and approval workflow. Native firewall checks, administrative log access, physical Ethernet and comparisons to external sensors remain separate from this read-only study.

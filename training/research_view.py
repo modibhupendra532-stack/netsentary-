@@ -72,7 +72,11 @@ def render(report: dict) -> str:
 <section><h2>01 &nbsp; Detection by minute</h2>
 <p>CIC-IDS2017 · previously inspected test split. Each minute counts once, even when several flows trigger.
 The rule comparison uses a subset of TCP and UDP rules. ACK and reply evidence are incomplete.</p>""",
-        models(d["models"]), "<p>Minute labels · "+ " · ".join(f"{escape(k)} {v}" for k,v in d["by_label"].items())+"</p>",
+        models(d["models"]),
+        (f"<p>Directional review adds {d['review_only']['tp']} positive and {d['review_only']['fp']} benign "
+         "minutes for inspection only. A stalled first contact cannot establish a scan. "
+         "The reviewed examples informed this CSV-specific change.</p>" if "review_only" in d else ""),
+        "<p>Minute labels · "+ " · ".join(f"{escape(k)} {v}" for k,v in d["by_label"].items())+"</p>",
         "<p>Labelled pair matches · "+" · ".join(f"{escape(k)} {v}" for k,v in d["labelled_pair_minutes"].items())+
         ". Prior links require later evidence and receive no real-time credit.</p></section>",
         f"""<section><h2>02 &nbsp; Port-scan forecast</h2>
