@@ -809,6 +809,60 @@ def slow_view(settings: Settings) -> None:
         table(rows[index]["timeline"], {"hour_ms":"Hour (UTC)", "observations":"Observations"}, "")
 
 
+def fleet_view(settings: Settings) -> None:
+    """Show observation freshness, coverage and the evidence behind shared activity."""
+    from netsentry import fleet_analysis
+    view = fleet_analysis.report(settings.database.path)
+    st.caption(f"Last hour · Local sync {view['worker']} · Indicator feed {view['intelligence']}")
+    if view["status"] == "not_started":
+        st.info("Start local sync with python scripts/fleet.py watch during monitoring.")
+        return
+    if view["status"] != "multi_endpoint":
+        st.info("Cross-device review needs observations from at least two enabled devices.")
+    if view["analysis_limited"]:
+        st.warning("Contact review reached its display or processing limit. Narrow the window in the CLI.")
+    st.subheader("Reporting devices")
+    table(view["nodes"],{"node":"Device ID","local":"Local","system":"OS","source":"Source",
+          "state":"State","latest_ms":"Last minute (UTC)","minutes":"Minutes","packets":"Packets",
+          "sent":"Bytes sent","received":"Bytes received","baseline_minutes":"Scored minutes",
+          "upload_surges":"Upload surges","contacts":"Indicator hits","linked":"Same-flow alerts"},
+          "No enrolled devices.")
+    st.caption("Indicator coverage in device minutes · " +
+               (" · ".join(f"{k} {v}" for k,v in view["coverage"].items()) or "No recent observations"))
+    st.subheader("Shared contacts")
+    st.caption("Same indicator within 15 minutes. Only same-flow alerts corroborate a contact. "
+               "Stages show timing alone. All signals require review.")
+    table(view["shared_contacts"],{"minute_ms":"Latest (UTC)","first_ms":"First (UTC)",
+          "reference":"Indicator reference","nodes":"Devices","linked_nodes":"Same-flow alerts",
+          "coincident_stages":"Stages in these minutes"},"No shared evidence in this window.")
+    st.subheader("Simultaneous upload surges")
+    st.caption(f"{view['comparable_minutes']} comparable minutes · Requires 30 prior consecutive "
+               "minutes per device and matching source types.")
+    table(view["coordinated_uploads"],{"minute_ms":"Minute (UTC)","source":"Source","nodes":"Devices",
+          "eligible":"Eligible peers"},"No simultaneous surges observed.")
+    with st.expander("Recent management activity"):
+        table(view["audit"],{"at_ms":"Time (UTC)","action":"Action","node":"Device ID","added":"New minutes"},
+              "No recent changes.")
+
+
+def score_view(settings: Settings, minute: int) -> None:
+    """Keep forest contributions separate from the contact override."""
+    from netsentry import explain
+    item = explain.network(learning.location(settings),minute)
+    if item["status"] != "ok":
+        st.caption("No eligible network explanation at this minute.")
+        return
+    st.subheader("Network score explanation")
+    st.caption(f"Training median score {item['baseline']:.5f} · Forest score {item['score']:.5f} "
+               f"· Threshold {item['threshold']:.5f} · Decision basis {item['basis']}")
+    st.caption("Positive contributions raise the forest score. Each replacement uses its training median. "
+               "Contact evidence is assessed separately.")
+    table(item["features"],{"metric":"Metric","value":"Observed","reference":"Training median",
+          "contribution":"Score contribution","score_without":"Score after replacement"},"")
+    if item["contact_evidence"]:
+        st.json(item["contact_evidence"])
+
+
 def anomaly_view(settings: Settings) -> None:
     """Show isolated anomaly scores with explicit coverage and holdout support."""
     result = anomaly.report(learning.location(settings))
@@ -841,6 +895,7 @@ def anomaly_view(settings: Settings) -> None:
     table([dict(row, detail=explain(row), method=row.get("basis", "unavailable")) for row in result["current"]],
           {"scope":"Scope","subject":"Identity","status":"Result","score":"Score","threshold":"Threshold",
            "method":"Method","diagnostic":"Diagnostic only","detail":"Largest deviations"}, "No current observations.")
+    score_view(settings,result["minute"])
     st.subheader("Reviewed normal holdout")
     table([dict(scope=k, **v) for k,v in result["quality"].items()],
           {"scope":"Scope","identities":"Models","diagnostic":"Diagnostic only",
@@ -1174,6 +1229,7 @@ PAGES = (
     ("Flows","flows","swap_horiz",flows),
     ("Historical Activity","history","bar_chart",history),
     ("System Health","system-health","monitor_heart",health),
+    ("Fleet","fleet","hub",fleet_view),
     ("Alerts","alerts","notifications_active",alerts),
     ("Incidents","incidents","account_tree",incident_view),
     ("Forecasts","forecasts","timeline",forecasts),
@@ -1210,7 +1266,8 @@ def make_page(title: str, slug: str, icon: str, view: Callable[[Settings],None],
             return
         seconds = settings.dashboard.refresh_seconds
         live(view, settings, max(30, seconds) if view in (
-            statistical_view, anomaly_view, slow_view, incident_view, actions, history, processes, flows) else seconds)
+            statistical_view, anomaly_view, slow_view, incident_view, actions, history, processes,
+            flows, fleet_view) else seconds)
         if title == "Home":
             live(latest_flows, settings, 2)
     return st.Page(render,title=title,icon=f":material/{icon}:",url_path=slug,default=title=="Home")

@@ -270,6 +270,27 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
             latest = db.execute("SELECT MAX(last_seen_ms) FROM network_events").fetchone()[0]
         return Health(status="ok", app_name=settings.app.name, environment=settings.app.environment, latest_flow_ms=latest)
 
+    @api.get("/api/fleet")
+    def fleet_status(minutes: Annotated[int, Query(ge=1, le=180)] = 60) -> dict:
+        """Review endpoint coverage and time-bounded, cross-device evidence."""
+        from . import fleet_analysis
+        try:
+            return fleet_analysis.report(path,minutes)
+        except (ValueError, KeyError, OSError, TypeError) as exc:
+            raise HTTPException(status_code=503, detail="Fleet evidence unavailable") from exc
+
+    @api.get("/api/explanations/network")
+    def network_explanation(minute: Annotated[int | None, Query(ge=0, le=2**53-1,
+                                                               multiple_of=60000)] = None) -> dict:
+        """Decompose one eligible network anomaly score under the current grant."""
+        from dataclasses import replace
+        from . import explain, learning
+        cfg = replace(settings,database=replace(settings.database,path=path))
+        try:
+            return explain.network(learning.location(cfg),minute)
+        except (ValueError, KeyError, OSError, TypeError, OverflowError) as exc:
+            raise HTTPException(status_code=503, detail="Explanation unavailable") from exc
+
     @api.get("/api/inspection")
     def inspection_status() -> dict:
         """Get the passive inspector's aggregate counters under the standard grant."""

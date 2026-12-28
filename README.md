@@ -313,11 +313,15 @@ Open **Endpoint → Additional attack indicators** or run `python scripts/indica
 
 Open **Endpoint → Network inspection** for live protocol counts, port hints, sequence coverage, inspection drops and signature previews. With passive monitoring running, `python scripts/inspect_network.py watch` attaches an independent metadata inspector for the current session. Use `python scripts/inspect_network.py stored` to analyze existing Learning records. See the [inspection guide](./docs/PART24_INSPECTION.md) for the rule format, trusted releases, verification results and privacy boundaries.
 
+### Part 25 · Fleet research and network score explanations
+
+Open **Fleet** to check device freshness, indicator coverage, shared contacts and simultaneous upload changes. With the local supervisor running, use `python scripts/fleet.py watch` for current-session sync. **ML Anomalies → Network score explanation** shows how each activity count changes the forest score. The [fleet guide](./docs/PART25_RESEARCH.md) covers offline enrollment, counter-only adapters, trust checks, performance measurements and the remaining field tests.
+
 ## Passive learning on the monitored laptop
 
 Choose a single adapter under `learning.interface` in `config/settings.yaml` (default `Wi-Fi`). With the virtual environment active, run `python scripts/learn.py start`. In a second terminal use `python scripts/learn.py status` or `python scripts/learn.py pause`. To continue after a pause or restart, run `python scripts/learn.py resume`. No login task is installed.
 
-The Learning page reads its own database beside the configured database, under `learning/learning.db`. Only independently reviewed, complete, unflagged minutes with traffic qualify for export. See [Part 7 learning and false-alarm checks](./docs/PART7_LEARNING.md) for review commands, scope and measured limitations.
+The Learning page reads its own database beside the configured database, under `learning/learning.db`. Only independently reviewed, complete, unflagged minutes with traffic qualify for normal training export. See [Part 7 learning and false-alarm checks](./docs/PART7_LEARNING.md) for review commands, scope and measured limitations.
 
 ## Unified Dataset Manager
 
