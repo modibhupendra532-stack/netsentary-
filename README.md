@@ -309,6 +309,10 @@ Use the [evaluation guide](./docs/PART22_EVALUATION.md) to compare detection met
 
 Open **Endpoint → Additional attack indicators** or run `python scripts/indicators.py status`. The current-session supervisor checks twelve metadata patterns every 30 seconds while monitoring is running. These prompts are for review only. The [indicator guide](./docs/PART23_INDICATORS.md) explains which evidence each check needs, visibility gaps and common benign explanations.
 
+### Part 24 · Network inspection
+
+Open **Endpoint → Network inspection** for live protocol counts, port hints, sequence coverage, inspection drops and signature previews. With passive monitoring running, `python scripts/inspect_network.py watch` attaches an independent metadata inspector for the current session. Use `python scripts/inspect_network.py stored` to analyze existing Learning records. See the [inspection guide](./docs/PART24_INSPECTION.md) for the rule format, trusted releases, verification results and privacy boundaries.
+
 ## Passive learning on the monitored laptop
 
 Choose a single adapter under `learning.interface` in `config/settings.yaml` (default `Wi-Fi`). With the virtual environment active, run `python scripts/learn.py start`. In a second terminal use `python scripts/learn.py status` or `python scripts/learn.py pause`. To continue after a pause or restart, run `python scripts/learn.py resume`. No login task is installed.

@@ -590,6 +590,43 @@ def learning_view(settings: Settings) -> None:
           "No application activity yet.")
 
 
+def inspection_view(settings: Settings) -> None:
+    """Distinguish application header evidence from service-port estimates."""
+    from netsentry import inspection_runtime, inspection_signatures
+
+    st.subheader("Network inspection")
+    try:
+        item = inspection_runtime.status(settings.database.path)
+        bundle = inspection_signatures.active(settings.database.path)
+    except (ValueError, OSError, KeyError, TypeError, sqlite3.Error):
+        st.warning("Inspection evidence or signature verification unavailable.")
+        return
+    st.caption(f"Monitor only · {item['state']} · selected release {bundle.version} · {bundle.count} signatures")
+    if not item.get("report"):
+        st.caption("Run python scripts/inspect_network.py watch during the current monitoring session.")
+        return
+    report = item["report"]
+    if item["state"] != "running":
+        st.warning("The inspector is inactive. These counters are historical.")
+    if report["digest"] != bundle.digest:
+        st.warning("Counters belong to an earlier signature release.")
+    st.caption(f"Last sample · {utc(item['at_ms'])} UTC · counters since worker start or rule reload. "
+               "A would-block decision is a preview. No traffic was blocked.")
+    a,b,c,d = st.columns(4)
+    a.metric("Inspected frames",report["counts"].get("frames",0))
+    b.metric("Header matches",sum(report["protocols"].values()))
+    c.metric("Would block",report["decisions"].get("would_block",0))
+    d.metric("Inspector drops",report["driver_drops"] if report["driver_drops"] is not None else "Unknown")
+    protocols = sorted(report["protocols"].keys() | report["hints"].keys())
+    table([dict(protocol=k,confirmed=report["protocols"].get(k,0),hint=report["hints"].get(k,0))
+           for k in protocols], {"protocol":"Protocol","confirmed":"Header matches","hint":"Port hints only"},
+          "No protocol evidence yet.")
+    with st.expander("Signature hits and stream coverage"):
+        table([dict(name=k,n=v) for k,v in report["hits"].items()], {"name":"Signature","n":"Hits"},
+              "No signature matches.")
+        st.json({key:report[key] for key in ("metadata","counts","reassembly","decisions")})
+
+
 def indicator_view(settings: Settings) -> None:
     """Show local prompts even if the Windows observer has not started."""
     from netsentry import indicator_rules, indicators
@@ -624,6 +661,7 @@ def endpoint_view(settings: Settings) -> None:
     """Display channel visibility before interpreting missing evidence."""
     result = endpoint.report(endpoint.location(settings))
     indicator_view(settings)
+    inspection_view(settings)
     if result["status"] == "not_started":
         st.info("The local endpoint observer has not started.")
         st.code("python scripts/endpoint.py start")

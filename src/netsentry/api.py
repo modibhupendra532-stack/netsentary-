@@ -270,6 +270,16 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
             latest = db.execute("SELECT MAX(last_seen_ms) FROM network_events").fetchone()[0]
         return Health(status="ok", app_name=settings.app.name, environment=settings.app.environment, latest_flow_ms=latest)
 
+    @api.get("/api/inspection")
+    def inspection_status() -> dict:
+        """Get the passive inspector's aggregate counters under the standard grant."""
+        from . import inspection_runtime, inspection_signatures
+        try:
+            bundle = inspection_signatures.active(path)
+            return dict(selected_version=bundle.version, **inspection_runtime.status(path))
+        except (ValueError, KeyError, OSError, TypeError) as exc:
+            raise HTTPException(status_code=503, detail="Inspection evidence unavailable") from exc
+
     @api.get("/api/indicators")
     def review_indicators() -> dict:
         """Return local review prompts and their visibility limits under the standard grant."""
