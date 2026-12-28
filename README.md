@@ -317,6 +317,12 @@ Open **Endpoint → Network inspection** for live protocol counts, port hints, s
 
 Open **Fleet** to check device freshness, indicator coverage, shared contacts and simultaneous upload changes. With the local supervisor running, use `python scripts/fleet.py watch` for current-session sync. **ML Anomalies → Network score explanation** shows how each activity count changes the forest score. The [fleet guide](./docs/PART25_RESEARCH.md) covers offline enrollment, counter-only adapters, trust checks, performance measurements and the remaining field tests.
 
+### Part 26 · Final report and viva
+
+Read the [20-page project report](./docs/NetSentry-Report.pdf), review the [editable text and diagrams](./docs/PART26_SUBMISSION.md) or rehearse with the [Hinglish viva guide](./docs/PART26_VIVA.md). The report distinguishes development replay, owner-reviewed normal activity and isolated capacity tests. Its installation and operator guides start on page 17.
+
+The [research manuscript draft](./docs/PART26_PAPER.md) examines the tradeoff between forecast confirmation and recall on one historical recording group.
+
 ## Passive learning on the monitored laptop
 
 Choose a single adapter under `learning.interface` in `config/settings.yaml` (default `Wi-Fi`). With the virtual environment active, run `python scripts/learn.py start`. In a second terminal use `python scripts/learn.py status` or `python scripts/learn.py pause`. To continue after a pause or restart, run `python scripts/learn.py resume`. No login task is installed.
