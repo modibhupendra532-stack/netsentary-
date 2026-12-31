@@ -23,7 +23,9 @@ def root(tmp_path, monkeypatch):
         pytest.fail("Offline preparation attempted network access")
 
     monkeypatch.setattr(cli, "ROOT", tmp_path)
-    for name in ("socket", "create_connection", "getaddrinfo", "gethostbyname"):
+    # SSL imports subclass socket.socket even during purely local sklearn imports.
+    monkeypatch.setattr(socket.socket, "__init__", forbidden)
+    for name in ("create_connection", "getaddrinfo", "gethostbyname"):
         monkeypatch.setattr(socket, name, forbidden)
     return tmp_path
 
@@ -110,15 +112,15 @@ def test_scenario_truth(root, scenario, split, seed):
             e["start_ms"] for e in events if e["risk"] == "brute_force")
     if scenario == "gradual_upload":
         assert end - start == 7 * 1440 * demo.MINUTE
-        volumes = [r.byte_count for r in rows if r.peer == 23]
+        volumes = [r.byte_count for r in rows if r.application == 3]
         assert len(set(volumes)) == (1 if split == "train" else 7)
     elif scenario == "scan":
         assert len(events) == 1 if split == "train" else 2 <= len(events) <= 4
     elif scenario in ("backup", "download"):
-        transfers = sum(r.peer == 22 for r in rows)
+        transfers = sum(r.application == 3 for r in rows)
         assert transfers == 1 if split == "train" else 2 <= transfers <= 5
     elif scenario == "beaconing":
-        times = [r.first_seen_ms for r in rows if r.peer == 24]
+        times = [r.first_seen_ms for r in rows if r.application == 4]
         assert (len({b-a for a, b in zip(times, times[1:])}) == 1) == (split == "train")
 
 
@@ -211,3 +213,141 @@ def test_staged_metadata_only(root, source, label, capsys, caplog):
     else:
         (folder / "flows.csv").write_text("unexpected column")
     assert cli.main(args) == 1
+
+
+def test_staging_projects_only_verified_non_test_rows(root, monkeypatch):
+    """Fabricate a four-session snapshot with forbidden metadata and a reserved tail."""
+    from netsentry import datasets, dataset_sources, demo_run
+    original = root / "archive"
+    original.mkdir()
+    monkeypatch.setattr(cli, "LAB", original)
+    copy = original / "telemetry-copy.db"
+    labels = original / "recordings.json"
+    records = []
+    db = sqlite3.connect(copy)
+    db.execute("""CREATE TABLE network_events(id INTEGER PRIMARY KEY,host_id,interface,first_seen_ms,
+        last_seen_ms,src_ip,dst_ip,src_port,dst_port,protocol,direction,packet_count,byte_count,
+        tcp_flags,syn_count,process_name,username,dns_query,executable_path)""")
+    sensitive = ("fixture-host", "fixture-interface", "192.0.2.7", "192.0.2.9", "private-name",
+                 "private-user", "private-domain", "private-path")
+    for i in range(4):
+        start = 1_577_836_800_000 + 60 * i * demo.MINUTE
+        records.append(dict(host_id=sensitive[0], start_ms=start, end_ms=start+20*demo.MINUTE,
+                            observed_risks=["port_scan"], events=[dict(at_ms=start+5, risk="port_scan")]))
+        db.execute("""INSERT INTO network_events VALUES(NULL,?,?,?,?,?,?,5000,80,'TCP','inbound',
+                    1,64,2,1,?,?,?,?)""", (*sensitive[:2], start, start, *sensitive[2:]))
+    db.commit()
+    db.close()
+    labels.write_text(json.dumps({"recordings": records}))
+    version = datasets.prepare(dataset_sources.read("lab", copy, labels=labels))[0]["version"]
+    before = copy.read_bytes()
+    real_read = dataset_sources.read
+
+    def isolated_read(source, path, **kwargs):
+        assert path != copy and kwargs["labels"] != labels
+        return real_read(source, path, **kwargs)
+
+    monkeypatch.setattr(dataset_sources, "read", isolated_read)
+    with pytest.raises(ValueError, match="Unregistered"):
+        cli.stage_replay("lab")
+    monkeypatch.setitem(cli.VERSIONS, "lab", version)
+    assert cli.stage_replay("lab") == 3
+    assert copy.read_bytes() == before
+    output = root / ".demo/lab"
+    assert {f.name for f in output.iterdir()} == {"recordings.json", "metadata.sqlite"}
+    raw = b"".join(f.read_bytes() for f in output.iterdir())
+    assert not any(token.encode() in raw for token in sensitive)
+    staged = list(demo_run.lab())
+    assert [r.scans for r in staged] == [[e["events"][0]["at_ms"]] for e in records[:3]]
+    assert len({r.rows[0].peer for r in staged}) == 1
+    with pytest.raises(ValueError, match="overwrite"):
+        cli.stage_replay("lab")
+
+
+def test_aliases_cannot_reach_either_model():
+    """Both feature arrays are invariant even to complete collapse of peer identities."""
+    from dataclasses import replace
+    from netsentry import demo_run as run
+    used = set()
+    for split, seeds in demo.SEEDS.items():
+        for seed in seeds:
+            record = run.synthetic("multi_stage", seed, split)
+            ids = {f.peer for f in record.rows}
+            assert not used.intersection(ids) and min(ids) >= 100
+            used.update(ids)
+            counts, vectors = run.inputs(record)
+            assert all(len(row) == 5 for row in counts + vectors)
+            for remap in (lambda r: r.peer + 77, lambda r: 1):
+                changed = replace(record, rows=[r._replace(peer=remap(r)) for r in record.rows])
+                assert (counts, vectors) == run.inputs(changed)
+            assert counts[0][0] == vectors[0][0]
+            assert counts[0][1] == vectors[0][1]
+            assert sum(counts[0][2:4]) == vectors[0][2]
+            assert all(x[3] in (0, 1, 2) and x[4] in (0, 1) for x in vectors)
+
+
+def test_real_pipeline_with_sentinels_and_masked_truth(root, monkeypatch):
+    from dataclasses import replace
+    from netsentry import demo_run as d, integrity, explain
+    live = root / "data"
+    live.mkdir()
+    stores = ["netsentry.db", "learning.db", "memory.db", "registry.db", "netsentry.db-wal"]
+    for name in stores:
+        (live / name).write_bytes(b"untouched")
+    monkeypatch.setenv(d.model_registry.MODEL_DIRECTORY_ENV, str(live))
+    monkeypatch.setattr(integrity, "publish", lambda *a: pytest.fail("Publication"))
+    original = sqlite3.connect
+    def isolated(path, *args, **kwargs):
+        assert ".demo" in str(path) and "data/" not in str(path).replace("\\", "/")
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(sqlite3, "connect", isolated)
+    rec = d.synthetic("multi_stage", 900)
+    result = d.run(rec)
+    assert result["events"] and any(e.get("stages", 0) > 1 for e in result["events"])
+    assert all("peer" not in e for e in result["events"])
+    assert result == d.run(replace(rec, positives={}, scans=[rec.minutes[0]]))
+    frame = result["frames"][0]
+    detail = explain.contributions(d.fit()[1], tuple(frame["counts"]))
+    assert detail["baseline"] + sum(x["contribution"] for x in detail["features"]) == pytest.approx(
+        frame["anomaly"], abs=1e-6)
+    changed = replace(rec, rows=[r._replace(byte_count=r.byte_count+3000)
+                                if r.last_seen_ms >= rec.minutes[-5] else r for r in rec.rows])
+    assert result["frames"][:-5] == d.run(changed)["frames"][:-5]
+    assert {f.name:f.read_bytes() for f in live.iterdir()} == dict.fromkeys(stores, b"untouched")
+    assert not list((root / ".demo").rglob("*.sqlite*"))
+
+
+def test_measures_respect_gaps_abstention_and_one_to_one_lead():
+    from netsentry import demo_run as d
+    m = demo.MINUTE
+    rec = d.Recording("lab", "fixture", [], list(range(0, 13*m, m)) + [14*m],
+                      {"port_scan": {6*m, 7*m}}, [6*m, 7*m])
+    assert list(d.targets(rec)) == [0, m, 2*m]
+    frames = [dict(t=t, call=True if not t else None, issued=not t) for t in rec.minutes]
+    result = dict(label=rec.label, frames=frames, events=[dict(at=6*m,kind="port_scan")])
+    report = d.measure(iter([(rec, result)]))
+    assert report["port_scan"]["fn"] == 1
+    assert report["forecast"]["warned"] == 1 and report["forecast"]["events"] == 2
+    assert report["forecast"]["median_seconds"] == 300
+    assert report["forecast"]["abstained"] == report["forecast"]["fn"] == 2
+    with pytest.raises(ValueError, match="Mixed"):
+        d.measure(iter([(rec, result), (d.synthetic("scan", 900), result)]))
+
+
+def test_shared_forest_reproduces_research_recipe():
+    """Check both the research fit and delivery policy against the original parameters."""
+    from sklearn.ensemble import RandomForestClassifier
+    from training import research_forecast as rf
+    from netsentry import truth
+    train = [(0, [i, 2*i, 100*i, 2, 0], int(i > 20)) for i in range(50)]
+    x = [row[1] for row in train]
+    y = [row[2] for row in train]
+    previous = RandomForestClassifier(n_estimators=128, min_samples_leaf=4, random_state=42,
+                                      n_jobs=1, class_weight="balanced").fit(x, y)
+    votes = rf.score_forest(rf.fit_forest(train), x)
+    assert votes == previous.predict_proba(x)[:, 1].tolist()
+    anchors = [(0, (i+1)*demo.MINUTE) for i in range(len(x))]
+    ready, active, issued = truth._persistent_votes(anchors, [p >= .75 for p in votes],
+        [0]*len(x), adaptive=True, delivery_votes=3)
+    assert rf.calls(anchors, x, votes) == ([a if r else None for r,a in zip(ready,active)], issued)
+    assert rf._calls(anchors, train, votes, None)["warnings"] == sum(issued)

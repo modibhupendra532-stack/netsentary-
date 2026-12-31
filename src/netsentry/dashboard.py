@@ -22,6 +22,15 @@ if not __package__:
     if source_root not in sys.path:
         sys.path.insert(0, source_root)
 
+if __name__ == "__main__" and "--demo" in sys.argv[1:]:
+    # Offline launch is process-local. Never import the Live API, even on a failed load.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from netsentry.demo_view import main as demo_main
+
+    demo_main()
+    st.stop()
+    raise SystemExit  # Also stay offline if launched without a Streamlit context.
+
 from netsentry import anomaly, attribution, datasets, endpoint, forecast_v2, incidents, memory, slow, statistical
 from netsentry import access, console, learning, monitoring_status, recovery, supervisor
 from netsentry.database import connect, storage_usage

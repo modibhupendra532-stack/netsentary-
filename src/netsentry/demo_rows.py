@@ -36,6 +36,8 @@ def session(scenario: str, split: str, seed: int) -> tuple[list[Flow], dict]:
         raise ValueError("Unsupported demo scenario or seed family")
     unseen = split == "evaluation"
     rng = Random(f"{scenario}/{seed}")
+    # Independent permutation so changing identity never changes a count or timestamp.
+    peers = Random(f"aliases/{split}/{scenario}/{seed}").sample(range(100, 2**31), 26)
     draw = rng.randint
     index = (tuple(SEEDS["train"]) + tuple(SEEDS["evaluation"])).index(seed)
     slot = index * len(SCENARIOS) + SCENARIOS.index(scenario)
@@ -55,7 +57,7 @@ def session(scenario: str, split: str, seed: int) -> tuple[list[Flow], dict]:
         ports = (service, ephemeral) if incoming and not opening else (ephemeral, service)
         syn = int(opening or not incoming)
         duration = 0 if packets == 1 else min(draw(50, 4900), MINUTE - 1 - at % MINUTE)
-        rows.append(Flow(at, at + duration, peer, app, direction, "TCP", *ports,
+        rows.append(Flow(at, at + duration, peers[peer - 1], app, direction, "TCP", *ports,
                          packets, size, syn, packets - syn))
 
     def mark(risk: str, first: int) -> None:

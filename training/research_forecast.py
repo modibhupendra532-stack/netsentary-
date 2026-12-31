@@ -26,14 +26,35 @@ def normal_rows(db) -> list:
             for group in groups for at, _, f, p, b in group[:-forecast.HORIZON_MS//MINUTE]]
 
 
+def fit_forest(train: list, cols: slice = slice(None), trees: int = 128, leaf: int = 4):
+    """Fit the research recipe on caller-supplied windows, without registry access."""
+    from sklearn.ensemble import RandomForestClassifier
+
+    y = [row[2] for row in train]
+    if set(y) != {0, 1}:
+        raise ValueError("Both training classes required")
+    forest = RandomForestClassifier(n_estimators=trees, min_samples_leaf=leaf,
+                                    random_state=42, n_jobs=1, class_weight="balanced")
+    return forest.fit([row[1][cols] for row in train], y)
+
+
+def score_forest(forest, vectors: list) -> list:
+    """Return positive-class votes for features only."""
+    return forest.predict_proba(vectors)[:, 1].tolist() if vectors else []
+
+
+def calls(anchors: list, vectors: list, probabilities: list) -> tuple[list, list]:
+    """Apply the same causal notification policy without access to outcomes."""
+    votes = [p >= .75 for p in probabilities]
+    ready, active, issued = truth._persistent_votes(
+        anchors, votes, [x[-1] for x in vectors], adaptive=True, delivery_votes=3)
+    return [d if ok else None for d, ok in zip(active, ready, strict=True)], issued
+
+
 def _calls(anchors: list, valid: list, probabilities: list, events: dict | None) -> dict:
     """Score the deployed-style confirmation rule separately from uncalibrated RF scores."""
     actual = [row[2] for row in valid]
-    votes = [p >= .75 for p in probabilities]
-    bursts = [row[1][-1] for row in valid]
-    policy = dict(adaptive=True, delivery_votes=3)
-    ready, active, issued = truth._persistent_votes(anchors, votes, bursts, **policy)
-    decisions = [d if ok else None for d, ok in zip(active, ready, strict=True)]
+    decisions, issued = calls(anchors, [r[1] for r in valid], probabilities)
     false = sum(fire and not y for fire, y in zip(issued, actual, strict=True))
     result = dict(confirmed=binary(actual, decisions), warnings=sum(issued), false_warnings=false,
                   false_per_hour=ratio(60*false, len(actual)),
@@ -41,7 +62,8 @@ def _calls(anchors: list, valid: list, probabilities: list, events: dict | None)
     if events is not None:
         if len(set(actual)) != 2:
             raise ValueError("Both classes required for the historical timing comparison")
-        timing = truth._warnings(anchors, votes, actual, events, bursts=bursts, **policy)
+        timing = truth._warnings(anchors, [p >= .75 for p in probabilities], actual, events,
+                                 bursts=[r[1][-1] for r in valid], adaptive=True, delivery_votes=3)
         timing.pop("windows")
         result["timing"] = timing
     return result
@@ -49,8 +71,6 @@ def _calls(anchors: list, valid: list, probabilities: list, events: dict | None)
 
 def evaluate(cfg: Settings, version: str, labels: Path) -> dict:
     """Evaluate the fixed Part 20 recipe and controls on identical validation anchors."""
-    from sklearn.ensemble import RandomForestClassifier
-
     info, rows = _dataset(cfg, version)
     if (info["source"] != "lab" or info["task"] != "forecast" or
             dataset_sources.digest(labels) != info["labels_sha256"]):
@@ -78,11 +98,9 @@ def evaluate(cfg: Settings, version: str, labels: Path) -> dict:
     for name, cols, trees, leaf in (("Three counts", slice(3), 64, 1),
                                      ("Burst age", slice(3, 4), 128, 4),
                                      ("Raw forest", slice(None), 128, 4)):
-        forest = RandomForestClassifier(n_estimators=trees, min_samples_leaf=leaf,
-                                        random_state=42, n_jobs=1, class_weight="balanced")
-        forest.fit([r[1][cols] for r in train], y)
+        forest = fit_forest(train, cols, trees, leaf)
         x = [r[1][cols] for r in valid]
-        probabilities = forest.predict_proba(x)[:, 1].tolist()
+        probabilities = score_forest(forest, x)
         predictions = (forest.predict(x).tolist() if trees == 64 else
                        [p >= (.75 if name == "Raw forest" else .5) for p in probabilities])
         models[name] = binary(actual, predictions, probabilities)
@@ -91,7 +109,7 @@ def evaluate(cfg: Settings, version: str, labels: Path) -> dict:
     with connect(learning.location(cfg), read_only=True) as db:
         reviewed = normal_rows(db)
     _, normal = truth._windows(reviewed, TARGET)
-    scores = forest.predict_proba([r[1] for r in normal])[:, 1].tolist() if normal else []
+    scores = score_forest(forest, [r[1] for r in normal])
     negative = _calls([(g, t+MINUTE) for t, g, *_ in reviewed], normal, scores, None)
     return dict(version=version, annotations=info["labels_sha256"], split="validation",
                 target=TARGET, horizon_seconds=forecast.HORIZON_MS//1000, holdout_scored=False,
