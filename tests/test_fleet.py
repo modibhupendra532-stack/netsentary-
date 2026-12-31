@@ -180,6 +180,19 @@ def test_model_additivity():
     assert next(v for v in result["features"] if v["value"]==900)["contribution"]==0
 
 
+def test_watch_rechecks_stale_supervisor_before_sync(isolated,path,monkeypatch):
+    """Renew the watcher after a delayed poll and exit on an explicit stop."""
+    source(isolated)
+    states = iter(("stale","running","stopped"))
+    monkeypatch.setattr(fleet_runtime.supervisor,"status",
+                        lambda p:dict(state=next(states),detail=dict(learning="running")))
+    delays = []
+    monkeypatch.setattr(fleet_runtime.time,"sleep",delays.append)
+    assert fleet_runtime.watch(isolated)["worker"]=="stopped"
+    assert delays==[fleet_runtime.supervisor.POLL,30]
+    assert fleet_analysis.report(path)["nodes"][0]["minutes"]==1
+
+
 def test_watch_scale_and_cli(isolated,path,monkeypatch,capsys):
     source(isolated)
     monkeypatch.setattr(fleet_runtime.supervisor,"status",

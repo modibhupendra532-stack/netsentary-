@@ -64,6 +64,26 @@ def test_interruption_history_pause_and_late_samples(workers):
     assert paused["learning"]["status"] == "paused" and not paused["alerts"]
 
 
+def test_live_owners_do_not_mask_stale_capture_or_stale_workers(workers, monkeypatch):
+    """A stale owner is distinct from both a healthy worker and a dead one."""
+    from netsentry import supervisor
+    monkeypatch.setattr(supervisor, "alive", lambda *args: True)
+    monkeypatch.setattr(learning, "now_ms", lambda: NOW+15_001)
+    assert supervisor.worker(workers,"learning") == "capture_unavailable"
+    with connect(learning.location(workers)) as db:
+        write_heartbeat(db,"capture:wifi",ts=NOW+15_001)
+    assert supervisor.worker(workers,"learning") == "running"
+    with connect(learning.location(workers)) as db:
+        db.execute("UPDATE learning_state SET reason='restart'")
+    assert supervisor.worker(workers,"learning") == "unavailable"
+    monkeypatch.setattr(learning, "now_ms", lambda: NOW+60_001)
+    for component in ("learning","endpoint"):
+        assert supervisor.worker(workers,component) == "stale"
+        with monkeypatch.context() as context:
+            context.setattr(supervisor,"alive",lambda *args: False)
+            assert supervisor.worker(workers,component) == "restart"
+
+
 def test_reserve_clock_and_missing_control(workers, monkeypatch):
     monkeypatch.setattr(status.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
     result = status.report(workers, now_ms=NOW-1)

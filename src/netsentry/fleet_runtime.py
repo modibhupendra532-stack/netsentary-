@@ -37,7 +37,7 @@ def watch(cfg: Settings) -> dict:
         db.execute("INSERT INTO fleet_worker VALUES(1,?,?,'starting')",(owner,now))
     try:
         while True:
-            service = supervisor.status(supervisor.location(cfg))
+            service = supervisor.follow_status(supervisor.location(cfg))
             if service["state"]!="running":
                 break
             state = "waiting"

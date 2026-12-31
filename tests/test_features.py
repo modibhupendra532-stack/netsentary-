@@ -394,6 +394,7 @@ def test_persisted_forecast_model_reloads_without_retraining(path, tmp_path, mon
 
 @pytest.mark.parametrize("trigger", ["labels", "expired", "corrupt", "version"])
 def test_persisted_forecast_model_retrains_for_invalidations(path, tmp_path, monkeypatch, trigger):
+    from netsentry.forecast import _model_paths
     from sklearn.ensemble import RandomForestClassifier
 
     with connect(path) as db:
@@ -420,6 +421,12 @@ def test_persisted_forecast_model_retrains_for_invalidations(path, tmp_path, mon
     first = run_forecasting(path, sequence_length=16, model_dir=model_dir,
                             labels=labels if trigger == "labels" else None)
     assert calls == 1
+    # The same directory also contains metadata for unfitted risk models.
+    # Directory enumeration order cannot identify the model that was fitted.
+    fitted, metadata = _model_paths(model_dir, "next_event", "a")
+    assert fitted.is_file() and metadata.is_file()
+    data = json.loads(metadata.read_text(encoding="utf-8"))
+    assert not data.get("untrainable")
 
     if trigger == "labels":
         labels.write_text(json.dumps({"recordings": [{
@@ -427,15 +434,11 @@ def test_persisted_forecast_model_retrains_for_invalidations(path, tmp_path, mon
             "observed_risks": ["port_scan"], "events": [],
         }]}), encoding="utf-8")
     elif trigger == "expired":
-        metadata = next(model_dir.glob("*.json"))
-        data = json.loads(metadata.read_text(encoding="utf-8"))
         data["trained_at"] = 0
         metadata.write_text(json.dumps(data), encoding="utf-8")
     elif trigger == "corrupt":
-        next(model_dir.glob("*.joblib")).write_bytes(b"not-a-joblib-model")
+        fitted.write_bytes(b"not-a-joblib-model")
     else:
-        metadata = next(model_dir.glob("*.json"))
-        data = json.loads(metadata.read_text(encoding="utf-8"))
         data["sklearn_version"] = "0.0-invalid"
         metadata.write_text(json.dumps(data), encoding="utf-8")
 

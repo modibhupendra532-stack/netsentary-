@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+/.soak/
 .env
 /*.log
 # Retired generated document. Keep the current README and docs/ under version control.

@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
-from time import monotonic
+from time import monotonic, perf_counter_ns
 
 import psutil
 
@@ -61,10 +61,12 @@ def benchmark(primary: Path, count: int) -> dict:
                         bytes(base/UDP(**common,dport=53)/DNS(qd=DNSQR(qname="example.test"))),
                         bytes(base/TCP(**common,dport=80,flags="PA")/b"HEAD / HTTP/1.1\r\n\r\n"),
                         bytes(base/UDP(**common,dport=123))])
-    start = monotonic()
+    start_ns = perf_counter_ns()
     for i in range(count):
         engine.inspect(headers[i % len(headers)], i//10)
-    elapsed = monotonic()-start
+    elapsed = (perf_counter_ns()-start_ns)/1_000_000_000
+    if elapsed <= 0:
+        raise RuntimeError("Insufficient timing resolution for benchmark")
     if engine.counts["ip"] != count or sum(engine.actions.values()) != count:
         raise RuntimeError("Benchmark accounting mismatch")
     return dict(source="in_memory", elapsed_seconds=elapsed, frames_per_second=count/elapsed,
@@ -169,11 +171,18 @@ def live(cfg: Settings, seconds: int | None = None) -> dict:
         raise ValueError("Duration out of bounds")
     primary = cfg.database.path
     control = supervisor.location(cfg)
-    def requested() -> bool:
+    def requested(*, attached: bool = False) -> bool:
         if seconds is not None:
             return True
-        state = supervisor.status(control)
-        return state["state"] == "running" and state["detail"].get("learning") == "running"
+        state = supervisor.follow_status(control)
+        if state["state"] != "running":
+            return False
+        learning_state = state["detail"].get("learning")
+        # An already attached listener is independent of the learning worker.
+        # Preserve it through transient pulse loss, never across a pause or stop.
+        return learning_state == "running" or (attached and learning_state in (
+            "stale", "capture_unavailable", "sleep_or_stall", "recovering", "warming_up",
+            "starting", "recent", "capture_loss", "host_unavailable", "backoff"))
     if not requested():
         raise ValueError("Active monitoring required")
     iface = capture._interface(cfg.learning.interface)
@@ -194,7 +203,7 @@ def live(cfg: Settings, seconds: int | None = None) -> dict:
             if now >= due or now >= end:
                 report = dict(source="live", elapsed_seconds=now-start, driver_drops=capture._driver_drops(listener),
                               buffer_bytes=buffer_size, **engine.summary())
-                if now >= end or not requested() or not _publish(primary,owner,"running",report):
+                if now >= end or not requested(attached=True) or not _publish(primary,owner,"running",report):
                     final = "stopped"
                     break
                 if capture._link_up(iface.name) is False:

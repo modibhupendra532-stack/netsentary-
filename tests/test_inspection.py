@@ -198,10 +198,17 @@ def test_worker_ownership_stop_and_ui(cfg,monkeypatch):
 
 
 def test_benchmark_and_scope(cfg,monkeypatch):
+    # On Windows a short batch can complete within a single monotonic clock tick.
+    monkeypatch.setattr(runtime,"monotonic",lambda: 1.0)
     sample = runtime.benchmark(cfg.database.path,400)
     assert sample["protocols"] == {"dns":100,"http":100}
     assert sample["counts"]["frames"] == sum(sample["decisions"].values()) == 400
     assert sample["frames_per_second"] > 0
+    assert sample["frames_per_second"] * sample["elapsed_seconds"] == pytest.approx(400)
+    with monkeypatch.context() as clock:
+        clock.setattr(runtime,"perf_counter_ns",lambda: 1)
+        with pytest.raises(RuntimeError,match="timing resolution"):
+            runtime.benchmark(cfg.database.path,1)
     assert runtime.platform_check()["enforcement"] is False
     assert inspect_network.main(["benchmark","--count","0"]) == 1
     with pytest.raises(SystemExit):
@@ -210,7 +217,8 @@ def test_benchmark_and_scope(cfg,monkeypatch):
         runtime.live(cfg)
 
 
-def test_live_worker_refresh_release_and_drain(cfg,monkeypatch):
+@pytest.mark.parametrize("watch", [False, True])
+def test_live_worker_refresh_release_and_drain(cfg,monkeypatch,watch):
     """Exercise real listener lifecycle and hot update with an isolated clock and local metadata."""
     from types import SimpleNamespace
     from netsentry import capture
@@ -235,7 +243,11 @@ def test_live_worker_refresh_release_and_drain(cfg,monkeypatch):
         clock[0] += 6
     monkeypatch.setattr(runtime,"_slice",feed)
     monkeypatch.setattr(runtime,"monotonic",lambda:clock[0])
-    result = runtime.live(cfg,12)
+    if watch:
+        transitions = iter(["running","stale","recovering","paused"])
+        monkeypatch.setattr(runtime.supervisor, "status", lambda path: {
+            "state": "running", "detail": {"learning": next(transitions)}})
+    result = runtime.live(cfg,None if watch else 12)
     assert versions==[1,2] and result["hits"]=={"test-rule":1} and closed==[True]
     assert runtime.status(cfg.database.path)["state"]=="stopped"
 

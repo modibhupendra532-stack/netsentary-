@@ -14,7 +14,7 @@ import time
 
 import psutil
 
-from . import audit_guard, endpoint, indicators, learning, recovery
+from . import audit_guard, endpoint, indicators, learning, monitoring_status, recovery
 from .database import connect
 from .settings import Settings
 
@@ -76,6 +76,17 @@ def status(path: Path) -> dict:
     return dict(state=state,at_ms=row["heartbeat"],detail=json.loads(row["detail"]),history=history)
 
 
+def follow_status(path: Path) -> dict:
+    """Give an existing supervisor two polls to refresh after a long scheduling gap."""
+    result = status(path)
+    for _ in range(2):
+        if result["state"] != "stale":
+            break
+        time.sleep(POLL)
+        result = status(path)
+    return result
+
+
 def stop(path: Path) -> None:
     """Ask the supervisor to drain its own children. Leave pre-existing workers alone."""
     if path.is_file():
@@ -114,7 +125,14 @@ def worker(cfg: Settings, name: str) -> str:
     if not row[0]:
         return "paused"
     if alive(row[2],row[3]):
-        return "running"
+        # Ownership protects against duplicate launches. It does not prove progress.
+        health = (monitoring_status._learning(path, None, False) if network else
+                  monitoring_status._endpoint(path, None))
+        state = health["status"]
+        if state == ("ok" if network else "running"):
+            return "running"
+        # A recorded reason must never be interpreted as a launch instruction.
+        return state if state and state not in ("restart", "running") else "unavailable"
     if row[4] and 0 <= learning.now_ms()-row[4] <= (30_000 if network else max(60_000,3000*cfg.endpoint.poll_seconds)):
         return "recent"
     return "restart"

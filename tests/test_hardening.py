@@ -226,10 +226,13 @@ def test_service_restarts_once_and_drains_owned_workers(cfg, monkeypatch):
         def wait(self,timeout):
             sentinel.set()
     def launch(args,config):
+        from netsentry.health import write_heartbeat
         assert args==["scripts/learn.py","worker"]
         with connect(ledger) as db:
             db.execute("UPDATE learning_sessions SET collector_pid=?,birth=?",
                        (os.getpid(),supervisor.psutil.Process().create_time()))
+            db.execute("UPDATE learning_state SET last_ms=?,reason='ok'", (learning.now_ms(),))
+            write_heartbeat(db, "capture:wifi")
         return Child()
     monkeypatch.setattr(supervisor,"_launch",launch)
     monkeypatch.setattr(recovery,"latest",lambda c:{"created_ms":learning.now_ms()})
@@ -253,3 +256,15 @@ def test_service_restarts_once_and_drains_owned_workers(cfg, monkeypatch):
     assert sentinel.is_set() and not thread.is_alive()
     assert supervisor.status(control)["state"]=="stopped"
     assert supervisor.worker(cfg,"learning")=="paused"
+
+
+def test_watcher_grace_expires_and_stop_wins(monkeypatch, tmp_path):
+    """Wake order may delay the first supervisor heartbeat. Never override a stop."""
+    polls = []
+    monkeypatch.setattr(supervisor.time, "sleep", polls.append)
+    for sequence in (["stale","running"], ["stale","stopped"], ["stale"]*3, ["stopped"]):
+        states = iter(sequence)
+        monkeypatch.setattr(supervisor, "status", lambda path: {"state": next(states)})
+        polls.clear()
+        assert supervisor.follow_status(tmp_path)["state"] == sequence[-1]
+        assert polls == [supervisor.POLL]*(len(sequence)-1)
