@@ -3,6 +3,8 @@
 import csv
 from concurrent.futures import ThreadPoolExecutor
 from io import StringIO
+from pathlib import Path
+import re
 import time
 
 import streamlit as st
@@ -13,12 +15,16 @@ from .demo_rows import MINUTE, SOURCES
 SPEEDS = (1, 10, 60, 5040)
 STYLE = """
 <style>
-[data-testid="stMainBlockContainer"] {max-width:1170px;padding-top:2.5rem}
+[data-testid="stMainBlockContainer"] {max-width:1170px;padding-top:4.75rem}
+/* Stick the full Streamlit element below the toolbar, including during fragment reruns. */
+[data-testid="stElementContainer"]:has(.demo-label) {
+    position:sticky;top:4rem;z-index:10;background:var(--background-color);padding:.3rem 0}
 [data-testid="stMetric"] {padding:.65rem .85rem;border:1px solid #7b94a942;border-radius:12px}
 [data-testid="stMetricValue"] {font-size:1.65rem;font-variant-numeric:tabular-nums}
 .demo-brand {font:700 1.4rem sans-serif;letter-spacing:-.05em;margin-bottom:1.5rem}
 .demo-brand b {color:#057568;background:#bcf5e8;padding:.35rem .5rem;border-radius:.5rem}
-.demo-label {display:inline-block;font:700 .8rem sans-serif;color:#07524d;background:#c6f4e7;
+.demo-label {width:fit-content;max-width:100%;box-sizing:border-box;overflow-wrap:anywhere;
+             font:700 .85rem/1.5 sans-serif;color:#07524d;background:#c6f4e7;
              padding:.44rem .8rem;border-radius:20px}
 </style>
 """
@@ -26,7 +32,7 @@ STYLE = """
 
 def reset(label: str) -> dict:
     """All simulated approvals and explanations are scoped to this selection."""
-    return dict(label=label, cursor=0., tick=None, speed=60, approved=None, show=False)
+    return dict(label=label, cursor=0., tick=None, started=False, speed=60, approved=None, show=False)
 
 
 def advance(state: dict, now: float, duration: int) -> None:
@@ -133,6 +139,38 @@ def _detail(state: dict, frames: list, events: list, start: int) -> None:
             st.caption("Waiting for a finding to review.")
 
 
+def _research(label: str) -> None:
+    """Quote the reviewed aggregate results independently of the playback cursor."""
+    with st.container(border=True):
+        st.subheader("Scan forecasting · Research result")
+        st.caption(label)
+        st.markdown("**Not validated. The system abstains.**")
+        st.write("The research model was fitted on synthetic sessions only.")
+        report = Path(__file__).resolve().parents[2] / "docs/DEMO_FORECAST_DIAGNOSIS.md"
+        try:
+            text = " ".join(report.read_text(encoding="utf-8").split())
+            synthetic, lab = re.findall(r"forecast warned on (\d+/\d+) events", text)
+            comparison = re.search(
+                r"All (\d+) training positives cleared ([\d.]+)\. Only (\d+) of (\d+) unseen positives", text)
+            # CIC provides episode counts only. Never substitute its detection hits for warnings.
+            cic = text.partition("### REPLAY · CIC-IDS2017")[2]
+            episodes = re.search(r"\| Scan \| \d+ / (\d+) \|", cic)
+            if not comparison or not episodes or "issued no warnings" not in cic:
+                raise ValueError("Missing reviewed results")
+        except (OSError, ValueError):
+            st.warning("Measured results unavailable. See DEMO_FORECAST_DIAGNOSIS.md.")
+            return
+        train, threshold, passed, unseen = comparison.groups()
+        st.markdown("| Evaluation source | Warned / total events |\n|---|---:|\n"
+                    f"| {SOURCES['synthetic']} · unseen | {synthetic} |\n"
+                    f"| {SOURCES['lab']} | {lab} |\n"
+                    f"| {SOURCES['cicids2017']} | 0/{episodes[1]} labelled scan episodes |")
+        st.caption("CIC-IDS2017 has no independently verified event onset times.")
+        st.markdown(f"**SIMULATION · Synthetic** — Positive windows reaching the {threshold} score threshold  \n"
+                    f"In-sample **{train}/{train}** · Unseen **{passed}/{unseen}**")
+        st.caption("Source · NetSentry demo forecast diagnosis. Threshold crossings are separate from warnings.")
+
+
 def _panel(source: str, name: str, timeline: dict) -> None:
     state = st.session_state.play
     start = timeline["frames"][0]["t"]
@@ -144,6 +182,7 @@ def _panel(source: str, name: str, timeline: dict) -> None:
     controls = st.columns([1, 1, 1, 1, 1.4])
     if controls[0].button("Start", type="primary", disabled=running or state["cursor"] >= duration,
                           width="stretch"):
+        state["started"] = True
         state["tick"] = time.monotonic()
         st.rerun()
     if controls[1].button("Pause", disabled=not running, width="stretch"):
@@ -165,27 +204,18 @@ def _panel(source: str, name: str, timeline: dict) -> None:
         (st.success if same else st.warning)(
             f"{'Matched' if same else 'Different'} · {rows:,} rows processed · {n} minutes compared · "
             f"{time.monotonic()-before:.1f} s")
+    status = "Playing" if running else "Paused" if state["started"] else "Ready"
     st.progress(state["cursor"]/duration, text=f"{int(state['cursor'])//60:,} / {duration//60:,} min · "
-                f"{len(frames):,} observed · {'Playing' if running else 'Paused'}")
+                f"{len(frames):,} observed · {status}")
     if not frames:
         st.info("Start playback to reveal completed minutes. Choose 5,040× for seven days in two minutes.")
         return
-    last = frames[-1]
     ready = [e for e in events if "score" in e]
-    cols = st.columns(4)
+    cols = st.columns(3)
     cols[0].metric("Flows observed", f"{sum(f['counts'][0] for f in frames):,}")
     cols[1].metric("Rule findings", len(events))
     cols[2].metric("Latest final risk", f"{ready[-1]['score']:g}/100" if ready else "Pending" if events else "—")
-    cols[3].metric("Warnings issued", sum(f["issued"] for f in frames))
     _plot(frames)
-    st.subheader("Scan forecast · next 10 minutes")
-    status = {None: "Abstained", True: "Confirmed", False: "Unconfirmed"}[last["call"]]
-    if limit >= last["t"] + 2*MINUTE:
-        st.write("Unavailable · missing minute in the recording")
-    else:
-        st.write(f"{status} · forest vote {last['vote']:.1%}")
-    st.caption("Research model fitted only on synthetic sessions. Votes are uncalibrated. "
-               "Alert risk is separate and finalizes after the update window closes.")
     for e in reversed(events[-4:]):
         stage = f" · {e['stages']} stages · incident score {e['incident']}" if "incident" in e else ""
         st.write(f"Minute {(e['at']-start)//MINUTE+1} · {e['kind'].replace('_',' ').title()}{stage}")
@@ -226,6 +256,7 @@ def main() -> None:
                 st.session_state.warm = ThreadPoolExecutor(max_workers=1).submit(demo.fit)
     except Exception:
         st.error(f"{label} · Unavailable. Check the staged metadata or choose another source.")
+        _research(label)
         return
 
     @st.fragment(run_every=.5 if st.session_state.play["tick"] is not None else None)
@@ -236,3 +267,4 @@ def main() -> None:
             st.session_state.play["tick"] = None
             st.error(f"{label} · Calculation unavailable. Playback paused.")
     show()
+    _research(label)

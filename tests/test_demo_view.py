@@ -69,12 +69,34 @@ def test_dashboard_walkthrough_and_fresh_recompute(tmp_path, monkeypatch):
         next(b for b in app.button if b.label == label).click().run()
         assert not app.exception and not app.error
 
+    def check_status(expected):
+        assert app.get("progress")[0].proto.text.endswith(f"· {expected}")
+
+    def check_research(label):
+        assert any(label in item.proto.body and "demo-label" in item.proto.body for item in app.get("html"))
+        assert any(label in item.value for item in app.caption)
+        text = "\n".join(item.value for item in app.markdown)
+        assert "Not validated. The system abstains." in text
+        assert "fitted on synthetic sessions only" in text
+        assert "400/400" in text and "2/236" in text
+        for source, count in zip(demo.SOURCES.values(), ("0/56", "0/21", "0/10"), strict=True):
+            assert any(source in row and count in row for row in text.splitlines())
+        assert "labelled scan episodes" in text
+        assert "forest vote" not in text and "Confirmed" not in text
+        assert not any(m.label == "Warnings issued" for m in app.metric)
+
     assert not app.exception and not app.error
+    check_status("Ready")
+    check_research("SIMULATION · Synthetic")
     next(x for x in app.selectbox if x.label == "Scenario").select("multi_stage").run()
     assert app.session_state["play"]["label"].startswith("SIMULATION · Synthetic")
+    check_status("Ready")
     click("Start")
+    check_status("Playing")
     app.session_state["play"]["tick"] -= 51
     click("Pause")
+    check_status("Paused")
+    check_research("SIMULATION · Synthetic · multi_stage")
     assert app.session_state["play"]["tick"] is None
     click("Explain score")
     assert any("Median" in m.value for m in app.markdown)
@@ -87,11 +109,14 @@ def test_dashboard_walkthrough_and_fresh_recompute(tmp_path, monkeypatch):
     assert len(seen) == old + 1 and len(set(seen)) == len(seen)
     assert "Matched" in app.success[0].value
     click("Reset")
+    check_status("Ready")
     assert app.session_state["play"]["cursor"] == 0 and not app.metric
     app.radio[0].set_value("Replay").run()
+    check_research("REPLAY · Kali lab recordings")
     assert "REPLAY · Kali lab recordings" in app.error[0].value
     assert "timeline" not in app.session_state
     next(x for x in app.selectbox if x.label == "Source").select("cicids2017").run()
+    check_research("REPLAY · CIC-IDS2017")
     assert "REPLAY · CIC-IDS2017" in app.error[0].value
     assert not app.exception
     assert not (tmp_path / "data").exists()
