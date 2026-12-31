@@ -1,6 +1,7 @@
 """Offline, source-separated demo decisions. No default Settings or Live storage."""
 
 from collections import defaultdict
+from bisect import bisect_left
 import csv
 from dataclasses import dataclass
 from functools import lru_cache
@@ -28,6 +29,8 @@ from .storage import ProcessEvent, store_host_events
 H = forecast.HORIZON_MS
 KINDS = ("port_scan", "brute_force", "c2_beaconing", "data_exfiltration")
 _lock = Lock()
+EARLY_MS = {"synthetic": 0, "lab": 2_000, "cicids2017": 0}
+LATE_MS = M
 
 
 @dataclass
@@ -39,6 +42,7 @@ class Recording:
     minutes: list[int]
     positives: dict[str, set[int]]
     scans: list[int] | None
+    intervals: dict[str, list[tuple[int, int]]] | None = None
 
     @property
     def label(self) -> str:
@@ -53,13 +57,15 @@ def synthetic(name: str, seed: int, split: str = "evaluation") -> Recording:
     """Generate from the exact same recipe as the standalone prepared pairs."""
     rows, meta = session(name, split, seed)
     positives = {k: set() for k in KINDS}
+    intervals = {k: [] for k in KINDS}
     scans = []
     for e in meta["events"]:
+        intervals[e["risk"]].append((e["start_ms"], e["end_ms"]))
         positives[e["risk"]].update(range(bucket(e["start_ms"]), e["end_ms"], M))
         if e["risk"] == rf.TARGET:
             scans.append(e["start_ms"])
     return Recording("synthetic", name, rows, list(range(meta["start_ms"], meta["end_ms"], M)),
-                     positives, scans)
+                     positives, scans, intervals)
 
 
 def lab() -> Iterator[Recording]:
@@ -85,8 +91,9 @@ def lab() -> Iterator[Recording]:
             covered = sorted({bucket(f.last_seen_ms) for f in rows
                               if rec.start <= bucket(f.last_seen_ms) <= rec.end - M})
             positives = {k: {bucket(t) for t in times} for k, times in rec.times.items() if k in KINDS}
+            intervals = {k: [(t, t+1) for t in rec.times[k]] for k in positives}
             yield Recording("lab", f"Recording {i+1}", rows, covered, positives,
-                            list(rec.times[rf.TARGET]) if rf.TARGET in rec.times else None)
+                            list(rec.times[rf.TARGET]) if rf.TARGET in rec.times else None, intervals)
 
 
 def cic() -> Iterator[Recording]:
@@ -303,9 +310,51 @@ def run(rec: Recording) -> dict:
     return dict(label=rec.label, frames=frames, events=events)
 
 
+def _runs(minutes) -> list[tuple[int, int]]:
+    """Maximal consecutive minute runs, with exclusive upper bounds and no gap filling."""
+    spans = []
+    for t in sorted(minutes):
+        if spans and spans[-1][1] == t:
+            spans[-1] = spans[-1][0], t + M
+        else:
+            spans.append((t, t + M))
+    return spans
+
+
+def event_measure(rec: Recording, kind: str, alerts: list[int]) -> tuple[list[int], int, int, int]:
+    """Return signed first-alert delays, event count, false notifications and negative ms."""
+    if rec.intervals is not None:
+        intervals = rec.intervals[kind]
+    elif rec.source == "lab" and kind == rf.TARGET and rec.scans is not None:
+        intervals = [(t, t+1) for t in rec.scans]
+    else:
+        # Public truth describes activity minutes, with no independent incident boundaries.
+        intervals = _runs(rec.positives[kind])
+    covered = set(rec.minutes)
+    times = sorted(t for t in alerts if bucket(t) in covered)
+    delays, union = [], []
+    for start, end in sorted(intervals):
+        if end <= start:
+            raise ValueError("Empty detection interval")
+        left, right = start - EARLY_MS[rec.source], end + LATE_MS
+        i = bisect_left(times, left)
+        if i < len(times) and times[i] < right:
+            delays.append(times[i] - start)
+        if union and union[-1][1] >= left:
+            union[-1] = union[-1][0], max(union[-1][1], right)
+        else:
+            union.append((left, right))
+    inside = sum(bisect_left(times, b) - bisect_left(times, a) for a, b in union)
+    excluded = sum(max(0, min(b, stop) - max(a, start))
+                   for start, stop in _runs(covered) for a, b in union)
+    return delays, len(intervals), len(times) - inside, len(covered)*M - excluded
+
+
 def measure(pairs: Iterator[tuple[Recording, dict]]) -> dict:
     """Join truth after inference. Never combine sources or reuse one warning twice."""
     actual, predicted, false = defaultdict(list), defaultdict(list), defaultdict(int)
+    delays, totals = defaultdict(list), defaultdict(int)
+    unmatched, exposure = defaultdict(int), defaultdict(int)
     lead, total, source = [], 0, None
     for rec, result in pairs:
         if source not in (None, rec.source) or result["label"] != rec.label:
@@ -314,13 +363,19 @@ def measure(pairs: Iterator[tuple[Recording, dict]]) -> dict:
         fired = defaultdict(list)
         for alert in result["events"]:
             kind = alert["kind"]
-            fired["data_exfiltration" if kind == "gradual_upload" else kind].append(bucket(alert["at"]))
+            fired["data_exfiltration" if kind == "gradual_upload" else kind].append(alert["at"])
         for kind, positives in rec.positives.items():
-            active = set(fired[kind])
+            observed, n, errors, ms = event_measure(rec, kind, fired[kind])
+            delays[kind].extend(observed)
+            totals[kind] += n
+            unmatched[kind] += errors
+            exposure[kind] += ms
+            minutes = [bucket(t) for t in fired[kind]]
+            active = set(minutes)
             covered = set(rec.minutes)
             actual[kind].extend(int(t in positives) for t in rec.minutes)
             predicted[kind].extend(t in active for t in rec.minutes)
-            false[kind] += sum(t in covered and t not in positives for t in fired[kind])
+            false[kind] += sum(t in covered and t not in positives for t in minutes)
         y = targets(rec)
         remaining = sorted(rec.scans or [])
         total += len(remaining)
@@ -344,6 +399,12 @@ def measure(pairs: Iterator[tuple[Recording, dict]]) -> dict:
         if kind == "forecast" and source != "cicids2017":
             stats.update(warned=len(lead), events=total, median_seconds=median(lead) if lead else None)
         report[kind] = stats
+    for kind, values in delays.items():
+        report["event."+kind] = dict(detected=len(values), events=totals[kind],
+            median_delay_seconds=median(values)/1000 if values else None,
+            false_alerts=unmatched[kind], negative_hours=exposure[kind]/3_600_000,
+            false_per_hour=ratio(unmatched[kind]*3_600_000, exposure[kind]),
+            early_seconds=EARLY_MS[source]/1000, late_seconds=LATE_MS/1000)
     return report
 
 
@@ -422,5 +483,30 @@ def evaluate(source: str) -> dict:
 
 def labelled(source: str, report: dict) -> list[dict]:
     """Keep source and mode adjacent to each exported statistic."""
-    return [dict(task=kind, metric=key, value=f"{SOURCES[source]} · {value if value is not None else 'N/A'}")
+    return [dict(task=kind if kind.startswith("event.") else "minute."+kind,
+                 metric=key, value=f"{SOURCES[source]} · {value if value is not None else 'N/A'}")
             for kind, stats in report.items() for key, value in stats.items()]
+
+
+def export_evaluation(source: str, report: dict) -> None:
+    """Atomically refresh the source-specific summary without exporting individual events."""
+    folder = prep._folder(source)
+    target = folder / "evaluation.csv"
+    try:
+        prep._check(target)
+    except FileNotFoundError:
+        pass
+    fields = ("n", "tp", "fp", "tn", "fn", "precision", "recall", "f1", "false_per_hour",
+              "abstained", "coverage", "median_seconds", "warned", "events", "detected",
+              "median_delay_seconds", "false_alerts", "negative_hours", "early_seconds", "late_seconds")
+    with TemporaryDirectory(dir=folder) as tmp:
+        pending = Path(tmp) / target.name
+        with pending.open("x", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["source", "level", "task", *fields])
+            for task, stats in report.items():
+                level = "event" if task.startswith("event.") else "minute"
+                tagged = labelled(source, {task: {k: stats.get(k) for k in fields}})
+                writer.writerow([SOURCES[source], level, task.removeprefix("event."),
+                                 *(r["value"] for r in tagged)])
+        pending.replace(target)

@@ -63,6 +63,12 @@ Use 45–90 minute sessions unless specified. Training seeds 100–119 use unifo
 
 ## 3 of 3 · Evaluation and safeguards
 
+See [measured minute and event results and the forecast diagnosis](DEMO_FORECAST_DIAGNOSIS.md).
+Each source's `evaluation.csv` now separates minute and event rows. Event matching allows
+60 seconds after an interval and, for lab timestamps only, two seconds before it.
+Run `python scripts/prepare_demo.py --evaluate --source SOURCE` with `synthetic`, `lab`
+or `cicids2017` to refresh one local report from its prepared inputs.
+
 **Evaluation protocol.** Fit the forecast on synthetic training sessions only. Freeze it before evaluating on real Kali recordings. Report even weak Kali results as measured, including misses and abstentions, without retuning. Keep sources, tasks and classes separate. Expand detection by supported category. A dash means unmeasured.
 
 ### SIMULATION · Synthetic unseen sessions

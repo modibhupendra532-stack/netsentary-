@@ -227,7 +227,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("Evaluation requires one entire source")
             sys.path.insert(0, str(ROOT))
             from netsentry import demo_run
-            for row in demo_run.labelled(args.source, demo_run.evaluate(args.source)):
+            report = demo_run.evaluate(args.source)
+            demo_run.export_evaluation(args.source, report)
+            for row in demo_run.labelled(args.source, report):
                 print(row["task"], row["metric"], row["value"])
             return 0
         if args.source != "synthetic":

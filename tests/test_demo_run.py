@@ -351,3 +351,54 @@ def test_shared_forest_reproduces_research_recipe():
         [0]*len(x), adaptive=True, delivery_votes=3)
     assert rf.calls(anchors, x, votes) == ([a if r else None for r,a in zip(ready,active)], issued)
     assert rf._calls(anchors, train, votes, None)["warnings"] == sum(issued)
+
+
+def test_event_measure_keeps_minute_score_and_uses_first_matching_alert(root):
+    """Tolerated detections do not change the original minute-level false alarms."""
+    from netsentry import demo_run as d
+    m = demo.MINUTE
+    rec = d.Recording("synthetic", "fixture", [], [0, m, 2*m, 3*m],
+                      {"data_exfiltration": {0}}, None, {"data_exfiltration": [(1000, 2000)]})
+    result = dict(label=rec.label, frames=[], events=[
+        dict(kind="brute_force", at=1100), dict(kind="data_exfiltration", at=m+500),
+        dict(kind="gradual_upload", at=m), dict(kind="gradual_upload", at=m+2000)])
+    report = d.measure(iter([(rec, result)]))
+    stats = report["event.data_exfiltration"]
+    assert stats["detected"] == stats["events"] == 1
+    assert stats["median_delay_seconds"] == 59
+    assert stats["false_alerts"] == 1  # exclusive end plus one minute
+    assert stats["false_per_hour"] == pytest.approx(3_600_000/(3*m-1000))
+    assert report["data_exfiltration"]["fn"] == report["data_exfiltration"]["fp"] == 1
+    assert report["data_exfiltration"]["false_per_hour"] == 60
+    d.export_evaluation(rec.source, report)
+    with (root / ".demo/synthetic/evaluation.csv").open(encoding="utf-8-sig") as stream:
+        rows = list(csv.DictReader(stream))
+    assert [r["level"] for r in rows] == ["minute", "event"]
+    for row in rows:
+        for key in row.keys() - {"source", "level", "task"}:
+            assert row[key].startswith("SIMULATION · Synthetic · ")
+
+
+def test_point_tolerance_exposure_gaps_and_missing_delay():
+    from netsentry import demo_run as d
+    m = demo.MINUTE
+    rec = d.Recording("lab", "fixture", [], [0, m, 3*m], {"port_scan": {m}}, [m])
+    delays, count, errors, exposure = d.event_measure(rec, "port_scan",
+        [m-2001, m-2000, m+20, 2*m+500, 3*m])
+    assert (delays, count, errors, exposure) == ([-2000], 1, 2, 2*m-2000)
+    summary = d.measure(iter([(rec, dict(label=rec.label, frames=[], events=[]))]))
+    assert summary["event.port_scan"]["median_delay_seconds"] is None
+    assert "event.forecast" not in summary
+
+
+def test_public_contiguous_runs_and_overlap_union():
+    """One hit can cover overlapping tolerances, but background time is subtracted once."""
+    from netsentry import demo_run as d
+    m = demo.MINUTE
+    rec = d.Recording("cicids2017", "fixture", [], [0, m, 2*m, 3*m], {"port_scan": {0,m,3*m}}, None)
+    assert d.event_measure(rec, "port_scan", [500, 2*m]) == ([500], 2, 0, 0)
+    report = d.measure(iter([(rec, dict(label=rec.label, frames=[], events=[]))]))
+    assert report["event.port_scan"]["false_per_hour"] is None
+    rec = d.Recording("synthetic", "fixture", [], [0, m, 2*m], {"port_scan": {0}}, [],
+                      {"port_scan": [(100,200), (500,600)]})
+    assert d.event_measure(rec, "port_scan", [900]) == ([800,400], 2, 0, 2*m-500)
